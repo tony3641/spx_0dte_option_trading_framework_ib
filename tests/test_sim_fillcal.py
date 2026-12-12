@@ -213,19 +213,18 @@ def test_fit_sample_skips_and_dedupes(store):
 
 # ------------------------------------------------------------------------------ slippage
 
-def _model_ask(store, cal, row) -> float:
-    """The modeled spread ask at the bar containing the exit: mid + both half-spreads, with
-    the calibration's c and stress term."""
+def _model_mid(store, cal, row) -> float:
+    """The model spread mid at the bar containing the exit, with the calibration's c and
+    stress term (what the engine adds the slippage to)."""
     bars = history.load_day(row["exit_ts"].date(), root=store)
     src = HistoricalModelSource(bars, _tables(), cal.c_table, stress_beta=cal.stress["beta"],
                                 stress_var=cal.stress["var"])
     t = _bar(bars, row["exit_ts"])
-    q = src.quote(t, np.array([[float(bars.close[t])]]),
-                  np.array([row["k_short"], row["k_long"]], dtype=float))
-    return float(q.mid[0, 0] - q.mid[0, 1] + q.half_spread[0, 0] + q.half_spread[0, 1])
+    m = src.mark(t, float(bars.close[t]), np.array([row["k_short"], row["k_long"]], dtype=float))
+    return float(m[0] - m[1])
 
 
-def test_slippage_net_of_half_spread(store):
+def test_slippage_against_model_mid(store):
     bars = history.load_day(FEB_A, root=store)
     base = _planted_rows(store, FEB_A, 40, 0.15)
     stops = []
@@ -243,25 +242,17 @@ def test_slippage_net_of_half_spread(store):
     # A fixed stress weight: the c fit then depends on the entries only.
     first = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables(),
                         stress_beta=0.1)
-    asks = []
     for s, k in zip(stops, (1, 2, 3, 4, 10, 7, 7, 7, 7)):
-        asks.append(_model_ask(store, first, s))
-        s["exit_debit"] = asks[-1] + k * TICK
+        s["exit_debit"] = _model_mid(store, first, s) + k * TICK
     stops[8]["exit_debit"] = 49.0
     cal = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables(),
                       stress_beta=0.1)
     assert np.array_equal(cal.c_table.log_c, first.c_table.log_c)   # exits don't move c
     assert cal.stress["beta"] == 0.1 and cal.provenance["stress_fixed"]
-    # the half-spreads are part of the modeled ask, not of the slippage
-    bars_t = _bar(bars, stops[0]["exit_ts"])
-    src = HistoricalModelSource(bars, _tables(), cal.c_table, stress_beta=0.1)
-    mid = src.mark(bars_t, float(bars.close[bars_t]),
-                   np.array([stops[0]["k_short"], stops[0]["k_long"]]))
-    assert asks[0] - float(mid[0] - mid[1]) >= 2 * 0.025
     ticks = np.array([1, 2, 3, 4, 10], dtype=float)
     s = cal.slippage_ticks
     assert s["n"] == 5
-    assert s["median"] == pytest.approx(3.0, abs=1e-6)
+    assert s["median"] == pytest.approx(3.0, abs=1e-6)   # no half-spread taken out
     assert s["p25"] == pytest.approx(np.percentile(ticks, 25), abs=1e-6)
     assert s["p75"] == pytest.approx(np.percentile(ticks, 75), abs=1e-6)
     assert s["p90"] == pytest.approx(np.percentile(ticks, 90), abs=1e-6)
@@ -301,7 +292,13 @@ def test_stress_beta_recovered(store):
     assert cal.provenance["stress_n_exits"] == 40
     assert cal.stress["n"] == cal.provenance["stress_n_entries"] + 40
     assert not cal.provenance["stress_fixed"]
-    assert abs(cal.slippage_ticks["median"]) < 1.0       # the planted exits are at the ask
+    half = []                                             # the planted exits are at the ask:
+    for r in rows[60:]:                                   # slippage over the mid = half-spreads
+        t = _bar(bars, r["exit_ts"])
+        q = planted.quote(t, np.array([[float(bars.close[t])]]),
+                          np.array([r["k_short"], r["k_long"]]))
+        half.append((q.half_spread[0, 0] + q.half_spread[0, 1]) / TICK)
+    assert abs(cal.slippage_ticks["median"] - float(np.median(half))) < 1.0
     # A plain model (beta 0) leaves the stop exits far above its ask.
     flat = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0)
     assert flat.slippage_ticks["median"] > 5.0

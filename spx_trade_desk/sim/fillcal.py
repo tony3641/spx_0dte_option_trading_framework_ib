@@ -30,11 +30,15 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
   ask, BSM mid + both legs' table half-spreads, equals the real debit), each minus the
   beta-0 c that ``CTable.factor`` applies at its z and tau; clip beta at >= 0; refit the
   two-stage c once on the entries net of ``beta * stress``.
-- **Exit slippage** (execution cost beyond the modeled ask). Put-spread early closes that
-  are a spread price at their second (``same_second_close``), not a roll, and at a loss
-  (``exit_debit > credit``): ``(exit_debit - (mid + half-spread of both legs)) / TICK`` with
-  the quote from the source built WITH the fitted c and stress, on the bar containing the
-  exit second. Stored as median / p25 / p75 / p90 / n.
+- **Exit slippage**: what a replay stop pays over the model mid. ``engine.run_exits`` fills a
+  stop at the model mid mark + ``slip``, so the calibration measures exactly that gap: over
+  put-spread early closes that are a spread price at their second (``same_second_close``),
+  not a roll, and at a loss (``exit_debit > credit``),
+  ``(exit_debit - model spread mid) / TICK``, with the mid from the source built WITH the
+  fitted c and stress, on the bar containing the exit second. It therefore holds the bid/ask
+  crossing, execution slippage AND whatever the model misprices at the stop (the model's
+  wing after a selloff prices far below real stop debits). Stored as median / p25 / p75 /
+  p90 / n.
 - **Commissions** per contract per leg: ``comm / (2 x qty)``. Opens: one per deduped entry
   (all rights; pieces summed). Closes: every ``early_close`` row with ``close_comm > 0``
   (expired legs pay none). Medians.
@@ -74,7 +78,7 @@ if TYPE_CHECKING:                                   # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-VERSION = 2                       # 2: stress term; slippage net of the modeled half-spread
+VERSION = 2                       # 2: the stress term
 STRESS_VAR = "dd_high"            # historical_source.STRESS_VARS; chosen on the user's fills
 SHRINK_N = 20                     # shrinkage: sum / (n + SHRINK_N), per bucket level and per cell
 TICK = 0.05                       # SPX spread tick, per spread
@@ -395,13 +399,12 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     # --- the two-stage c, refitted once on the entries net of the stress term
     c_table, level, counts = c_fit(beta)
 
-    # --- exit slippage beyond the modeled ask (mid + both legs' half-spreads)
+    # --- exit slippage over the model mid: what the engine adds to the mark a stop fills at
     ticks: List[float] = []
     for r, day, t, spot in exits:
         src = days.source(day, c_table, beta)
-        q = src.quote(t, np.array([[spot]]), np.array([r.k_short, r.k_long], dtype=float))
-        ask = float(q.mid[0, 0] - q.mid[0, 1] + q.half_spread[0, 0] + q.half_spread[0, 1])
-        ticks.append((float(r.exit_debit) - ask) / TICK)
+        m = src.mark(t, spot, np.array([r.k_short, r.k_long], dtype=float))
+        ticks.append((float(r.exit_debit) - float(m[0] - m[1])) / TICK)
 
     # --- commissions per contract per leg
     opens = entries[entries["is_train"] & (entries["open_comm"] > 0) & (entries["qty"] > 0)]
@@ -433,7 +436,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "stress_n_entries": len(samples),
         "stress_n_exits": exit_obs,
         "stress_exit_no_root": exit_no_root,
-        "slippage_basis": "exit debit - (model mid + both legs' half-spreads), c and stress applied",
+        "slippage_basis": "exit debit - model spread mid, c and stress applied",
         "slippage_rows": len(ticks),
         "slippage_skipped": dict(sorted(slip_skipped.items())),
         "commission_open_rows": len(open_pc),
@@ -606,7 +609,7 @@ def _summary(cal: FillCalibration, out: Path) -> str:
                  for v, n in zip(p["tau_level_log_c"], p["tau_level_n"])),
              f"  stress: {cal.stress['var']} beta {cal.stress['beta']:.4f} on n={cal.stress['n']} "
              f"(entries {p['stress_n_entries']}, exits {p['stress_n_exits']}; R2 {fmt(p['stress_r2'])})",
-             f"  slippage beyond the modeled ask: n={s['n']} median {fmt(s['median'])} "
+             f"  slippage over the model mid: n={s['n']} median {fmt(s['median'])} "
              f"p90 {fmt(s['p90'])} ticks",
              f"  commissions: open rows {p['commission_open_rows']}, "
              f"close rows {p['commission_close_rows']}"]
