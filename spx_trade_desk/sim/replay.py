@@ -161,8 +161,10 @@ def _day_source(day: DayBars, tables, cfg: SimRunConfig, cal: dict, library_root
         return model, "model"
     path = Path(library_root) / f"{day.day:%Y%m%d}.jsonl.gz"
     records = list(library.iter_records(path)) if path.exists() else []
-    if cfg.price_source == "recorded" or (
-            records and recorded_coverage(records, day) >= AUTO_COVERAGE):
+    coverage = recorded_coverage(records, day) if records else 0.0
+    # "recorded" takes any usable snapshot; a day without one is a model day either way
+    floor = AUTO_COVERAGE if cfg.price_source == "auto" else 0.0
+    if coverage > 0.0 and coverage >= floor:
         return RecordedChainSource(day, records, model), "recorded"
     return model, "model"
 
@@ -179,7 +181,10 @@ def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
     if int(source.steps) != paths.spots.shape[1]:
         raise ValueError(f"replay {day.day.isoformat()}: the price source has {source.steps} "
                          f"steps but the day has {paths.spots.shape[1]} bars")
-    members = [strategy] + list(children)
+    # Each family member passes its own schedule gate (the live loop gates every armed
+    # strategy, children included); a gated child does not run and keeps its reason.
+    gated = {c.name: _gate_reason(c, day.day.weekday(), day.flags) for c in children}
+    members = [strategy] + [c for c in children if gated[c.name] is None]
     vix_unavailable = day.vix is None and any(_has_vix_gate(s) for s in members)
     if vix_unavailable:
         members = [_without_vix_gate(s) if _has_vix_gate(s) else s for s in members]
@@ -191,11 +196,16 @@ def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
     else:
         results = {root.name: run_cell(model, cfg, root, paths, ladder, source=source,
                                        costs=costs, vix_series=day.vix)}
-    rows = [(name, _trial_row(day, res[0], label)) for name, res in results.items()]
-    if label == "recorded":
-        bars = {"recorded": source.bars_recorded, "model": source.bars_model}
-    else:
-        bars = {"recorded": 0, "model": n}
+    rows = [(strategy.name, _trial_row(day, results[strategy.name][0], label))]
+    for c in children:
+        if gated[c.name] is not None:
+            rows.append((c.name, _empty_row(day.day, gated[c.name])))
+        else:
+            rows.append((c.name, _trial_row(day, results[c.name][0], label)))
+    # every bar of the day: those quoted or marked from a snapshot are recorded, the rest
+    # (fallback bars and bars the engine never priced) count as model
+    recorded = int(source.bars_recorded) if label == "recorded" else 0
+    bars = {"recorded": recorded, "model": n - recorded}
     return {"rows": rows, "source": label, "bars": bars, "vix_unavailable": vix_unavailable}
 
 
@@ -223,9 +233,20 @@ def _group(net: pd.Series) -> dict:
             "win_rate": float((net > 0).mean()) if len(net) else math.nan}
 
 
-def summarize(days: pd.DataFrame) -> dict:
-    """Aggregates over the traded days of a DAY_COLUMNS frame (one row per day, in order)."""
+def _member_reasons(by_strategy: Optional[pd.DataFrame]) -> Dict[str, str]:
+    """date -> the traded members' exit reasons joined with "+" (root first)."""
+    if by_strategy is None or not len(by_strategy):
+        return {}
+    t = by_strategy[by_strategy["traded"].astype(bool)]
+    return {d: "+".join(str(x) for x in g["exit_reason"]) for d, g in t.groupby("date", sort=False)}
+
+
+def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None) -> dict:
+    """Aggregates over the traded days of a DAY_COLUMNS frame (one row per day, in order).
+    With ``by_strategy`` (one row per family member per day), stops count every member's
+    stop and a worst day's ``exit_reason`` joins its traded members' reasons."""
     traded = days[days["traded"].astype(bool)]
+    reasons = _member_reasons(by_strategy)
     net = traded["net"].astype(float)
     equity = days["net"].fillna(0.0).astype(float).where(days["traded"].astype(bool), 0.0).cumsum()
     peak = np.maximum.accumulate(np.concatenate(([0.0], equity.to_numpy())))[1:]
@@ -241,9 +262,13 @@ def summarize(days: pd.DataFrame) -> dict:
         "by_year": {y: _group(net[years == y]) for y in sorted(years.unique())},
         "win_rate": float((net > 0).mean()) if len(net) else math.nan,
         "max_dd": max_dd,
-        "worst_days": [{"date": r.date, "net": float(r.net), "exit_reason": r.exit_reason}
+        "worst_days": [{"date": r.date, "net": float(r.net),
+                        "exit_reason": reasons.get(r.date, r.exit_reason)}
                        for r in worst.itertuples(index=False)],
-        "stops": int((traded["exit_reason"] == "stop").sum()),
+        "stops": (int((by_strategy["traded"].astype(bool)
+                       & (by_strategy["exit_reason"] == "stop")).sum())
+                  if by_strategy is not None and len(by_strategy)
+                  else int((traded["exit_reason"] == "stop").sum())),
         "cvar5": float(np.mean(tail)) if len(net) else math.nan,
         "by_regime": {name: _group(net[regimes == name]) for name, _ in REGIMES},
     }
@@ -391,11 +416,11 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
                   "entry_concession": cfg.entry_concession},
         "vix_gate_unavailable_days": vix_unavailable,
         "warnings": warnings + list(cfg.load_warnings),
-        "caveats": [MODEL_CAVEAT] if source_days["model"] else [],
+        "caveats": [MODEL_CAVEAT] if source_bars["model"] > 0 else [],
         "cfg": cfg.to_dict(), "workers": workers,
     }
     progress_cb(1.0, "done")
-    return ReplayResult(days=days, summary=summarize(days), meta=meta,
+    return ReplayResult(days=days, summary=summarize(days, by_strategy), meta=meta,
                         days_by_strategy=by_strategy)
 
 
@@ -447,6 +472,9 @@ def _load_family(name: str, path: Optional[str]):
     if name not in strategies:
         where = path or "config/strategies.json"
         raise SystemExit(f"unknown strategy {name!r} in {where} (have: {sorted(strategies)})")
+    if strategies[name].parent_name:
+        raise SystemExit(f"strategy {name!r} is a child of {strategies[name].parent_name!r}; "
+                         f"replay its parent, which runs the whole family")
     children = [s for s in strategies.values() if s.parent_name == name]
     return strategies[name], children
 

@@ -324,3 +324,67 @@ def test_cli_run_writes_outputs(store, tmp_path, capsys):
     assert (out / "meta.json").exists()
     assert "days traded" in capsys.readouterr().out
     assert replay.main(["validate", "--statement", "x.csv"]) == 2
+
+
+# ---------------------------------------------------------------- fix round 1
+
+def test_child_is_gated_on_its_own_schedule(tmp_path):
+    root = tmp_path / "history"
+    _write_store(root, [_crash(MON)])
+    child = _child()
+    child.run_days = [1, 2, 3, 4]                       # the root runs Mondays, the child not
+    res = replay.run_replay(_strategy(), _cfg(), MON, MON, children=[child],
+                            history_root=root, library_root=tmp_path / "no_library")
+    by = res.days_by_strategy.set_index("strategy")
+    assert by.loc["MyStrategy", "exit_reason"] == "stop"
+    assert not by.loc["MyChild", "traded"]
+    assert by.loc["MyChild", "skip_reason"] == "run_days"
+    assert _row(res, MON)["net"] == pytest.approx(by.loc["MyStrategy", "net"])
+
+
+def test_recorded_without_library_is_a_model_day_with_the_caveat(store, tmp_path):
+    res = _run(store, tmp_path, cfg=_cfg(price_source="recorded"), start=MON, end=MON)
+    assert _row(res, MON)["source"] == "model"
+    assert res.meta["source_days"] == {"model": 1, "recorded": 0}
+    assert res.meta["caveats"] == [replay.MODEL_CAVEAT]
+
+
+def test_recorded_day_counts_every_bar_and_keeps_the_caveat(store, tmp_path):
+    from spx_trade_desk.market.hours import ET
+    from tests.sim_chain_fixture import put_record, write_record
+    lib = tmp_path / "library"
+    lib.mkdir()
+    strikes = np.arange(3800.0, 4100.0, 5.0)
+    for mm in range(60):                                # snapshots 10:00..10:59 only
+        ts = datetime(MON.year, MON.month, MON.day, 10, mm, tzinfo=ET)
+        write_record(lib / f"{MON:%Y%m%d}.jsonl.gz", put_record(ts, SPOT, strikes, 0.15))
+    res = replay.run_replay(_strategy(), _cfg(price_source="recorded"), MON, MON,
+                            history_root=store, library_root=lib)
+    assert _row(res, MON)["source"] == "recorded"
+    bars = res.meta["source_bars"]
+    assert bars["recorded"] > 0 and bars["model"] > 0
+    assert bars["recorded"] + bars["model"] == 390
+    assert res.meta["caveats"] == [replay.MODEL_CAVEAT]     # most bars fell back to the model
+
+
+def test_summary_counts_stops_of_every_family_member():
+    def row(d, name, why, net):
+        r = {c: None for c in replay.DAY_COLUMNS}
+        r.update(date=d, traded=True, exit_reason=why, net=net, vix1d_entry=15.0, strategy=name)
+        return r
+    by = pd.DataFrame([row("2026-03-02", "P", "stop", -200.0), row("2026-03-02", "C", "stop", -50.0),
+                       row("2026-03-03", "P", "expired", 80.0)])
+    days = by[by["strategy"] == "P"][list(replay.DAY_COLUMNS)].copy()
+    days.loc[days["date"] == "2026-03-02", "net"] = -250.0
+    s = replay.summarize(days, by)
+    assert s["stops"] == 2
+    assert s["worst_days"][0] == {"date": "2026-03-02", "net": -250.0, "exit_reason": "stop+stop"}
+
+
+def test_cli_refuses_a_child_strategy(tmp_path):
+    import json
+    path = tmp_path / "strategies.json"
+    path.write_text(json.dumps({"MyStrategy": _strategy().to_dict(),
+                                "MyChild": _child().to_dict()}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="child of 'MyStrategy'"):
+        replay.main(["run", "--strategy", "MyChild", "--strategies", str(path)])
