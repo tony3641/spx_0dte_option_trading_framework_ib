@@ -743,6 +743,47 @@
             </div>
 
             <div class="settings-section">
+                <div class="settings-section-title">Data recording
+                    <span class="help" tabindex="0" aria-label="Data recording help">?
+                        <span class="tooltip" role="tooltip">Records the SPXW 0DTE option chain to the local chain library on every NYSE session (09:31 to the close), for replay and the simulator's pricing model. After the close the recorder refreshes the price history and rebuilds the pricing library. The recorder only reads market data; it never places orders.<br><br>Same as dashboard: the dashboard's own TWS / Gateway login records while the dashboard runs.<br><br>Separate login: a second, data-only connection (its own host, port and client ID) records instead. It exists because IB blocks a paper login's market data while the live account is logged in elsewhere (error 10197): point it at a login that does get data, for example the TWS you trade from. Use a client ID nothing else uses.<br><br>Apply saves to .env and restarts the recorder.<br><br>Status: Dark means recording is on during the session and nothing has been recorded for more than 5 minutes. Check the Log tab and the data connection.<br><br>Schedule: a Windows scheduled task runs the standalone capture on weekdays at 09:20 ET, so days the dashboard is closed are recorded too. It stays idle while the dashboard is recording. If Windows refuses to create it, the command to run by hand in cmd.exe is shown here.</span>
+                    </span>
+                </div>
+                <label class="settings-check">
+                    <input type="checkbox" id="setRecEnabled"> Record option chains every trading day
+                </label>
+                <div class="settings-radio-group" role="radiogroup" aria-label="Recording connection">
+                    <label class="settings-check">
+                        <input type="radio" name="setRecConn" id="setRecConnDashboard" value="dashboard" onchange="syncRecConnInputs()"> Same as dashboard
+                    </label>
+                    <label class="settings-check">
+                        <input type="radio" name="setRecConn" id="setRecConnSeparate" value="separate" onchange="syncRecConnInputs()"> Separate login
+                    </label>
+                </div>
+                <label class="settings-field">
+                    <span>Host</span>
+                    <input type="text" id="setRecHost" autocomplete="off">
+                </label>
+                <label class="settings-field">
+                    <span>Port</span>
+                    <input type="number" id="setRecPort" min="1" max="65535">
+                </label>
+                <label class="settings-field">
+                    <span>Client ID</span>
+                    <input type="number" id="setRecClientId" min="0">
+                </label>
+                <div class="settings-schedule">
+                    <button class="order-modal-cancel" id="setRecScheduleBtn" onclick="toggleRecSchedule()">Create daily schedule</button>
+                    <span class="settings-status off" id="setRecScheduleHint">-</span>
+                </div>
+                <div class="settings-status off" id="setRecStatus">-</div>
+                <div class="settings-result" id="setRecResult"></div>
+                <div class="order-modal-footer">
+                    <button class="order-modal-cancel" onclick="closeSettings()">Cancel</button>
+                    <button class="order-modal-confirm" id="setRecApplyBtn" onclick="applyRecordingSettings()">Apply Recording</button>
+                </div>
+            </div>
+
+            <div class="settings-section">
                 <div class="settings-section-title">Simulator</div>
                 <label class="settings-field">
                     <span>Worker processes</span>
