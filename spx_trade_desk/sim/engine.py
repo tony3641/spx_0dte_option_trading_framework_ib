@@ -14,6 +14,7 @@ better than the trigger (``"mark"``: a gap-through fills at the gap). With
 ``stop_check="extreme"`` and paths that carry bar lows, the stop also checks the mark at the
 low; the take profit stays on the close (conservative).
 """
+import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -148,7 +149,7 @@ def resolve_costs(cfg: SimRunConfig) -> Costs:
     An explicit ``commission_per_contract`` sets both commissions; ``None`` takes the fill
     calibration's separate open and close medians. ``stop_slippage`` is ticks x tick_size,
     ``None`` = the legacy ``stop_extra`` dollars, ``"calibrated"`` = the calibration's median
-    ticks. The calibration file is read only when a field asks for it; a missing calibration
+    ticks (a calibration without a slippage sample, median null, falls back like a missing one). The calibration file is read only when a field asks for it; a missing calibration
     falls back to 0 commission / ``stop_extra`` with one warning per field.
     """
     warnings: List[str] = []
@@ -165,11 +166,13 @@ def resolve_costs(cfg: SimRunConfig) -> Costs:
     if cfg.stop_slippage is None:
         slip = float(cfg.stop_extra)
     elif cfg.stop_slippage == "calibrated":
-        if cal is not None:
-            slip = float(cal.slippage_ticks["median"]) * cfg.tick_size
+        median = None if cal is None else cal.slippage_ticks.get("median")
+        if median is not None and math.isfinite(float(median)):
+            slip = float(median) * cfg.tick_size
         else:
             slip = float(cfg.stop_extra)
-            warnings.append(f"costs: no fill calibration; stop slippage = stop_extra "
+            why = "no fill calibration" if cal is None else "fill calibration has no slippage sample"
+            warnings.append(f"costs: {why}; stop slippage = stop_extra "
                             f"({cfg.stop_extra:.2f})")
     else:
         slip = float(cfg.stop_slippage) * cfg.tick_size

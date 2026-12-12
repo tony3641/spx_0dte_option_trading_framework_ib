@@ -213,6 +213,19 @@ def test_calibrated_costs_use_the_open_and_close_medians(monkeypatch):
     assert warnings == []
 
 
+@pytest.mark.parametrize("median", [None, float("nan")])
+def test_calibration_without_slippage_sample_falls_back_to_stop_extra(monkeypatch, median):
+    cal = SimpleNamespace(commission_open=0.60, commission_close=0.45,
+                          slippage_ticks={"median": median, "p25": None, "p75": None,
+                                          "p90": None, "n": 0})
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
+    cfg = SimRunConfig(strategy_name="T", stop_extra=0.20)
+    c_open, c_close, slip, warnings = resolve_costs(cfg)
+    assert (c_open, c_close) == (0.60, 0.45)           # the commissions still apply
+    assert slip == 0.20
+    assert len(warnings) == 1 and "slippage" in warnings[0]
+
+
 def test_calibrated_commission_charges_open_and_close_separately(monkeypatch):
     cal = SimpleNamespace(commission_open=0.60, commission_close=0.45,
                           slippage_ticks={"median": 0.0})

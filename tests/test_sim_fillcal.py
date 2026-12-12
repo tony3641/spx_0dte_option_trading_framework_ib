@@ -120,16 +120,51 @@ def _cell(when: datetime, bars) -> tuple:
 
 # ------------------------------------------------------------------------------ the c fit
 
+def _two_stage(cells: dict) -> tuple:
+    """Expected (cell values, level) for one bucket: {z node: (sum log c, n)}."""
+    total = sum(v[0] for v in cells.values())
+    n_b = sum(v[1] for v in cells.values())
+    level = total / (n_b + 20)
+    return {j: level + (sm - n * level) / (n + 20) for j, (sm, n) in cells.items()}, level
+
+
 def test_shrinkage_keeps_sparse_cell_near_one(store):
+    # The bucket's level is pinned near 0 by 200 entries at c = 1 in another z cell, so the
+    # two sparse entries at log c 0.5 only move their own cell a little.
+    flat = _planted_rows(store, FEB_A, 200, 0.0, z=-3.0)
     rows = _planted_rows(store, FEB_A, 2, 0.5)
+    cal = fillcal.fit(_frame(flat + rows), history_root=store, tables=_tables())
+    bars = history.load_day(FEB_A, root=store)
+    b, j = _cell(rows[0]["entry_ts"], bars)
+    assert _cell(flat[-1]["entry_ts"], bars)[0] == b
+    j0 = Z_NODE - 6                                          # Z_GRID[12] == -3.0
+    lc = cal.c_table.log_c
+    assert cal.c_table.counts[b, j] == 2 and cal.c_table.counts[b, j0] == 200
+    want, level = _two_stage({j: (1.0, 2), j0: (0.0, 200)})
+    assert lc[b, j] == pytest.approx(want[j], abs=1e-6)
+    assert 0.0 < lc[b, j] < 0.05
+    assert lc[b, j0] == pytest.approx(want[j0], abs=1e-6)
+    empty = [k for k in range(N_Z) if k not in (j, j0)]
+    assert np.allclose(lc[b, empty], level, atol=1e-9)       # empty cells take the level
+    others = [k for k in range(N_TAU) if k != b]
+    assert np.all(lc[others] == 0.0)                         # empty buckets: c = 1
+
+
+def test_level_recovered_per_tau_bucket(store):
+    zs = np.linspace(-4.0, -0.5, 20)                         # spread over 15 z cells
+    rows = []
+    for i, z in enumerate(zs):
+        rows += _planted_rows(store, FEB_A if i % 2 else FEB_B, 10, 0.3, z=float(z),
+                              start=time(11, 30, i))
     cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
-    b, j = _cell(rows[0]["entry_ts"], history.load_day(FEB_A, root=store))
-    assert cal.c_table.counts[b, j] == 2
-    assert 0.0 < cal.c_table.log_c[b, j] < 0.05
-    assert cal.c_table.log_c[b, j] == pytest.approx(2 * 0.5 / (2 + 20), abs=1e-6)
-    others = np.ones_like(cal.c_table.log_c, dtype=bool)
-    others[b, j] = False
-    assert np.all(cal.c_table.log_c[others] == 0.0)          # empty cells: c = 1
+    b = _cell(rows[0]["entry_ts"], history.load_day(FEB_B, root=store))[0]
+    assert {_cell(r["entry_ts"], history.load_day(r["entry_ts"].date(), root=store))[0]
+            for r in rows} == {b}
+    counts = cal.c_table.counts[b]
+    assert counts.sum() == 200 and (counts > 0).sum() >= 10 and (counts == 0).sum() >= 10
+    assert np.allclose(cal.c_table.log_c[b], 0.3, atol=0.03)  # every cell, empty ones too
+    assert cal.provenance["tau_level_n"][b] == 200
+    assert cal.provenance["tau_level_log_c"][b] == pytest.approx(60.0 / 220.0, abs=1e-6)
 
 
 def test_recovers_planted_c(store):
@@ -247,7 +282,8 @@ def test_holdout_excludes_odd_months(store):
     assert _cell(mar[0]["entry_ts"], history.load_day(MAR, root=store)) == (b, j)
     cal = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables())
     assert cal.c_table.counts[b, j] == 30
-    assert cal.c_table.log_c[b, j] == pytest.approx(30 * 0.15 / 50, abs=1e-6)
+    assert cal.c_table.log_c[b, j] == pytest.approx(_two_stage({j: (30 * 0.15, 30)})[0][j],
+                                                    abs=1e-6)
     p = cal.provenance
     assert p["split"] == "odd-months"
     assert p["train_months"] == ["2024-02"] and p["holdout_months"] == ["2024-03"]
@@ -255,7 +291,8 @@ def test_holdout_excludes_odd_months(store):
 
     every = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), holdout="none")
     assert every.c_table.counts[b, j] == 60
-    assert every.c_table.log_c[b, j] == pytest.approx((30 * 0.15 + 30 * 0.5) / 80, abs=1e-6)
+    want = _two_stage({j: (30 * 0.15 + 30 * 0.5, 60)})[0][j]
+    assert every.c_table.log_c[b, j] == pytest.approx(want, abs=1e-6)
     assert every.provenance["split"] == "none"
     assert every.provenance["holdout_months"] == []
     with pytest.raises(ValueError):

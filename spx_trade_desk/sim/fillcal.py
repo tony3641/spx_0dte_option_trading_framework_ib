@@ -3,7 +3,8 @@
 ``python -m spx_trade_desk.sim.fillcal build --statement A.csv [--statement B.csv ...]``
 reads IBKR Activity Statement CSVs (``tradelog.io.load_activity_statement``), replays each
 SPXW put-spread entry on its day in the local 1-minute history store (``sim.history``) and
-writes ``FILL_CALIBRATION_PATH`` (gitignored: it is fitted from private statements):
+writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under the repo root
+(``resources.HISTORY_DIR``; gitignored, because it is fitted from private statements):
 
 - **Skew correction c(z, tau).** Per put-spread entry (0DTE, deduped on
   ``(entry_ts, right, k_short, k_long)`` because a try that exits in pieces repeats its
@@ -12,9 +13,13 @@ writes ``FILL_CALIBRATION_PATH`` (gitignored: it is fitted from private statemen
   ``HistoricalModelSource``'s BSM spread mid equals the real credit (``brentq`` on
   [1e-3, 8]; real credits are taken as fills at mid). ``log(flat IV / model IV at the short
   strike with c = 1)`` is one sample, filed under the short strike's (tau bucket, nearest
-  z node) with z and tau exactly as ``HistoricalModelSource`` defines them. Each cell's
-  ``log_c = sum / (n + SHRINK_N)``, so sparse cells stay near 0 (c = 1) and empty cells are
-  exactly 0. The grid is ``pricing_tables.TAU_CENTERS`` x ``Z_GRID``; log c is stored.
+  z node) with z and tau exactly as ``HistoricalModelSource`` defines them. Two shrunk
+  stages: a per-tau-bucket level pooled over every z,
+  ``level[b] = sum(log c) / (n_b + SHRINK_N)``, then a per-cell residual on what is left,
+  ``resid = sum(log c - level[b]) / (n + SHRINK_N)``; the cell is ``level[b] + resid``. So a
+  sparse cell stays near its bucket's level, an empty cell takes the level, and a bucket
+  with no entries stays at 0 (c = 1). The grid is ``pricing_tables.TAU_CENTERS`` x
+  ``Z_GRID``; log c is stored. Beyond the z grid ``CTable`` blends to c = 1.
 - **Exit slippage.** Put-spread early closes that are a spread price at their second
   (``same_second_close``), not a roll, and at a loss (``exit_debit > credit``):
   ``(exit_debit - model mark) / TICK`` with the mark from the source built WITH the fitted
@@ -59,7 +64,7 @@ if TYPE_CHECKING:                                   # pragma: no cover
 logger = logging.getLogger(__name__)
 
 VERSION = 1
-SHRINK_N = 20                     # log_c = sum / (n + SHRINK_N): a cell needs ~20 fills to move
+SHRINK_N = 20                     # shrinkage: sum / (n + SHRINK_N), per bucket level and per cell
 TICK = 0.05                       # SPX spread tick, per spread
 IV_BRACKET = (1e-3, 8.0)          # calendar IV search range for the flat-IV solve
 HOLDOUTS = ("odd-months", "none")
@@ -193,6 +198,14 @@ def _flat_iv(src, t: int, spot: float, k_short: float, k_long: float,
     return float(brentq(gap, lo, hi, xtol=1e-12))
 
 
+def _two_stage(sums: np.ndarray, counts: np.ndarray):
+    """(log c per (tau bucket, z node), level per bucket): the bucket level pooled over z
+    plus the cell's shrunk residual around it (an empty cell is the level)."""
+    level = sums.sum(axis=1) / (counts.sum(axis=1) + SHRINK_N)            # (n_tau,)
+    resid = (sums - counts * level[:, None]) / (counts + SHRINK_N)
+    return level[:, None] + resid, level
+
+
 def _months(dates) -> List[str]:
     return sorted({f"{d.year:04d}-{d.month:02d}" for d in dates})
 
@@ -273,9 +286,10 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         sums[b, j] += math.log(flat / model_iv)
         counts[b, j] += 1
         used_days.append(day)
+    log_c, level = _two_stage(sums, counts)
     c_table = CTable(z_grid=np.asarray(Z_GRID, dtype=float),
                      tau_centers=np.asarray(TAU_CENTERS, dtype=float),
-                     log_c=sums / (counts + SHRINK_N), counts=counts)
+                     log_c=log_c, counts=counts)
 
     # --- exit slippage against the model mark with the fitted c
     stops = df[train & (df["right"] == "P") & (df["exit_kind"] == "early_close")
@@ -322,6 +336,9 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "fit_days": len(set(used_days)),
         "cells_n_ge_20": int((counts >= SHRINK_N).sum()),
         "shrink_n": SHRINK_N,
+        "fit": "two-stage: tau-bucket level + shrunk cell residual",
+        "tau_level_log_c": _plain(level.tolist()),
+        "tau_level_n": [int(n) for n in counts.sum(axis=1)],
         "tick": TICK,
         "slippage_rows": len(ticks),
         "slippage_skipped": dict(sorted(slip_skipped.items())),
@@ -477,6 +494,9 @@ def _summary(cal: FillCalibration, out: Path) -> str:
              f"  c fit: {p['rows']} entries used, {p['skipped']} skipped {p['skipped_by_reason']}",
              f"  cells: {int((np.asarray(cal.c_table.counts) > 0).sum())} filled, "
              f"{p['cells_n_ge_20']} with n >= {SHRINK_N}; log c range {rng}",
+             "  tau-bucket levels (log c, n): " + ", ".join(
+                 f"{fmt(v) if v is None else f'{v:+.3f}'} ({n})"
+                 for v, n in zip(p["tau_level_log_c"], p["tau_level_n"])),
              f"  slippage: n={s['n']} median {fmt(s['median'])} p90 {fmt(s['p90'])} ticks",
              f"  commissions: open rows {p['commission_open_rows']}, "
              f"close rows {p['commission_close_rows']}"]
