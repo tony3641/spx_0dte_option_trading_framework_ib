@@ -19,8 +19,9 @@ Places no orders.
 """
 import asyncio
 import logging
+import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -68,16 +69,19 @@ async def capture_session(ib, state, recorder: ChainRecorder, dashboard_heartbea
                           *, clock=now_et, epoch=time.time, mono=time.monotonic,
                           sleep=asyncio.sleep, fetch=_sweep,
                           on_data: Optional[Callable[[], None]] = None,
-                          pre_window_tick: Optional[Callable[[], None]] = None) -> int:
+                          pre_window_tick: Optional[Callable[[], None]] = None,
+                          failed_sweep_tick: Optional[Callable[[], None]] = None) -> int:
     """Capture until the session close; return the number of records written.
 
     A failed or empty sweep is not repeated before the recorder's interval has passed;
     MAX_FAILURES failures in a row end the session early. Idling while the dashboard is alive
     resets the failure count. ``dashboard_heartbeat=None`` defers to nobody (the
     separate-login capture is the dashboard's recorder). ``on_data`` runs after each sweep
-    that returned contracts, and ``pre_window_tick`` on each step before 09:31 ET: the
-    separate-login capture keeps the dashboard heartbeat fresh with them, so it goes stale
-    when the login stops delivering data.
+    that returned contracts, ``pre_window_tick`` on each step before 09:31 ET and
+    ``failed_sweep_tick`` after a failed sweep that does not end the session: the
+    separate-login capture keeps the dashboard heartbeat fresh with them, so one failed sweep
+    (followed by a record interval's back-off) never looks like a dead recorder, while a login
+    that stops delivering data lets it go stale.
     """
     written = 0
     failures = 0
@@ -115,6 +119,8 @@ async def capture_session(ib, state, recorder: ChainRecorder, dashboard_heartbea
                 if failures >= MAX_FAILURES:
                     logger.error("Capture stopping after repeated sweep failures")
                     return written
+                if failed_sweep_tick is not None:
+                    failed_sweep_tick()
         await sleep(STEP_S)
 
 
@@ -148,25 +154,61 @@ async def wait_for_turn(heartbeat: Path, *, clock=now_et, epoch=time.time,
         await sleep(IDLE_CHECK_S)
 
 
-async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep) -> None:
-    """Best effort, after ``day``'s close: once its bars are settled, refresh the history
-    store for ``day`` on this connection, then rebuild the pricing library. A refresh that
-    fails or that IB refuses is logged and never stops the rebuild."""
+def claim_after_close(day: date, root=None) -> bool:
+    """Claim ``day``'s after-close step for this process; False when another process has it.
+
+    The claim is a marker file ``.after-close-YYYYMMDD`` in the chain library, created with
+    ``O_CREAT | O_EXCL`` (atomic, so two recorders never both win) and holding the pid and
+    the claim time. It is never released: a step that fails is not retried. A claim that cannot
+    be written for another reason (disk, permissions) is logged and the step runs anyway.
+    """
+    root = Path(root) if root is not None else CHAIN_LIBRARY_DIR
+    path = root / f".after-close-{day:%Y%m%d}"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    except OSError as e:
+        logger.warning(f"After-close claim {path} could not be written ({e}); running the step anyway")
+        return True
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"pid={os.getpid()} claimed={datetime.now(ET).isoformat(timespec='seconds')}\n")
+    except OSError as e:
+        logger.warning(f"After-close claim {path} details not written: {e}")
+    return True
+
+
+async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) -> bool:
+    """Best effort, after ``day``'s close, run once per day across processes: once its bars
+    are settled, claim the step (``claim_after_close``), refresh the history store for ``day``
+    on this connection, then rebuild the pricing library. A refresh that fails or that IB
+    refuses is logged and never stops the rebuild. Returns whether this process ran it."""
     try:
         from spx_trade_desk.sim import history_fetch      # sim stays off the capture path
-        settled = (datetime.combine(day, session_close(day), tzinfo=ET)
-                   + history_fetch.SETTLED_AFTER_CLOSE)
-        wait = settled.timestamp() - clock().timestamp()
-        if wait > 0:
-            await sleep(wait)
-        res = await history_fetch.refresh(ib, day, until=day)
-        if "error" in res:
-            logger.warning(f"History refresh after the close: {res['error']}")
-        else:
-            logger.info(f"History refresh after the close: {res}")
+        settle = history_fetch.SETTLED_AFTER_CLOSE
     except Exception as e:
-        logger.warning(f"History refresh after the close failed: {e}")
+        logger.warning(f"History refresh after the close unavailable: {e}")
+        history_fetch, settle = None, timedelta(minutes=15)
+    settled = datetime.combine(day, session_close(day), tzinfo=ET) + settle
+    wait = settled.timestamp() - clock().timestamp()
+    if wait > 0:
+        await sleep(wait)
+    if not claim_after_close(day, root):
+        logger.info(f"The after-close step for {day} is claimed by another recorder; skipping it")
+        return False
+    if history_fetch is not None:
+        try:
+            res = await history_fetch.refresh(ib, day, until=day)
+            if "error" in res:
+                logger.warning(f"History refresh after the close: {res['error']}")
+            else:
+                logger.info(f"History refresh after the close: {res}")
+        except Exception as e:
+            logger.warning(f"History refresh after the close failed: {e}")
     await asyncio.to_thread(rebuild_pricing_library)
+    return True
 
 
 def _make_client() -> IBClient:
@@ -176,7 +218,8 @@ def _make_client() -> IBClient:
 async def _record_session(ib, state, recorder: ChainRecorder, defer_to: Optional[Path], *,
                           clock=now_et, epoch=time.time, mono=time.monotonic,
                           sleep=asyncio.sleep, on_data: Optional[Callable[[], None]] = None,
-                          pre_window_tick: Optional[Callable[[], None]] = None) -> Optional[int]:
+                          pre_window_tick: Optional[Callable[[], None]] = None,
+                          failed_sweep_tick: Optional[Callable[[], None]] = None) -> Optional[int]:
     """Subscribe and capture today's 0DTE chain; None when there is no 0DTE expiry today."""
     await setup_spx_subscription(ib, state)
     await setup_vix_subscription(ib, state)
@@ -191,7 +234,8 @@ async def _record_session(ib, state, recorder: ChainRecorder, defer_to: Optional
     await update_spx_es_prices(state)
     n = await capture_session(ib, state, recorder, defer_to, clock=clock, epoch=epoch,
                               mono=mono, sleep=sleep, on_data=on_data,
-                              pre_window_tick=pre_window_tick)
+                              pre_window_tick=pre_window_tick,
+                              failed_sweep_tick=failed_sweep_tick)
     logger.info(f"Session over: {n} records written to {recorder.root}")
     return n
 
@@ -200,28 +244,31 @@ async def run_capture_day(*, host: str, port: int, client_id: int, recorder: Cha
                           defer_to: Optional[Path] = None,
                           on_data: Optional[Callable[[], None]] = None,
                           pre_window_tick: Optional[Callable[[], None]] = None,
+                          failed_sweep_tick: Optional[Callable[[], None]] = None,
                           after_close_if_deferred: bool = True,
-                          after_close_on_early_stop: bool = True, make_client=None,
+                          after_close_on_early_stop: bool = True,
+                          after_close_only: bool = False, make_client=None,
                           connect=connect_ib, clock=now_et, epoch=time.time,
                           mono=time.monotonic, sleep=asyncio.sleep) -> Optional[int]:
     """One trading day on one IB connection; returns the records written.
 
     With ``defer_to`` the heartbeat is checked *before* connecting: while it is fresh nothing
     connects. If it stays fresh until the close, the after-close step still runs (connecting
-    then) unless ``after_close_if_deferred`` is False, in which case nothing connects at all;
-    with that flag False the after-close step is also skipped when this process connected but
-    wrote nothing (the other recorder covered the day and runs it). With
-    ``after_close_on_early_stop`` False a capture that ends before the close (repeated sweep
-    failures) returns at once without the after-close step, so the caller can reconnect.
+    then) unless ``after_close_if_deferred`` is False, in which case nothing connects at all.
+    With ``after_close_on_early_stop`` False a capture that ends before the close (repeated
+    sweep failures) returns at once without the after-close step, so the caller can reconnect.
+    ``after_close_only`` connects for the after-close step alone (a day whose capture ended
+    without it). The after-close step itself runs once per day across processes
+    (``claim_after_close``), so whichever recorder reaches it first does it.
     Returns None when nothing was captured: no session today, the other recorder covered it,
-    or no 0DTE expiry. Connection errors propagate.
+    no 0DTE expiry, or ``after_close_only``. Connection errors propagate.
     """
     today = clock().date()
     if not nyse_sessions(today, today):
         logger.info(f"{today} is not a trading session; nothing to capture")
         return None
-    turn = True
-    if defer_to is not None:
+    turn = not after_close_only
+    if defer_to is not None and not after_close_only:
         turn = await wait_for_turn(defer_to, clock=clock, epoch=epoch, sleep=sleep)
         if not turn and not after_close_if_deferred:
             logger.info("The dashboard recorded the whole session and runs the after-close step")
@@ -234,17 +281,15 @@ async def run_capture_day(*, host: str, port: int, client_id: int, recorder: Cha
         if turn:
             n = await _record_session(ib, state, recorder, defer_to, clock=clock, epoch=epoch,
                                       mono=mono, sleep=sleep, on_data=on_data,
-                                      pre_window_tick=pre_window_tick)
+                                      pre_window_tick=pre_window_tick,
+                                      failed_sweep_tick=failed_sweep_tick)
             if n is None:
                 return None
             if not after_close_on_early_stop and clock().time() < session_close(today):
                 logger.warning(f"Capture stopped early after {n} records; not running the "
                                f"after-close step yet")
                 return n
-            if n == 0 and not after_close_if_deferred:
-                logger.info("Nothing recorded here today; the dashboard runs the after-close step")
-                return n
-        await after_close(ib, today, clock=clock, sleep=sleep)
+        await after_close(ib, today, clock=clock, sleep=sleep, root=recorder.root)
         return n
     finally:
         ib.disconnect()
@@ -279,8 +324,10 @@ class InProcessCapture:
     a sweep that returned data. A login that delivers nothing for HEARTBEAT_STALE_S lets a
     scheduled standalone capture take over.
 
-    A failed connect, or a capture that stops before the close, is retried after RETRY_S;
-    after a day (or outside a session) it sleeps until 09:20 ET of the next day.
+    A failed connect, or a capture that stops before the close, is retried after RETRY_S.
+    If such a retry wakes after the close, it connects once for the day's after-close step
+    (which runs only if no other recorder claimed it). After a day (or outside a session) it
+    sleeps until 09:20 ET of the next day.
     """
 
     RETRY_S = 120.0
@@ -339,18 +386,21 @@ class InProcessCapture:
         return datetime.combine(d + timedelta(days=1), record_settings.CAPTURE_START_ET, tzinfo=ET)
 
     async def _loop(self, host: str, port: int, client_id: int) -> None:
+        pending: Optional[date] = None      # a day whose capture ended without its after-close step
         while True:
             t = self._clock()
             d = t.date()
             start = datetime.combine(d, record_settings.CAPTURE_START_ET, tzinfo=ET)
-            if nyse_sessions(d, d) and start <= t and t.time() < session_close(d):
+            session = bool(nyse_sessions(d, d))
+            if session and start <= t and t.time() < session_close(d):
+                pending = d
                 self.recorder.touch_heartbeat()          # claim the day before connecting
                 try:
                     await self._run_day(
                         host=host, port=port, client_id=client_id, recorder=self.recorder,
                         defer_to=None, on_data=self.recorder.touch_heartbeat,
-                        pre_window_tick=self._keepalive, after_close_on_early_stop=False,
-                        make_client=self._make_client)
+                        pre_window_tick=self._keepalive, failed_sweep_tick=self._keepalive,
+                        after_close_on_early_stop=False, make_client=self._make_client)
                 except Exception as e:
                     logger.warning(f"Chain capture on {host}:{port} failed: {e}; "
                                    f"retrying in {self.RETRY_S:.0f}s")
@@ -364,6 +414,18 @@ class InProcessCapture:
                                    f"reconnecting in {self.RETRY_S:.0f}s")
                     await self._sleep(self.RETRY_S)
                     continue
+                pending = None                           # ran through the close and its step
+            elif pending == d and session and t.time() >= session_close(d):
+                pending = None
+                try:
+                    await self._run_day(
+                        host=host, port=port, client_id=client_id, recorder=self.recorder,
+                        after_close_only=True, make_client=self._make_client)
+                except Exception as e:
+                    logger.warning(f"After-close step on {host}:{port} failed: {e}")
+                finally:
+                    self.ib = None
+                t = self._clock()
             nxt = self._next_start(t)
             await self._sleep(max(0.0, nxt.timestamp() - t.timestamp()))
 

@@ -1,4 +1,5 @@
 """Standalone capture: idles while the dashboard records, takes over when it stops."""
+import asyncio
 import gzip
 import json
 import os
@@ -16,9 +17,11 @@ from spx_trade_desk.market.quote_book import QuoteBook
 
 
 @pytest.fixture(autouse=True)
-def full_day(monkeypatch):
+def full_day(monkeypatch, tmp_path):
     monkeypatch.setattr(rec_mod, "is_short_trading_day", lambda d=None: False)
     monkeypatch.setattr(cap, "update_spx_es_prices", _noop)
+    # the after-close claim marker defaults to the chain library: keep it in tmp_path
+    monkeypatch.setattr(cap, "CHAIN_LIBRARY_DIR", tmp_path / "library")
 
 
 async def _noop(*a, **k):
@@ -529,8 +532,8 @@ async def test_standalone_waits_a_grace_so_a_claim_at_0920_wins(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deferred_flag,runs", [(False, False), (True, True)])
-async def test_standalone_that_wrote_nothing_skips_the_after_close_step_in_separate_mode(
+@pytest.mark.parametrize("deferred_flag,runs", [(False, True), (True, True)])
+async def test_a_connected_standalone_reaches_the_after_close_step_and_the_claim_decides(
         tmp_path, monkeypatch, deferred_flag, runs):
     clock = FakeClock(datetime(2026, 10, 5, 9, 20, tzinfo=ET))
     steps = []
@@ -571,3 +574,118 @@ async def test_early_stop_returns_without_the_after_close_step_when_asked(tmp_pa
         connect=FakeConnect(clock), clock=clock.now, epoch=clock.epoch, mono=clock.mono,
         sleep=clock.sleep)
     assert n == 2 and steps == [] and ib.disconnects == 1
+
+
+# ---- fix round 2: single-owner after-close step, failed sweeps keep the heartbeat ---------
+
+def _counting_steps(monkeypatch, refresh_error=None):
+    from spx_trade_desk.sim import history_fetch, library
+    steps = []
+
+    async def refresh(ib, since, root=None, until=None):
+        steps.append("refresh")
+        await asyncio.sleep(0)                  # let a contender interleave
+        if refresh_error is not None:
+            raise refresh_error
+        return {"SPX": 1}
+    monkeypatch.setattr(history_fetch, "refresh", refresh)
+    monkeypatch.setattr(library, "build_and_write",
+                        lambda *a, **k: steps.append("rebuild") or {"days": 1})
+    return steps
+
+
+@pytest.mark.asyncio
+async def test_two_contenders_run_the_after_close_step_exactly_once(tmp_path, monkeypatch):
+    steps = _counting_steps(monkeypatch)
+    now = lambda: datetime(2026, 10, 5, 16, 20, tzinfo=ET)
+    ran = await asyncio.gather(
+        cap.after_close(object(), now().date(), clock=now, root=tmp_path),
+        cap.after_close(object(), now().date(), clock=now, root=tmp_path))
+    assert sorted(ran) == [False, True]
+    assert steps == ["refresh", "rebuild"]
+    assert "pid=" in (tmp_path / ".after-close-20261005").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_after_close_step_keeps_its_claim(tmp_path, monkeypatch):
+    steps = _counting_steps(monkeypatch, refresh_error=ConnectionError("socket closed"))
+    now = lambda: datetime(2026, 10, 5, 16, 20, tzinfo=ET)
+    assert await cap.after_close(object(), now().date(), clock=now, root=tmp_path) is True
+    assert await cap.after_close(object(), now().date(), clock=now, root=tmp_path) is False
+    assert steps == ["refresh", "rebuild"]                    # not retried
+
+
+def test_the_claim_is_per_day(tmp_path):
+    assert cap.claim_after_close(datetime(2026, 10, 5).date(), tmp_path) is True
+    assert cap.claim_after_close(datetime(2026, 10, 5).date(), tmp_path) is False
+    assert cap.claim_after_close(datetime(2026, 10, 6).date(), tmp_path) is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_slow_window_sweep_does_not_let_the_heartbeat_go_stale(tmp_path, app_state):
+    clock = FakeClock(datetime(2026, 10, 5, 10, 0, tzinfo=ET))
+    touches = []
+
+    class Rec(ChainRecorder):
+        def touch_heartbeat(self):
+            touches.append(clock.t)
+
+    rec = Rec(tmp_path, source="separate")
+    calls = {"n": 0}
+
+    async def flaky(*a, **k):
+        calls["n"] += 1
+        await clock.sleep(20)                   # a sweep takes time
+        if calls["n"] == 2:
+            raise RuntimeError("pacing violation")
+        return [OptionData(7700.0, "P", bid=1.0)]
+
+    async def sleep(s):
+        await clock.sleep(s)
+        if clock.t >= datetime(2026, 10, 5, 10, 15, tzinfo=ET):
+            clock.t = datetime(2026, 10, 5, 16, 0, tzinfo=ET)
+
+    await cap.capture_session(None, _state(app_state), rec, None, clock=clock.now,
+                              epoch=clock.epoch, mono=clock.mono, sleep=sleep, fetch=flaky,
+                              on_data=rec.touch_heartbeat, failed_sweep_tick=rec.touch_heartbeat)
+    assert calls["n"] >= 4
+    in_session = [t for t in touches if t.hour < 16]
+    gaps = [(b - a).total_seconds() for a, b in zip(in_session, in_session[1:])]
+    assert gaps and max(gaps) < cap.HEARTBEAT_STALE_S
+
+
+@pytest.mark.asyncio
+async def test_the_session_ending_failure_does_not_touch(tmp_path, app_state):
+    clock = FakeClock(datetime(2026, 10, 5, 15, 50, tzinfo=ET))
+    ticks = []
+
+    async def broken(*a, **k):
+        raise RuntimeError("no data")
+
+    await cap.capture_session(None, _state(app_state), ChainRecorder(tmp_path, "separate"), None,
+                              clock=clock.now, epoch=clock.epoch, mono=clock.mono,
+                              sleep=clock.sleep, fetch=broken,
+                              failed_sweep_tick=lambda: ticks.append(1))
+    assert len(ticks) == cap.MAX_FAILURES - 1
+
+
+@pytest.mark.asyncio
+async def test_after_close_only_connects_and_runs_just_the_step(tmp_path, monkeypatch):
+    clock = FakeClock(datetime(2026, 10, 5, 16, 1, tzinfo=ET))
+    roots = []
+
+    async def no_session(*a, **k):
+        raise AssertionError("no capture in after_close_only")
+    monkeypatch.setattr(cap, "_record_session", no_session)
+
+    async def after_close(ib, day, root=None, **kw):
+        roots.append(root)
+    monkeypatch.setattr(cap, "after_close", after_close)
+    connect, ib = FakeConnect(clock), FakeIB()
+    rec = ChainRecorder(tmp_path, "separate")
+    out = await cap.run_capture_day(
+        host="10.1.2.3", port=4102, client_id=321, recorder=rec, after_close_only=True,
+        make_client=lambda: ib, connect=connect, clock=clock.now, epoch=clock.epoch,
+        mono=clock.mono, sleep=clock.sleep)
+    assert out is None and len(connect.calls) == 1 and ib.disconnects == 1
+    assert roots == [rec.root]

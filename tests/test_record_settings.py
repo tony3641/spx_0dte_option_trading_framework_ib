@@ -291,6 +291,7 @@ async def test_in_process_capture_records_on_the_configured_endpoint(tmp_path, a
     assert (kw["host"], kw["port"], kw["client_id"]) == ("10.1.2.3", 4102, 321)
     assert kw["defer_to"] is None                          # the dashboard's own recorder
     assert kw["after_close_on_early_stop"] is False
+    assert kw["failed_sweep_tick"] == m._keepalive
     assert kw["recorder"].heartbeat == ChainRecorder(tmp_path, "dashboard").heartbeat
     assert kw["recorder"].source == "separate"
     await m.stop()
@@ -399,6 +400,50 @@ def test_keepalive_touches_only_while_connected(tmp_path):
     m.ib = SimpleNamespace(connected=True)
     m._keepalive()
     assert hb.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["early_stop", "raises"])
+async def test_a_run_ending_just_before_the_close_still_gets_the_after_close_step(tmp_path,
+                                                                                ending):
+    clock = Clock(at(15, 59))
+    calls = []
+    done = asyncio.Event()
+
+    async def run_day(**kw):
+        calls.append((clock.t, kw.get("after_close_only", False)))
+        if len(calls) == 1:
+            clock.t = at(15, 59, 30)
+            if ending == "raises":
+                raise ConnectionError("socket closed")
+            return 0
+        done.set()
+        await asyncio.Event().wait()
+
+    m = cap.InProcessCapture(tmp_path, run_day=run_day, clock=clock.now, sleep=clock.sleep)
+    await m.restart(rs.RecordSettings(connection="separate"))
+    await asyncio.wait_for(done.wait(), 1)
+    assert calls[0] == (at(15, 59), False)
+    assert calls[1][1] is True and calls[1][0] >= at(16, 0)
+    await m.stop()
+
+
+@pytest.mark.asyncio
+async def test_no_after_close_attempt_for_a_day_that_never_ran(tmp_path):
+    clock = Clock(at(17, 0))                    # dashboard started after the close
+    calls = []
+    done = asyncio.Event()
+
+    async def run_day(**kw):
+        calls.append((clock.t, kw.get("after_close_only", False)))
+        done.set()
+        await asyncio.Event().wait()
+
+    m = cap.InProcessCapture(tmp_path, run_day=run_day, clock=clock.now, sleep=clock.sleep)
+    await m.restart(rs.RecordSettings(connection="separate"))
+    await asyncio.wait_for(done.wait(), 1)
+    assert calls == [(at(9, 20, day=6), False)]          # next morning, a normal day run
+    await m.stop()
 
 
 # ---- read-only ------------------------------------------------------------------
