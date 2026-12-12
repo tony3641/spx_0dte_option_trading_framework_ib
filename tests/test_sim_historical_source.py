@@ -137,3 +137,19 @@ def test_c_table_scales_iv_and_expiry_bar_is_intrinsic():
     Sx = float(day.close[last])
     Kx = np.array([Sx - 10.0, Sx + 10.0])
     assert np.array_equal(plain.mark(last, Sx, Kx, 0.0), np.maximum(Kx - Sx, 0.0))
+
+
+def test_z_and_iv_cal_are_the_ones_mark_prices_with():
+    day, tables = _day(), _tables()
+    zg = np.asarray(Z_GRID)
+    c = CTable(z_grid=zg, tau_centers=np.asarray(TAU_CENTERS),
+               log_c=np.full((N_TAU, len(zg)), 0.1), counts=np.ones((N_TAU, len(zg))))
+    for src in (HistoricalModelSource(day, tables, None), HistoricalModelSource(day, tables, c)):
+        t = 90
+        S = float(day.close[t])
+        K = np.array([S - 40.0, S - 15.0, S + 5.0])
+        sw = src.atm(t) * math.sqrt(float(src.t_cal[t]))
+        assert np.allclose(src.z(t, S, K), np.log(K / S) / sw, rtol=1e-12)
+        iv = src.iv_cal(t, S, K)
+        expected = bsm_put(S, K, float(src.t_sim[t]), src.rate, iv * CAL_TO_SIM)
+        assert np.allclose(src.mark(t, S, K), expected, rtol=1e-12, atol=1e-12)

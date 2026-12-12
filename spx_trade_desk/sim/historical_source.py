@@ -107,6 +107,16 @@ class HistoricalModelSource:
         """Calendar-unit ATM IV at bar t."""
         return float(self.vix1d[t]) / 100.0 * self.atm_scale
 
+    def z(self, t: int, spot: float, strikes) -> np.ndarray:
+        """z of ``strikes`` at bar t and ``spot``: ln(K / S) / (ATM(t) * sqrt(T_cal))."""
+        m = np.log(np.asarray(strikes, dtype=float) / float(spot))
+        return m / (self.atm(t) * math.sqrt(float(self.t_cal[t])))
+
+    def iv_cal(self, t: int, spot: float, strikes) -> np.ndarray:
+        """Calendar-unit IV of ``strikes`` at bar t and ``spot``: the IV ``mark`` prices with
+        (c included when the source has a ``c_table``), divided back by CAL_TO_SIM."""
+        return self._iv_sim(np.log(np.asarray(strikes, dtype=float) / float(spot)), t) / CAL_TO_SIM
+
     def _iv_sim(self, m: np.ndarray, t: int) -> np.ndarray:
         atm = self.atm(t)
         sw = atm * math.sqrt(float(self.t_cal[t]))
