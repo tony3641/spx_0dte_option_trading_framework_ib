@@ -48,7 +48,6 @@ MONTH_TIMEOUT_S = 120.0
 DAY_TIMEOUT_S = 30.0
 STOP_CODES = (162, 10197)
 SETTLED_AFTER_CLOSE = timedelta(minutes=15)
-RECORD_CLIENT_ID_DEFAULT = 98           # Task 11 moves this into the recorder settings
 _EPOCH_RANGE = (1e9, 1e10)              # 2001..2286: anything else is not epoch seconds
 _sleep = asyncio.sleep                  # tests replace it
 
@@ -238,15 +237,17 @@ def _make_client():
     return IBClient()
 
 
-def _record_client_id() -> int:
-    return config._get_setting("RECORD_IB_CLIENT_ID", RECORD_CLIENT_ID_DEFAULT, int)
-
-
 def cli_refresh(since: Optional[date], until: Optional[date], root=None) -> int:
-    """Connect with ``IB_HOST`` / ``IB_PORT`` and ``RECORD_IB_CLIENT_ID``, refresh, print."""
+    """Connect to the recorder's endpoint (``record_settings``: the dashboard's
+    ``IB_HOST`` / ``IB_PORT`` in ``dashboard`` mode, the data login in ``separate`` mode) with
+    ``RECORD_IB_CLIENT_ID``, refresh, print."""
+    from spx_trade_desk.market import record_settings
+
     async def run() -> dict:
+        s = record_settings.load_settings()
+        host, port = s.endpoint(config.IB_HOST, config.IB_PORT)
         ib = _make_client()
-        await ib.connect(config.IB_HOST, config.IB_PORT, _record_client_id())
+        await ib.connect(host, port, s.client_id)
         try:
             return await refresh(ib, since, root=root, until=until)
         finally:

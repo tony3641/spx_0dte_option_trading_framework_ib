@@ -204,8 +204,13 @@ def test_last_complete_session():
     assert history_fetch.last_complete_session(at(2026, 7, 4, 12, 0)) == JUL2
 
 
-def test_cli_refresh_uses_record_client_id(tmp_path, mock_ib, no_sleep, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", ["dashboard", "separate"])
+def test_cli_refresh_uses_record_client_id(tmp_path, mock_ib, no_sleep, monkeypatch, capsys,
+                                           mode):
     monkeypatch.setenv("RECORD_IB_CLIENT_ID", "4242")
+    monkeypatch.setenv("RECORD_CONNECTION", mode)
+    monkeypatch.setenv("RECORD_IB_HOST", "10.1.2.3")
+    monkeypatch.setenv("RECORD_IB_PORT", "4102")
     mock_ib.historical_bars_responder = _responder()
     monkeypatch.setattr(history_fetch, "_make_client", lambda: mock_ib)
     root = tmp_path / "store"
@@ -215,8 +220,8 @@ def test_cli_refresh_uses_record_client_id(tmp_path, mock_ib, no_sleep, monkeypa
 
     assert rc == 0
     connect = [c for c in mock_ib.call_log if c["method"] == "connect"]
-    assert [(c["host"], c["port"], c["client_id"]) for c in connect] == [
-        (config.IB_HOST, config.IB_PORT, 4242)]
+    endpoint = (config.IB_HOST, config.IB_PORT) if mode == "dashboard" else ("10.1.2.3", 4102)
+    assert [(c["host"], c["port"], c["client_id"]) for c in connect] == [(*endpoint, 4242)]
     assert mock_ib.call_log[-1]["method"] == "disconnect"
     assert "SPX: 1" in capsys.readouterr().out
     assert history.trading_days(JUL1, JUL1, root=root) == [JUL1]

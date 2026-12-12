@@ -463,8 +463,24 @@ def lifespan_stub(monkeypatch, app_state, request):
     def fake_loops(ib, state, bcast, *, recorder):
         calls.append(("loops", recorder))
 
-    for name in ("ib", "broadcast_fn", "discord_manager"):    # the lifespan assigns these globals
+    class FakeCapture:                                  # never connects a second IB client
+        def __init__(self):
+            self.running = False
+
+        async def restart(self, settings):
+            calls.append(("capture_restart", settings.connection))
+            self.running = settings.enabled and settings.connection == "separate"
+
+        async def stop(self):
+            calls.append("capture_stop")
+            self.running = False
+
+    for name in ("ib", "broadcast_fn", "discord_manager", "capture_manager"):   # lifespan globals
         monkeypatch.setattr(server, name, None)
+    monkeypatch.setattr(server, "InProcessCapture", FakeCapture)
+    monkeypatch.setattr(server.record_settings, "load_settings",
+                        lambda: server.record_settings.RecordSettings())
+    monkeypatch.setattr(server.chain_recorder, "active", True)
     monkeypatch.setattr(server, "state", app_state)
     monkeypatch.setattr(server, "IBClient", lambda: object())
     monkeypatch.setattr(server, "DiscordSettingsManager", FakeDiscord)
@@ -500,3 +516,26 @@ async def test_a_failed_first_boot_keeps_serving_and_starts_no_loops(lifespan_st
         async with server.lifespan(None):                  # the app still comes up
             assert not any(isinstance(c, tuple) and c[0] == "loops" for c in calls)
     assert "Startup failed: refused" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_separate_mode_starts_the_capture_outside_the_loops_and_mutes_the_quote_book(
+        lifespan_stub, monkeypatch):
+    server, calls, _ = lifespan_stub
+    monkeypatch.setattr(server.record_settings, "load_settings",
+                        lambda: server.record_settings.RecordSettings(connection="separate"))
+    async with server.lifespan(None):
+        assert ("capture_restart", "separate") in calls
+        assert server.capture_manager.running
+        assert server.chain_recorder.active is False          # nothing double-recorded
+        assert server.capture_manager not in server.state.background_tasks
+    assert "capture_stop" in calls                            # cancelled on shutdown
+
+
+@pytest.mark.asyncio
+async def test_dashboard_mode_keeps_the_quote_book_recorder(lifespan_stub):
+    server, calls, _ = lifespan_stub
+    async with server.lifespan(None):
+        assert ("capture_restart", "dashboard") in calls
+        assert not server.capture_manager.running
+        assert server.chain_recorder.active is True

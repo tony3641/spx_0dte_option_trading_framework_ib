@@ -78,12 +78,30 @@ def build_record(book, expiry, spot, vix, vix1d, source, t: datetime, now_mono: 
 
 
 class ChainRecorder:
-    def __init__(self, root, source: str = "dashboard"):
+    """Appends records to the day file and touches its heartbeat.
+
+    ``heartbeat`` defaults to ``.heartbeat-<source>``; the separate-login capture writes the
+    dashboard's heartbeat, because it records on the dashboard's behalf. ``active = False``
+    makes the recorder inert (no record, no heartbeat touch): the dashboard's quote-book
+    recorder in ``separate`` mode or with recording off. ``today_counts`` gives the records
+    this instance wrote on a day (the status line's cheap source).
+    """
+
+    def __init__(self, root, source: str = "dashboard", heartbeat: Optional[Path] = None):
         self.root = Path(root)
         self.source = source
-        self.heartbeat = self.root / f".heartbeat-{source}"
+        self.heartbeat = Path(heartbeat) if heartbeat is not None else self.root / f".heartbeat-{source}"
+        self.active = True
         self._last: Optional[datetime] = None
         self._flow_after: Optional[str] = None    # newest flow minute already written
+        self._count_day: Optional[date] = None
+        self._count = 0
+
+    def today_counts(self, day: date) -> Tuple[int, Optional[datetime]]:
+        """(records written on ``day``, time of the last one) by this instance."""
+        if self._count_day != day:
+            return 0, None
+        return self._count, self._last
 
     def due(self, t: datetime) -> bool:
         iv = record_interval(t)
@@ -96,11 +114,16 @@ class ChainRecorder:
         with gzip.open(path, "at", encoding="utf-8") as f:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
         self._last = t          # before the touch: a touch failure must not repeat the record
+        if self._count_day != t.date():
+            self._count_day, self._count = t.date(), 0
+        self._count += 1
         self.touch_heartbeat()
         return path
 
     def touch_heartbeat(self) -> None:
-        """Liveness mark for the standalone capture. Never raises."""
+        """Liveness mark for the standalone capture. Never raises; no-op while inactive."""
+        if not self.active:
+            return
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             self.heartbeat.touch()
@@ -108,7 +131,7 @@ class ChainRecorder:
             logger.warning(f"Chain recorder heartbeat touch failed: {e}")
 
     def maybe_record(self, state, t: datetime, now_mono: float) -> bool:
-        if (not self.due(t) or state.expiration != f"{t:%Y%m%d}"
+        if (not self.active or not self.due(t) or state.expiration != f"{t:%Y%m%d}"
                 or len(state.quote_book) == 0 or not state.spx_price > 0):
             return False
         flow = covered = None
