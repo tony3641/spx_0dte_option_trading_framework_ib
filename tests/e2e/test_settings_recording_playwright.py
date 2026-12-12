@@ -92,8 +92,11 @@ def _open_modal(p, url, fake, before_open=None):
     if before_open:
         page.evaluate(before_open)
     page.click("#settingsBtn")
-    page.wait_for_function("() => document.getElementById('setRecApplyBtn').disabled === false"
-                           " || document.getElementById('setRecResult').textContent !== ''")
+    # loadSettings has finished: only it checks a connection radio (none is checked in the HTML) on a
+    # successful load, and only it writes "Failed to load" on a failed one. Each section is filled in
+    # the same synchronous step after all five requests settle, so the whole form is in place.
+    page.wait_for_function("() => document.querySelector('input[name=setRecConn]:checked') !== null"
+                           " || document.getElementById('setRecResult').textContent.startsWith('Failed to load')")
     page.wait_for_function("() => document.getElementById('setRecStatus').textContent !== '-'")
     page.wait_for_function("() => document.getElementById('setRecScheduleHint').textContent !== '-'")
     return browser, page, errors
