@@ -659,6 +659,8 @@ def _isolate_sim_pricing_library(tmp_path_factory, monkeypatch):
     from spx_trade_desk.sim import library
     monkeypatch.setattr(library, "MODEL_PATH",
                         tmp_path_factory.getbasetemp() / "no_chain_library" / "pricing_model.json")
+    monkeypatch.setattr(library, "CHAIN_LIBRARY_DIR",
+                        tmp_path_factory.getbasetemp() / "no_chain_library")
     monkeypatch.setattr(sim_data, "load_vix1d_daily", lambda period="2y": {})
 
 

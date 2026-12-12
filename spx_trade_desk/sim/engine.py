@@ -203,13 +203,21 @@ def entry_fill_credit(cfg: SimRunConfig, mid_credit: float, natural_credit: floa
 def _ensure_source(model: CalibratedModel, cfg: SimRunConfig, source: Optional[PriceSource],
                    steps: int) -> PriceSource:
     if source is not None:
+        # A source prices a fixed clock (tau per bar); paths of another length would price
+        # every bar at the wrong time to the close. Sources without ``steps`` are scripted.
+        src_steps = getattr(source, "steps", None)
+        if src_steps is not None and int(src_steps) != int(steps):
+            raise ValueError(f"price source has {src_steps} steps but the paths have {steps}")
         return source
     return ZModelSource(build_pricing_model(model, cfg), steps, BAR_SECONDS_GET(cfg))
 
 
 def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               paths, ladder: np.ndarray, per_path_start=None, k: Optional[float] = None,
-              source: Optional[PriceSource] = None) -> EntryState:
+              source: Optional[PriceSource] = None,
+              vix_series: Optional[np.ndarray] = None) -> EntryState:
+    """``vix_series`` (steps,) is a real per-bar VIX (replay): the VIX gate reads it at the
+    bar instead of mapping each path's sigma through ``vix_map`` (Monte Carlo, the default)."""
     n, steps = paths.spots.shape
     source = _ensure_source(model, cfg, source, steps)
     bar_secs = BAR_SECONDS_GET(cfg)
@@ -278,10 +286,13 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         adelta = np.abs(q_t.delta)
         short_ok = (adelta >= cond["dmin"]) & (adelta <= cond["dmax"])
         if cond["vix"] is not None:
-            v = vix_map(model, paths.sigmas[:, t])
             from spx_trade_desk.strategy.engine import _passes_bucket, _bucket_params   # same bucket semantics
             op, lo, hi = _bucket_params(cond["vix"], "vix")
-            vok = _passes_bucket(v, op, lo, hi)
+            if vix_series is not None:                         # one real VIX for every path
+                vok = np.full(n, bool(_passes_bucket(float(vix_series[t]), op, lo, hi)))
+            else:
+                v = vix_map(model, paths.sigmas[:, t])
+                vok = _passes_bucket(v, op, lo, hi)
         else:
             vok = np.ones(n, dtype=bool)
         cand = todo & vok
@@ -435,9 +446,11 @@ def run_cell(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
              paths, ladder: np.ndarray, sl_multiplier: Optional[float] = None,
              k: Optional[float] = None,
              source: Optional[PriceSource] = None,
-             costs: Optional[Costs] = None) -> List[TrialResult]:
+             costs: Optional[Costs] = None,
+             vix_series: Optional[np.ndarray] = None) -> List[TrialResult]:
     source = _ensure_source(model, cfg, source, paths.spots.shape[1])
-    entry = run_entry(model, cfg, strategy, paths, ladder, k=k, source=source)
+    entry = run_entry(model, cfg, strategy, paths, ladder, k=k, source=source,
+                      vix_series=vix_series)
     return run_exits(model, cfg, strategy, paths, ladder, entry,
                      sl_multiplier=sl_multiplier, source=source, costs=costs)
 
@@ -499,13 +512,15 @@ def trigger_minutes(parent_results: List[TrialResult], child: Strategy,
 
 def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
                children: List[Strategy], paths, ladder: np.ndarray,
-               source: Optional[PriceSource] = None, costs: Optional[Costs] = None):
+               source: Optional[PriceSource] = None, costs: Optional[Costs] = None,
+               vix_series: Optional[np.ndarray] = None):
     """Root cell (its own stop multiplier — SL/k sweeps are rejected in family mode);
     children re-enter per their own triggers/rules."""
     source = _ensure_source(model, cfg, source, paths.spots.shape[1])
     if costs is None:
         costs = resolve_costs(cfg)
-    root_results = run_cell(model, cfg, root, paths, ladder, source=source, costs=costs)
+    root_results = run_cell(model, cfg, root, paths, ladder, source=source, costs=costs,
+                            vix_series=vix_series)
     results = {root.name: root_results}
     total = np.array([r.pnl for r in root_results])
     bar_secs = BAR_SECONDS_GET(cfg)
@@ -517,7 +532,8 @@ def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
         starts_c = np.where(eligible, starts, paths.spots.shape[1])   # never-eligible -> out of range
         child_results = run_exits(
             model, cfg, child, paths, ladder,
-            run_entry(model, cfg, child, paths, ladder, per_path_start=starts_c, source=source),
+            run_entry(model, cfg, child, paths, ladder, per_path_start=starts_c, source=source,
+                      vix_series=vix_series),
             sl_multiplier=None, source=source, costs=costs)     # child keeps its own stop
         results[child.name] = child_results
         total = total + np.array([r.pnl if r.entered else 0.0 for r in child_results])
