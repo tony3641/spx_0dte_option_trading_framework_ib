@@ -1,0 +1,139 @@
+# tests/test_sim_historical_source.py
+"""HistoricalModelSource prices a real day's puts from the day's own VIX1D (invented data)."""
+import math
+from datetime import date, time
+
+import numpy as np
+import pytest
+
+from spx_trade_desk.sim.clock import CAL_TO_SIM, sim_rate, t_cal, t_sim
+from spx_trade_desk.sim.historical_source import CTable, HistoricalModelSource
+from spx_trade_desk.sim.history import DayBars
+from spx_trade_desk.sim.price_source import PriceSource, Quote
+from spx_trade_desk.sim.pricing import RISK_FREE_RATE, bsm_put
+from spx_trade_desk.sim.pricing_model import ratio_at, tau_row_weights
+from spx_trade_desk.sim.pricing_tables import (G_TAU, N_MID, N_TAU, TAU_CENTERS, Z_GRID,
+                                               PricingTables)
+
+DAY = date(2031, 3, 4)          # invented
+
+
+def _tables() -> PricingTables:
+    # Invented skewed smile: richer puts below the money, slightly steeper near expiry.
+    f = np.stack([1.0 - (0.04 + 0.005 * b) * Z_GRID for b in range(N_TAU)])
+    hs = np.tile(np.linspace(0.05, 0.60, N_MID), (N_TAU, 1))
+    return PricingTables(f=f, f_sweeps=np.full(N_TAU, 50), g=np.ones(len(G_TAU)), hs=hs,
+                         atm_vix1d_ratio=0.9)
+
+
+def _day(vix1d=None, close_time=time(16, 0)) -> DayBars:
+    start = np.datetime64(f"{DAY.isoformat()}T09:31", "m")
+    end = np.datetime64(f"{DAY.isoformat()}T{close_time.strftime('%H:%M')}", "m")
+    ts = np.arange(start, end + np.timedelta64(1, "m"), np.timedelta64(1, "m"))
+    n = len(ts)
+    rng = np.random.default_rng(7)
+    close = 4321.0 + np.cumsum(rng.normal(0.0, 0.8, n))
+    if vix1d is None:
+        vix1d = 14.0 + 3.0 * np.sin(np.linspace(0.0, 3.0, n))
+    return DayBars(day=DAY, ts=ts, open=close.copy(), high=close + 0.5, low=close - 0.5,
+                   close=close, vix1d=np.asarray(vix1d, dtype=float), vix=None,
+                   session_close=close_time,
+                   flags={"half_day": close_time != time(16, 0), "fomc": False, "nfp": False,
+                          "weekday": DAY.weekday()})
+
+
+def _ladder(spot):
+    return np.arange(math.floor(spot * 0.97 / 5) * 5, math.ceil(spot * 1.01 / 5) * 5 + 1, 5.0)
+
+
+def test_steps_and_tau_follow_the_session_close():
+    src = HistoricalModelSource(_day(), _tables(), None)
+    assert isinstance(src, PriceSource)
+    assert src.steps == 390
+    assert src.tau_min[0] == 389.0 and src.tau_min[-1] == 0.0
+    half = HistoricalModelSource(_day(close_time=time(13, 0)), _tables(), None)
+    assert half.steps == 210
+    assert half.tau_min[0] == 209.0 and half.tau_min[-1] == 0.0
+
+
+def test_atm_follows_vix1d():
+    vix = np.full(390, 15.0)
+    vix[120] = 30.0
+    src = HistoricalModelSource(_day(vix1d=vix), _tables(), None)
+    assert src.atm(120) == pytest.approx(2.0 * src.atm(119))
+    assert src.atm(119) == pytest.approx(0.15)
+    scaled = HistoricalModelSource(_day(vix1d=vix), _tables(), None, atm_scale=0.9)
+    assert scaled.atm(119) == pytest.approx(0.135)
+
+
+def test_c_is_one_outside_grid_and_continuous_at_edge():
+    z = np.linspace(-3.0, 0.0, 7)
+    centers = np.asarray(TAU_CENTERS)
+    c = CTable(z_grid=z, tau_centers=centers, log_c=np.full((len(centers), len(z)), 0.2),
+               counts=np.ones((len(centers), len(z)), dtype=int))
+    step = z[1] - z[0]
+    for tau in (400.0, 200.0, 5.0):               # inside and beyond the tau centres
+        assert c.factor(np.array([z[0] - 2 * step]), tau)[0] == 1.0
+        assert c.factor(np.array([z[-1] + 2 * step]), tau)[0] == 1.0
+        mid = c.factor(np.array([z[0] - step / 2]), tau)[0]
+        assert 1.0 < mid < math.exp(0.2)
+        assert c.factor(np.array([z[0], -1.0, z[-1]]), tau) == pytest.approx(math.exp(0.2))
+    # bilinear in tau between centres, flat beyond them
+    log_c = np.zeros((len(centers), len(z)))
+    log_c[0] = 0.4                                 # centre 345
+    c2 = CTable(z_grid=z, tau_centers=centers, log_c=log_c, counts=np.ones_like(log_c))
+    assert c2.factor(np.array([-1.0]), 500.0)[0] == pytest.approx(math.exp(0.4))
+    w = (292.5 - 240.0) / (345.0 - 240.0)
+    assert c2.factor(np.array([-1.0]), 292.5)[0] == pytest.approx(math.exp(0.4 * w))
+
+
+def test_quote_shapes_and_put_ordering():
+    day = _day()
+    src = HistoricalModelSource(day, _tables(), None)
+    for t in (0, 150, 380):
+        spot = np.array([[day.close[t]], [day.close[t] - 20.0], [day.close[t] + 15.0]])
+        ladder = _ladder(day.close[t])
+        q = src.quote(t, spot, ladder, np.full((3, 1), 0.001))
+        assert isinstance(q, Quote)
+        assert q.mid.shape == q.half_spread.shape == q.delta.shape == (3, len(ladder))
+        assert np.all(np.isfinite(q.mid)) and np.all(q.mid >= 0.0)
+        assert np.all(np.diff(q.mid, axis=1) >= -1e-12)
+        assert np.all(q.delta <= 0.0) and np.all(q.delta >= -1.0)
+        assert np.all(q.half_spread > 0.0)
+        m = src.mark(t, float(spot[1, 0]), ladder, 0.001)
+        assert m.shape == (len(ladder),)
+        assert np.allclose(m, q.mid[1], rtol=1e-12, atol=0.0)
+
+
+def test_iv_is_atm_times_table_ratio_when_c_none():
+    day, tables = _day(), _tables()
+    src = HistoricalModelSource(day, tables, None)
+    for t in (0, 200):
+        S = float(day.close[t])
+        K = np.array([S - 60.0, S - 25.0, S - 5.0, S + 10.0])
+        atm = day.vix1d[t] / 100.0
+        tau = 389.0 - t
+        lo, w = tau_row_weights(tau)
+        row = tables.f[lo] * (1.0 - w) + tables.f[lo + 1] * w
+        sw = atm * math.sqrt(float(t_cal(tau)))
+        iv = atm * ratio_at(row, np.log(K / S) / sw, sw)
+        expected = bsm_put(S, K, float(t_sim(tau)), sim_rate(RISK_FREE_RATE), iv * CAL_TO_SIM)
+        assert np.allclose(src.mark(t, S, K, 0.0), expected, rtol=1e-12, atol=1e-12)
+        q = src.quote(t, np.array([[S]]), K, np.array([[0.0]]))
+        assert np.allclose(q.mid[0], expected, rtol=1e-12, atol=1e-12)
+
+
+def test_c_table_scales_iv_and_expiry_bar_is_intrinsic():
+    day, tables = _day(), _tables()
+    plain = HistoricalModelSource(day, tables, None)
+    zg = np.asarray(Z_GRID)
+    c = CTable(z_grid=zg, tau_centers=np.asarray(TAU_CENTERS),
+               log_c=np.full((N_TAU, len(zg)), 0.1), counts=np.ones((N_TAU, len(zg))))
+    rich = HistoricalModelSource(day, tables, c)
+    t, S = 100, float(day.close[100])
+    K = np.array([S - 40.0, S - 10.0])
+    assert np.all(rich.mark(t, S, K, 0.0) > plain.mark(t, S, K, 0.0))
+    last = plain.steps - 1
+    Sx = float(day.close[last])
+    Kx = np.array([Sx - 10.0, Sx + 10.0])
+    assert np.array_equal(plain.mark(last, Sx, Kx, 0.0), np.maximum(Kx - Sx, 0.0))
