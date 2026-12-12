@@ -8,8 +8,11 @@ the same day's real 1-minute VIX1D:
     ATM(t) = VIX1D[t] / 100 * atm_scale,   z = ln(K / S) / (ATM(t) * sqrt(T_cal)).
 
 f is the library smile (``pricing_model.ratio_at`` on the tau-interpolated f row, exactly
-as the z-model reads it) and c is an optional fill-calibrated skew correction
-(``CTable``, ``None`` = 1). ``stress`` is a selloff variable of the real day's own bars
+as the z-model reads it) and c is an optional fill-calibrated skew correction applied per
+leg, at each strike's own z: ``SkewCorrection`` (``skew=``; log c = level(tau) + slope(tau)
+* clip(z), fitted by ``fillcal``) or the legacy ``CTable`` (``c_table=``; never both;
+``None`` = 1). ``leg_sigma_sim`` is the one definition of the corrected per-leg IV, shared
+with the fit. ``stress`` is a selloff variable of the real day's own bars
 (``stress_series``; replay's path is the real day) and ``beta`` its fill-calibrated weight
 (``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim
 clock with sigma_sim = IV * CAL_TO_SIM and the sim-clock rate, like ``PricingModel``; the
@@ -121,6 +124,60 @@ class CTable:
         return np.exp(np.interp(np.asarray(z, dtype=float), zx, vx, left=0.0, right=0.0))
 
 
+@dataclass(frozen=True, eq=False)
+class SkewCorrection:
+    """Fill-calibrated per-leg skew correction: log c(z, tau) = level(tau) + slope(tau) *
+    clip(z, z_lo, z_hi).
+
+    ``level`` and ``slope`` are given at ``tau_centers`` (``pricing_tables.TAU_CENTERS``,
+    either order) and are linear in tau between centres, flat beyond the first and last
+    (like ``tau_row_weights``). Each leg's IV is multiplied by ``factor`` at its own z, so the
+    correction can flatten or steepen the smile between a spread's short and long strikes.
+    level = slope = 0 is c = 1 exactly.
+    """
+    tau_centers: np.ndarray   # (n_tau,) minutes to the close
+    level: np.ndarray         # (n_tau,) log-IV shift at z = 0
+    slope: np.ndarray         # (n_tau,) d log-IV / dz
+    z_lo: float = -8.0        # z is clipped to [z_lo, z_hi] before the slope applies
+    z_hi: float = 1.0
+
+    def _at(self, tau):
+        centers = np.asarray(self.tau_centers, dtype=float)
+        order = np.argsort(centers)
+        c = centers[order]
+        tau = np.asarray(tau, dtype=float)
+        return (np.interp(tau, c, np.asarray(self.level, dtype=float)[order]),
+                np.interp(tau, c, np.asarray(self.slope, dtype=float)[order]))
+
+    def log_factor(self, z, tau) -> np.ndarray:
+        """level(tau) + slope(tau) * clip(z); ``tau`` (scalar or array) broadcasts with z."""
+        level, slope = self._at(tau)
+        return level + slope * np.clip(np.asarray(z, dtype=float), self.z_lo, self.z_hi)
+
+    def factor(self, z, tau) -> np.ndarray:
+        return np.exp(self.log_factor(z, tau))
+
+
+def leg_sigma_sim(iv, z, tau, skew: Optional[SkewCorrection] = None,
+                  c_table: Optional[CTable] = None, stress_log=0.0) -> np.ndarray:
+    """Sim-clock sigma of each leg: the uncorrected calendar ``iv`` (ATM x smile ratio) times
+    the skew correction at the leg's own ``z`` and ``tau`` (``skew``, or the legacy
+    ``c_table`` with a scalar tau), times exp(``stress_log`` = beta * stress), times
+    CAL_TO_SIM, clipped to [SIGMA_MIN, SIGMA_MAX]. The single definition
+    ``HistoricalModelSource`` prices with and ``fillcal`` fits with; arrays broadcast (the fit
+    passes (n, 2) legs with (n, 1) tau and stress)."""
+    if c_table is not None:
+        iv = iv * c_table.factor(z, float(tau))
+    if skew is not None:
+        iv = iv * skew.factor(z, tau)
+    if np.ndim(stress_log) == 0:
+        if stress_log:                                           # 0: exactly the plain IV
+            iv = iv * math.exp(float(stress_log))
+    else:
+        iv = iv * np.exp(np.asarray(stress_log, dtype=float))
+    return np.clip(iv * CAL_TO_SIM, SIGMA_MIN, SIGMA_MAX)
+
+
 class HistoricalModelSource:
     """The z-model smile anchored to one real day's minute-by-minute VIX1D.
 
@@ -130,7 +187,8 @@ class HistoricalModelSource:
     map the PRIOR-day VIX1D close to ATM(09:45) and model the intraday ATM path, while the
     real VIX1D minute series already carries both the day's level and its intraday path.
     The residual level/shape offset around the traded strikes is absorbed by the
-    fill-calibrated ``CTable``; ``atm_scale`` (default 1) is a plain level knob.
+    fill-calibrated ``SkewCorrection`` (``skew=``; the legacy ``CTable`` is ``c_table=``, never
+    both); ``atm_scale`` (default 1) is a plain level knob.
 
     Time to expiry: ``tau_min[t]`` = minutes from bar t's close label to the day's
     session close (half days work). z uses calendar time floored at half a bar (never
@@ -140,10 +198,14 @@ class HistoricalModelSource:
 
     def __init__(self, day: DayBars, tables: PricingTables, c_table: Optional[CTable] = None,
                  bar_seconds: int = 60, atm_scale: float = 1.0, stress_beta: float = 0.0,
-                 stress_var: str = "dd_high", vix1d_ema_min: int = 0):
+                 stress_var: str = "dd_high", vix1d_ema_min: int = 0,
+                 skew: Optional[SkewCorrection] = None):
+        if c_table is not None and skew is not None:
+            raise ValueError("pass either c_table (legacy) or skew, not both")
         self.day = day
         self.tables = tables
         self.c_table = c_table
+        self.skew = skew
         self.bar_seconds = int(bar_seconds)
         self.atm_scale = float(atm_scale)
         self.rate = sim_rate(RISK_FREE_RATE)
@@ -177,19 +239,25 @@ class HistoricalModelSource:
 
     def iv_cal(self, t: int, spot: float, strikes) -> np.ndarray:
         """Calendar-unit IV of ``strikes`` at bar t and ``spot``: the IV ``mark`` prices with
-        (c included when the source has a ``c_table``), divided back by CAL_TO_SIM."""
+        (the skew correction and stress term included), divided back by CAL_TO_SIM."""
         return self._iv_sim(np.log(np.asarray(strikes, dtype=float) / float(spot)), t) / CAL_TO_SIM
 
-    def _iv_sim(self, m: np.ndarray, t: int) -> np.ndarray:
+    def base_iv(self, t: int, spot, strikes) -> Tuple[np.ndarray, np.ndarray]:
+        """(uncorrected calendar IV = ATM x smile ratio, z) of ``strikes`` at bar t and
+        ``spot``: the inputs ``leg_sigma_sim`` corrects (``fillcal`` precomputes them once)."""
+        m = np.log(np.asarray(strikes, dtype=float) / np.asarray(spot, dtype=float))
+        return self._base(m, t)
+
+    def _base(self, m: np.ndarray, t: int):
         atm = self.atm(t)
         sw = atm * math.sqrt(float(self.t_cal[t]))
         z = m / sw
-        iv = atm * ratio_at(self.f_rows[t], z, sw)
-        if self.c_table is not None:
-            iv = iv * self.c_table.factor(z, float(self.tau_min[t]))
-        if self.stress_beta:                                     # 0: exactly the plain source
-            iv = iv * math.exp(self.stress_beta * float(self.stress[t]))
-        return np.clip(iv * CAL_TO_SIM, SIGMA_MIN, SIGMA_MAX)
+        return atm * ratio_at(self.f_rows[t], z, sw), z
+
+    def _iv_sim(self, m: np.ndarray, t: int) -> np.ndarray:
+        iv, z = self._base(m, t)
+        stress_log = self.stress_beta * float(self.stress[t]) if self.stress_beta else 0.0
+        return leg_sigma_sim(iv, z, float(self.tau_min[t]), self.skew, self.c_table, stress_log)
 
     def quote(self, t: int, spot: np.ndarray, ladder: np.ndarray, sigma=None) -> Quote:
         spot = np.asarray(spot, dtype=float)

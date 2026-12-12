@@ -12,10 +12,9 @@ import pytest
 
 from spx_trade_desk.sim import fillcal, history, replay, replay_report
 from spx_trade_desk.sim.fillcal import FillCalibration
-from spx_trade_desk.sim.historical_source import CTable, HistoricalModelSource
+from spx_trade_desk.sim.historical_source import HistoricalModelSource, SkewCorrection
 from spx_trade_desk.sim.history import DayBars
-from spx_trade_desk.sim.pricing_tables import (G_TAU, N_MID, N_TAU, N_Z, TAU_CENTERS, Z_GRID,
-                                               PricingTables)
+from spx_trade_desk.sim.pricing_tables import G_TAU, N_MID, N_TAU, N_Z, TAU_CENTERS, PricingTables
 from spx_trade_desk.tradelog.io.load_activity_statement import FILLS_COLUMNS
 
 FEB = date(2031, 2, 4)           # invented; an even month: in sample
@@ -68,19 +67,20 @@ def store(tmp_path_factory):
     return root
 
 
-def _cal(log_c: float = 0.0, slip: float = 3.0, split: str = "odd-months") -> FillCalibration:
-    c = CTable(z_grid=np.asarray(Z_GRID, dtype=float), tau_centers=np.asarray(TAU_CENTERS, float),
-               log_c=np.full((N_TAU, N_Z), log_c), counts=np.zeros((N_TAU, N_Z), dtype=int))
-    return FillCalibration(c_table=c,
+def _cal(level: float = 0.0, slope: float = 0.0, beta: float = 0.0, slip: float = 3.0,
+         split: str = "odd-months") -> FillCalibration:
+    skew = SkewCorrection(tau_centers=np.asarray(TAU_CENTERS, dtype=float),
+                          level=np.full(N_TAU, float(level)), slope=np.full(N_TAU, float(slope)))
+    return FillCalibration(skew=skew,
                            slippage_ticks={"median": slip, "p25": slip, "p75": slip,
                                            "p90": slip, "n": 5},
                            commission_open=0.5, commission_close=0.5,
                            provenance={"split": split},
-                           stress={"var": "dd_high", "beta": 0.0, "n": 0})
+                           stress={"var": "dd_high", "beta": float(beta), "n": 0})
 
 
 def _src(store, cal, day, ema: int = 0) -> HistoricalModelSource:
-    return HistoricalModelSource(history.load_day(day, root=store), _tables(), cal.c_table,
+    return HistoricalModelSource(history.load_day(day, root=store), _tables(), skew=cal.skew,
                                  stress_beta=cal.stress["beta"], stress_var=cal.stress["var"],
                                  vix1d_ema_min=ema)
 
@@ -118,7 +118,7 @@ def _frame(rows) -> pd.DataFrame:
 
 
 def _entries(store, cal, day, n, ratio, start, z=-1.5, width=10.0):
-    """n put entries with credit = the model mid (the calibration's c applied) x ratio."""
+    """n put entries with credit = the model mid (the calibration applied) x ratio."""
     src = _src(store, cal, day)
     rows = []
     for i in range(n):
@@ -145,7 +145,7 @@ def _stop(store, cal, entry: datetime, exit_: datetime, debit_fn, ks=None, credi
 # ------------------------------------------------------------------------------ credit / stop
 
 def test_validate_buckets_and_pass_flags(store):
-    cal = _cal(log_c=0.1)                                     # c is applied to the model mid
+    cal = _cal(level=0.1)                                     # skew applied to the model mid
     rows = (_entries(store, cal, FEB, 10, 1.1, time(11, 30))     # 180-300 min: err -1/11
             + _entries(store, cal, FEB, 10, 1.5, time(15, 30))   # last 30 min: err -1/3
             + _entries(store, cal, FEB, 10, 1.5, time(13, 30)))  # 120-180 min: err -1/3
@@ -275,6 +275,48 @@ def test_stop_incidence_confusion_counts(store):
                for r in rows + held_out)
     assert by_year["real"] == pytest.approx(real)
     assert by_year["tries"] == 7
+
+
+def test_skew_and_stress_reach_credit_stop_and_walk(store):
+    """A nonzero skew and stress beta price every leg of the validation: entry credits, the
+    stop exits and the stop-incidence walk all use the full calibration (planted at its own
+    mid, every error is 0; dropping either term would move them)."""
+    cal = _cal(level=0.1, slope=0.05, beta=0.2, slip=3.0)
+    slip = 3.0 * TICK
+    rows = [_stop(store, cal, datetime.combine(FEB, time(10, 0, s)),
+                  datetime.combine(FEB, time(13, 0, s)), lambda m: 0.8, credit=0.4)
+            for s in (5, 6, 7)]                                   # in sample: k = 2
+    near = 4060.0
+    entry = datetime.combine(SELL, time(10, 0, 3))
+    exit_ = datetime.combine(SELL, time(12, 30, 3))               # after the selloff
+    credit = _mid(store, cal, entry, near, near - 10.0)
+    rows.append(_stop(store, cal, entry, exit_, lambda m: m + slip, ks=near, credit=credit))
+    late = _entries(store, cal, SELL, 5, 1.0, time(12, 40))        # stressed entries
+    res = replay_report.validate_fills(_frame(rows + late), cal, history_root=store,
+                                       tables=_tables())
+    oos = res["out_of_sample"]
+    assert oos["credit_pooled"]["before_15:00"]["n"] == 6
+    assert oos["credit_pooled"]["before_15:00"]["median_err"] == pytest.approx(0.0, abs=1e-9)
+    assert oos["credit_pooled"]["before_15:00"]["iqr"] == pytest.approx([0.0, 0.0], abs=1e-9)
+    a = oos["stop"]["model_plus_slippage"]
+    assert a["n"] == 1 and a["median_err"] == pytest.approx(0.0, abs=1e-9)
+    assert res["meta"]["stress"]["beta"] == 0.2
+    src = _src(store, cal, SELL)                                 # the walk: same pricing
+    minutes = []
+    for r in [rows[3]] + late:
+        t_stop, _ = _walk(src, r["entry_ts"], r["k_short"], r["k_long"], 2.0 * r["credit"])
+        if t_stop is not None:
+            minutes.append((pd.Timestamp(src.day.ts[t_stop])
+                            - pd.Timestamp(r["entry_ts"])).total_seconds() / 60)
+    assert minutes
+    o = res["stop_incidence"]["anchors"]["raw"]["out_of_sample"]
+    assert o["model_stop_real_stop"] + o["model_stop_real_hold"] == len(minutes)
+    assert o["model_minutes_median"] == pytest.approx(float(np.median(minutes)))
+    # the planting is sensitive to both terms: either one alone prices the stop differently
+    at_exit = _mid(store, cal, exit_, near, near - 10.0)
+    for other in (_cal(level=0.1, slope=0.05), _cal(beta=0.2)):
+        assert abs(_mid(store, other, exit_, near, near - 10.0) / at_exit - 1.0) > 0.01
+        assert abs(_mid(store, other, entry, near, near - 10.0) / credit - 1.0) > 0.01 or             other.stress["beta"] == 0.2                           # no stress yet at 10:00
 
 
 # ------------------------------------------------------------------------------ the EMA anchor

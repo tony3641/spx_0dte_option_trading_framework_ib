@@ -8,6 +8,7 @@ import pytest
 
 from spx_trade_desk.sim.clock import CAL_TO_SIM, sim_rate, t_cal, t_sim
 from spx_trade_desk.sim.historical_source import (STRESS_VARS, CTable, HistoricalModelSource,
+                                               SkewCorrection,
                                                stress_series)
 from spx_trade_desk.sim.history import DayBars
 from spx_trade_desk.sim.price_source import PriceSource, Quote
@@ -198,3 +199,80 @@ def test_stress_scales_iv_by_the_day_variable():
         K = np.array([close[t] - 40.0, close[t] - 10.0])
         assert hot.iv_cal(t, close[t], K) == pytest.approx(
             plain.iv_cal(t, close[t], K) * math.exp(0.2 * dd_high[t]), rel=1e-12)
+
+
+# ------------------------------------------------------------------ per-leg skew correction
+
+def _skew(level, slope, **kw) -> SkewCorrection:
+    return SkewCorrection(tau_centers=np.asarray(TAU_CENTERS, dtype=float),
+                          level=np.broadcast_to(np.asarray(level, dtype=float), (N_TAU,)).copy(),
+                          slope=np.broadcast_to(np.asarray(slope, dtype=float), (N_TAU,)).copy(),
+                          **kw)
+
+
+def test_skew_zero_matches_legacy_c_none():
+    day, tables = _day(), _tables()
+    for beta in (0.0, 0.2):
+        plain = HistoricalModelSource(day, tables, None, stress_beta=beta)
+        zero = HistoricalModelSource(day, tables, skew=_skew(0.0, 0.0), stress_beta=beta)
+        for t in (0, 150, 380, plain.steps - 1):
+            spot = np.array([[day.close[t]], [day.close[t] - 20.0]])
+            ladder = _ladder(day.close[t])
+            a, b = plain.quote(t, spot, ladder), zero.quote(t, spot, ladder)
+            assert np.array_equal(a.mid, b.mid) and np.array_equal(a.delta, b.delta)
+            assert np.array_equal(a.half_spread, b.half_spread)
+            assert np.array_equal(plain.mark(t, float(day.close[t]), ladder),
+                                  zero.mark(t, float(day.close[t]), ladder))
+            assert np.array_equal(plain.iv_cal(t, float(day.close[t]), ladder),
+                                  zero.iv_cal(t, float(day.close[t]), ladder))
+
+
+def test_skew_log_factor_is_level_plus_slope_times_clipped_z():
+    level = np.linspace(0.3, -0.3, N_TAU)             # by TAU_CENTERS: 345 ... 7.5
+    slope = np.linspace(0.1, 0.0, N_TAU)
+    s = _skew(level, slope)
+    z = np.array([-12.0, -8.0, -2.0, 0.0, 0.5, 1.0, 4.0])
+    zc = np.clip(z, -8.0, 1.0)
+    assert np.allclose(s.log_factor(z, 345.0), 0.3 + 0.1 * zc, rtol=0, atol=1e-15)
+    assert np.allclose(s.log_factor(z, 500.0), 0.3 + 0.1 * zc, rtol=0, atol=1e-15)   # flat beyond
+    assert np.allclose(s.log_factor(z, 1.0), level[-1] + slope[-1] * zc, rtol=0, atol=1e-15)
+    w = (292.5 - 240.0) / (345.0 - 240.0)                                  # linear between
+    lv, sl = level[0] * w + level[1] * (1 - w), slope[0] * w + slope[1] * (1 - w)
+    assert np.allclose(s.log_factor(z, 292.5), lv + sl * zc, rtol=0, atol=1e-12)
+    assert np.allclose(s.factor(z, 292.5), np.exp(lv + sl * zc), rtol=1e-12)
+    # vectorised over (sample, leg): tau per sample broadcasts against z per leg
+    taus = np.array([[345.0], [292.5]])
+    zz = np.array([[-2.0, -4.0], [-1.0, -9.0]])
+    got = s.log_factor(zz, taus)
+    assert got.shape == (2, 2)
+    assert got[1, 1] == pytest.approx(lv + sl * -8.0)
+    assert np.array_equal(s.z_lo, -8.0) and s.z_hi == 1.0
+
+
+def test_skew_applies_per_leg_on_each_legs_own_z():
+    day, tables = _day(), _tables()
+    plain = HistoricalModelSource(day, tables, None, stress_beta=0.1)
+    skew = _skew(0.1, 0.08)
+    rich = HistoricalModelSource(day, tables, skew=skew, stress_beta=0.1)
+    for t in (30, 200):
+        S = float(day.close[t])
+        K = np.array([S - 60.0, S - 25.0, S - 5.0, S + 10.0])
+        z = rich.z(t, S, K)
+        want = plain.iv_cal(t, S, K) * np.exp(0.1 + 0.08 * np.clip(z, -8.0, 1.0))
+        assert np.allclose(rich.iv_cal(t, S, K), want, rtol=1e-12)
+        iv = rich.iv_cal(t, S, K)
+        expected = bsm_put(S, K, float(rich.t_sim[t]), rich.rate, iv * CAL_TO_SIM)
+        assert np.allclose(rich.mark(t, S, K), expected, rtol=1e-12, atol=1e-12)
+    # a positive slope lowers the wing put's IV relative to the near-money one
+    t, S = 100, float(day.close[100])
+    K = np.array([S - 80.0, S - 10.0])
+    ratio = rich.iv_cal(t, S, K) / plain.iv_cal(t, S, K)
+    assert ratio[0] < ratio[1]
+
+
+def test_c_table_and_skew_are_exclusive():
+    zg = np.asarray(Z_GRID)
+    c = CTable(z_grid=zg, tau_centers=np.asarray(TAU_CENTERS),
+               log_c=np.zeros((N_TAU, len(zg))), counts=np.zeros((N_TAU, len(zg))))
+    with pytest.raises(ValueError):
+        HistoricalModelSource(_day(), _tables(), c, skew=_skew(0.0, 0.0))

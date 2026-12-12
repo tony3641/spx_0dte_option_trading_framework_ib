@@ -5,8 +5,8 @@ one path per day: the day's real 1-minute SPX closes (``DayPaths.spots``) and lo
 (``DayPaths.lows``, for ``stop_check="extreme"``), priced by a historical source:
 
 - ``HistoricalModelSource``: the library smile anchored to the day's real VIX1D, with the
-  fill calibration's skew correction c and selloff stress term when a calibration exists
-  (``fillcal.load_calibration``), else c = 1 and no stress (with a warning);
+  fill calibration's per-leg skew correction and selloff stress term when a calibration
+  exists (``fillcal.load_calibration``), else no correction and no stress (with a warning);
 - ``RecordedChainSource``: the day's recorded chain snapshots, model fallback per strike/bar.
 
 ``cfg.price_source`` picks it: ``model``, ``recorded`` (whatever the day's library file
@@ -155,7 +155,7 @@ def _trial_row(day: DayBars, r, source: str) -> dict:
 
 
 def _day_source(day: DayBars, tables, cfg: SimRunConfig, cal: dict, library_root):
-    model = HistoricalModelSource(day, tables, cal["c_table"], bar_seconds=60,
+    model = HistoricalModelSource(day, tables, skew=cal["skew"], bar_seconds=60,
                                   stress_beta=cal["beta"], stress_var=cal["var"])
     if cfg.price_source == "model":
         return model, "model"
@@ -279,14 +279,14 @@ def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None) ->
 def _calibration(warnings: List[str]) -> tuple:
     cal = fillcal.load_calibration()                       # path resolved at call time
     if cal is None:
-        warnings.append("pricing: no fill calibration; historical model with c = 1 and no "
-                        "stress term")
-        return {"c_table": None, "beta": 0.0, "var": fillcal.STRESS_VAR}, None
+        warnings.append("pricing: no fill calibration; historical model with no skew "
+                        "correction and no stress term")
+        return {"skew": None, "beta": 0.0, "var": fillcal.STRESS_VAR}, None
     p = cal.provenance
     info = {"version": fillcal.VERSION, "from": p.get("from"), "to": p.get("to"),
             "split": p.get("split"), "built": p.get("built"),
             "stress_var": cal.stress["var"], "stress_beta": float(cal.stress["beta"])}
-    return {"c_table": cal.c_table, "beta": float(cal.stress["beta"]),
+    return {"skew": cal.skew, "beta": float(cal.stress["beta"]),
             "var": cal.stress["var"]}, info
 
 

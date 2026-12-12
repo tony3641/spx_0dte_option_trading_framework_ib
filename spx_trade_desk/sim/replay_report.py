@@ -3,7 +3,7 @@
 ``python -m spx_trade_desk.sim.replay validate --statement A.csv [--statement B.csv ...]``
 loads the fills (``fillcal.load_fills``) and prices every real SPXW put-spread try on its day
 in the local history store with the source replay uses: ``HistoricalModelSource`` with the
-fill calibration's skew correction c and stress term, the pricing tables the tier "auto"
+fill calibration's per-leg skew correction and stress term, the pricing tables the tier "auto"
 selects (``fillcal.Days``). The samples, the bar mapping (the bar containing the second)
 and the in/out-of-sample split are fillcal's own (``entry_frame``, ``stop_mask``,
 ``locate_entry`` / ``locate_exit``, ``is_train`` under the calibration's ``split``): the
@@ -123,7 +123,7 @@ def validate_fills(fills: pd.DataFrame, cal: FillCalibration, history_root=None,
     train = np.array([fillcal.is_train(d.month, split) for d in df["entry_ts"].dt.date],
                      dtype=bool)
     days = fillcal.Days(history_root, tables)
-    c_table, beta = cal.c_table, float(cal.stress["beta"])
+    beta = float(cal.stress["beta"])
     warnings: List[str] = []
     slip_ticks = float(cal.slippage_ticks.get("median", math.nan))
     if not math.isfinite(slip_ticks):
@@ -154,7 +154,7 @@ def validate_fills(fills: pd.DataFrame, cal: FillCalibration, history_root=None,
             continue
         day = e.entry_ts.date()
         bars = days.bars(day)
-        src = days.source(day, c_table, beta)
+        src = days.source(day, cal)
         spot = float(bars.close[t])
         ks, kl, credit = float(e.k_short), float(e.k_long), float(e.credit)
         m = src.mark(t, spot, np.array([ks, kl], dtype=float))
@@ -206,7 +206,7 @@ def validate_fills(fills: pd.DataFrame, cal: FillCalibration, history_root=None,
             stop_skipped[reason] = stop_skipped.get(reason, 0) + 1
             continue
         day = r.exit_ts.date()
-        src = days.source(day, c_table, beta)
+        src = days.source(day, cal)
         ks, kl = float(r.k_short), float(r.k_long)
         m = src.mark(t, float(days.bars(day).close[t]), np.array([ks, kl], dtype=float))
         mid, real = float(m[0] - m[1]), float(r.exit_debit)
@@ -228,7 +228,7 @@ def validate_fills(fills: pd.DataFrame, cal: FillCalibration, history_root=None,
     walks: Dict[str, List[tuple]] = {}
     if math.isfinite(k):
         for name, ema in ANCHORS:
-            walks[name] = [_walk(days.source(x["day"], c_table, beta, ema), x, k * x["credit"])
+            walks[name] = [_walk(days.source(x["day"], cal, ema), x, k * x["credit"])
                            for x in tries]
             per = {}
             for s in SAMPLES:
