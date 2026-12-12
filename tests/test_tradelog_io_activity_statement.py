@@ -178,3 +178,23 @@ def test_empty_statement_sections(tmp_path):
     assert trades.empty and settlements.empty
     fills = spread_tries(trades, settlements)
     assert fills.empty and tuple(fills.columns) == FILLS_COLUMNS
+
+
+def test_same_second_close_and_roll_markers(fills):
+    assert fills["same_second_close"].dtype == bool and fills["rolled"].dtype == bool
+    # B: both legs closed as a combo in one second, no new open -> a true spread debit
+    b = _row(fills, "2030-06-03 11:00:00").iloc[0]
+    assert (b["same_second_close"], b["rolled"]) == (True, False)
+    # H: short bought back while its 5100 C stayed open, and a new short sold in that second
+    h = _row(fills, "2030-06-04 10:30:00").iloc[0]
+    assert (h["same_second_close"], h["rolled"]) == (False, True)
+    # F: the C;O row closes the short and opens G's wing in the same second; F's long expires
+    f = _row(fills, "2030-06-03 11:30:00").iloc[0]
+    assert (f["same_second_close"], f["rolled"]) == (False, True)
+    # P: the closed piece is a same-second combo; the expired piece is not an early close
+    p = _row(fills, "2030-06-03 10:15:00").sort_values("exit_ts")
+    assert list(p["same_second_close"]) == [True, False]
+    assert not p["rolled"].any()
+    # non-early-close rows are always False
+    other = fills[fills["exit_kind"] != "early_close"]
+    assert not other["same_second_close"].any() and not other["rolled"].any()

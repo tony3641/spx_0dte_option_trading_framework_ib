@@ -37,7 +37,8 @@ TRADE_COLUMNS = ("ts", "symbol", "underlying", "expiry", "strike", "right", "qty
 SETTLEMENT_COLUMNS = ("ts", "kind", "symbol", "underlying", "expiry", "strike", "right",
                       "amount")
 FILLS_COLUMNS = ("entry_ts", "expiry", "right", "k_short", "k_long", "qty", "credit",
-                 "exit_ts", "exit_kind", "exit_debit", "open_comm", "close_comm")
+                 "exit_ts", "exit_kind", "exit_debit", "open_comm", "close_comm",
+                 "same_second_close", "rolled")
 
 OPTION_CATEGORY = "Equity and Index Options"
 SPREAD_UNDERLYING = "SPXW"
@@ -228,7 +229,8 @@ def _settlement_debits(t: pd.DataFrame, kinds: pd.Series,
 def _build_tries(trades: pd.DataFrame, settlements: pd.DataFrame | None):
     """Walk SPXW option fills in time order with FIFO lots per contract.
 
-    Returns ``(tries, unmatched_close_rows)``.
+    Returns ``(tries, unmatched_close_rows, open_keys)``; ``open_keys`` holds the
+    ``(ts, expiry, right)`` of every second with an opening fill.
     """
     t = trades[(trades["underlying"] == SPREAD_UNDERLYING) & trades["ts"].notna()
                & trades["right"].isin(["P", "C"])]
@@ -239,6 +241,7 @@ def _build_tries(trades: pd.DataFrame, settlements: pd.DataFrame | None):
     tries: list[_Try] = []
     lots: dict = defaultdict(deque)      # symbol -> deque of [try_idx, leg, remaining]
     unmatched = 0
+    open_keys: set = set()
 
     for ts, sec in t.groupby("ts", sort=True):
         opens: list[dict] = []
@@ -280,8 +283,9 @@ def _build_tries(trades: pd.DataFrame, settlements: pd.DataFrame | None):
                                   price=float(r.price),
                                   comm=float(r.comm_fee) * remaining / abs(qty)))
         if opens:
+            open_keys.update((ts, o["expiry"], o["right"]) for o in opens)
             _open_tries(ts, opens, tries, lots)
-    return tries, unmatched
+    return tries, unmatched, open_keys
 
 
 def _open_tries(ts, opens: list[dict], tries: list[_Try], lots) -> None:
@@ -339,7 +343,7 @@ def _exit_pieces(tr: _Try) -> list[dict]:
             piece = pieces[-1]
         else:
             piece = {"ts": c.ts, "kind": c.kind, "qty": 0.0, "debit": 0.0, "comm": 0.0,
-                     "long_qty": 0.0}
+                     "long_qty": 0.0, "same_second_long": 0.0}
             pieces.append(piece)
         piece["qty"] += c.qty
         piece["debit"] += c.debit * c.qty
@@ -357,6 +361,8 @@ def _exit_pieces(tr: _Try) -> list[dict]:
                 continue
             use = min(need, left)
             piece["long_qty"] += use
+            if close.ts == piece["ts"] and close.kind == "trade":
+                piece["same_second_long"] += use
             piece["debit"] += close.debit * use
             piece["comm"] += close.comm * use / close.qty
             entry[1] -= use
@@ -394,12 +400,20 @@ def spread_tries(trades: pd.DataFrame, settlements: pd.DataFrame | None = None) 
       ``(credit - exit_debit) * qty * 100 - open_comm - close_comm`` is the row's realized P/L.
     - ``open_comm`` / ``close_comm``: summed commissions and fees of the row's fills, positive
       dollars (a split try's opening commission is shared by contracts).
+    - ``same_second_close`` (early_close rows only, else False): every short **and** long
+      contract of the row was traded closed in ``exit_ts``'s second, so ``exit_debit`` is the
+      spread's debit at that second. False when the long expired, settled or was sold in
+      another second: then ``exit_debit`` reconciles P/L but is not a spread price at
+      ``exit_ts`` (fit exit slippage on True rows only).
+    - ``rolled`` (early_close rows only, else False): an opening fill of the same expiry and
+      right landed in the exit second (a roll or wing roll: a new short, a new wing or a new
+      combo), so the close was a reposition rather than a plain stop or exit.
 
     Other ``df.attrs``: ``skipped`` (counts by reason: ``short_only``, ``long_only``, ``other``,
     ``open_at_end`` tries and ``unmatched_close`` rows) and ``skipped_pnl`` (the realized P/L
     of the skipped tries, so rows + skipped reconcile to the statement).
     """
-    tries, unmatched = _build_tries(trades, settlements)
+    tries, unmatched, open_keys = _build_tries(trades, settlements)
     skipped = {"short_only": 0, "long_only": 0, "other": 0, "open_at_end": 0,
                "unmatched_close": unmatched}
     skipped_pnl = 0.0
@@ -422,6 +436,10 @@ def spread_tries(trades: pd.DataFrame, settlements: pd.DataFrame | None = None) 
                 "credit": tr.credit, "exit_ts": p["ts"], "exit_kind": _EXIT_KIND[p["kind"]],
                 "exit_debit": p["debit"] / p["qty"],
                 "open_comm": -tr.open_comm * p["qty"] / tr.qty, "close_comm": -p["comm"],
+                "same_second_close": bool(p["kind"] == "trade"
+                                          and p["same_second_long"] >= p["qty"] - _EPS),
+                "rolled": bool(p["kind"] == "trade"
+                               and (p["ts"], tr.expiry, tr.right) in open_keys),
             })
     df = pd.DataFrame(rows, columns=list(FILLS_COLUMNS))
     df.attrs["skipped"] = skipped
