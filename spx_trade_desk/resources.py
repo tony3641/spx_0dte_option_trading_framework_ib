@@ -29,3 +29,9 @@ ENV_PATH = Path(os.getenv("DOTENV_PATH", REPO_ROOT / ".env"))
 
 # Local 0DTE chain library written by the chain recorder (gitignored; never committed).
 CHAIN_LIBRARY_DIR = Path(os.getenv("CHAIN_LIBRARY_DIR", REPO_ROOT / "data" / "chain_library"))
+
+# Historical replay store: per-day bars, reconstructed fills and the fill calibration
+# (gitignored; real statement-derived data never leaves this directory).
+HISTORY_DIR = Path(os.getenv("HISTORY_DIR", REPO_ROOT / "data" / "history"))
+FILLS_DIR = HISTORY_DIR / "fills"
+FILL_CALIBRATION_PATH = HISTORY_DIR / "fill_calibration.json"

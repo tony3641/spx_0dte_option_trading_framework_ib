@@ -188,7 +188,10 @@ def _entry_state(paths, short_i, long_i, fill=0.30, entry_min=0):
 
 
 def test_stop_fill_is_trigger_plus_extra():
-    cfg = SimRunConfig(strategy_name="T", bar_size="1m", stop_extra=0.10)
+    # legacy stop fill (the realistic default fills a gap-through at the mark; see
+    # tests/test_sim_realism.py)
+    cfg = SimRunConfig(strategy_name="T", bar_size="1m", stop_extra=0.10,
+                       stop_fill="trigger", stop_slippage=None, commission_per_contract=0.0)
     strat, model = _strategy(), _model()
     paths = _paths(n=2)
     paths.spots[:, :4] = 6100.0

@@ -29,6 +29,17 @@ def breakdown(results: List[TrialResult]) -> dict:
     return counts
 
 
+def cost_breakdown(pnls: np.ndarray, commissions: np.ndarray) -> dict:
+    """Gross / commission / net P&L per entered trial (means) and the commission total.
+    ``pnls`` are net (the engine charges commission inside ``pnl``)."""
+    net = np.asarray(pnls, dtype=float)
+    comm = np.asarray(commissions, dtype=float)
+    if len(net) == 0:
+        return dict(gross_mean=0.0, commission_mean=0.0, net_mean=0.0, commission_total=0.0)
+    return dict(gross_mean=float((net + comm).mean()), commission_mean=float(comm.mean()),
+                net_mean=float(net.mean()), commission_total=float(comm.sum()))
+
+
 def intraday_max_dd(mtm: np.ndarray) -> float:
     x = np.asarray(mtm, dtype=float)
     x = x[~np.isnan(x)]
@@ -120,7 +131,9 @@ def build_cell_payload(results: List[TrialResult], cfg: SimRunConfig,
     dd_stats = dict(mean=float(np.mean(dds)) if dds else 0.0,
                     p95=float(np.quantile(dds, 0.95)) if dds else 0.0,
                     worst=float(np.max(dds)) if dds else 0.0)
+    commissions = np.array([r.commission for r in entered]) if entered else np.zeros(0)
     return dict(sl_multiplier=("inf" if sl_multiplier == float("inf") else sl_multiplier),
-                k=k, stats=stats, breakdown=breakdown(results), hist=histogram(pnls),
+                k=k, stats=stats, breakdown=breakdown(results),
+                costs=cost_breakdown(pnls, commissions), hist=histogram(pnls),
                 dd=dd_stats, ruin_prob=ruin["ruin_prob"], dd_hist=ruin,
                 fan=fan_quantiles(mtms))

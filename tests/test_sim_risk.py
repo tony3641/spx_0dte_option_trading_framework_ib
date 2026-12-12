@@ -112,3 +112,11 @@ def test_bootstrap_ruin_counts_first_bar_loss():
                          n_seqs=5, seq_len=1, seed=0)
     assert out["max_dd"] == [50_000.0] * 5          # max_dd is a LIST of per-seq values (5 seqs)
     assert out["ruin_prob"] == 1.0
+
+
+def test_cost_breakdown_reports_gross_commission_and_net():
+    from spx_trade_desk.sim.risk import cost_breakdown
+    c = cost_breakdown(np.array([96.0, -320.0]), np.array([4.0, 8.0]))
+    assert c == dict(gross_mean=-106.0, commission_mean=6.0, net_mean=-112.0,
+                     commission_total=12.0)
+    assert cost_breakdown(np.zeros(0), np.zeros(0))["commission_total"] == 0.0

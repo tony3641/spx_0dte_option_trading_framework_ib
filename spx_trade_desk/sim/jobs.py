@@ -16,6 +16,7 @@ from spx_trade_desk.sim import library as sim_library
 from spx_trade_desk.sim.calibrate import CalibratedModel, calibrate
 from spx_trade_desk.sim.config import BAR_SECONDS, SimRunConfig, sweep_cells
 from spx_trade_desk.sim.data import BarSeries, load_bars
+from spx_trade_desk.sim.engine import resolve_costs
 from spx_trade_desk.sim.parallel import chunk_payloads, compute_chunk, resolve_workers, spawn_pool
 from spx_trade_desk.sim.price_source import ZModelSource
 from spx_trade_desk.sim.pricing import build_ladder
@@ -187,11 +188,13 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
     run_warnings = list(model.warnings)
     if pricer.anchor_source == "garch" and model.vix1d_prev is None:
         run_warnings.append("pricing: ATM anchor = GARCH level (no VIX1D prior close)")
+    costs = resolve_costs(cfg)              # once, in the parent: workers never read the file
+    run_warnings.extend(costs[3])
     cells = sweep_cells(cfg)
     n_chunks = (cfg.n_paths + cfg.chunk_size - 1) // cfg.chunk_size
     source = ZModelSource(pricer, cfg.steps_per_day(), BAR_SECONDS[cfg.bar_size])
     payloads = chunk_payloads(cfg, model, strat, children, ladder, source, cells,
-                              n_chunks, spot0)
+                              n_chunks, spot0, costs)
     workers = resolve_workers(cfg, len(payloads))
 
     # Index-keyed aggregation: a cell's payload is built only once every one of
@@ -259,6 +262,10 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
                            flat_iv=cfg.flat_iv, atm_iv=cfg.atm_iv,
                            vol_cap_mult=cfg.vol_cap_mult, skew_beta=cfg.skew_beta,
                            budget_beta=cfg.budget_beta, pricing_tier=cfg.pricing_tier),
+                costs=dict(commission_open=costs[0], commission_close=costs[1],
+                           stop_slippage=costs[2], stop_fill=cfg.stop_fill,
+                           stop_check=cfg.stop_check, entry_fill=cfg.entry_fill,
+                           entry_concession=cfg.entry_concession),
                 workers=workers, cancelled=cancelled)
     # SPX path fan: a property of the market simulation, not of any sweep cell (spot
     # dynamics ignore SL/k), so the first cell's full path set represents the run. A

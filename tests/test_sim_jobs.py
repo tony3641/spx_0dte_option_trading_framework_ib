@@ -187,3 +187,19 @@ def test_degraded_calibration_is_not_cached_so_a_later_run_gets_vix1d(monkeypatc
     assert second["meta"]["pricing"]["vix1d_prev"] == 15.0
     assert second["meta"]["pricing"]["anchor"] == "vix1d"
     assert not any("regime tiers unavailable" in w for w in second["meta"]["garch_warnings"])
+
+
+def test_pipeline_threads_cost_fallback_warnings_and_reports_costs():
+    """Default (calibrated) costs with no calibration file: two warnings in the run meta,
+    and the cell reports gross / commission / net."""
+    payload = jobs.execute_pipeline(_cfg(), load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)
+    warns = payload["meta"]["garch_warnings"]
+    assert sum(w.startswith("costs: no fill calibration") for w in warns) == 2
+    assert payload["meta"]["costs"]["commission_open"] == 0.0
+    assert payload["meta"]["costs"]["stop_fill"] == "mark"
+    explicit = jobs.execute_pipeline(_cfg(commission_per_contract=1.0, stop_slippage=1),
+                                     load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)
+    assert not any(w.startswith("costs:") for w in explicit["meta"]["garch_warnings"])
+    costs = explicit["cells"][0]["costs"]
+    assert costs["commission_mean"] >= 2.0            # at least 2 legs x 1 contract at entry
+    assert costs["gross_mean"] - costs["commission_mean"] == pytest.approx(costs["net_mean"])

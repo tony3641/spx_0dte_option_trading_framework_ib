@@ -26,13 +26,18 @@ from spx_trade_desk.strategy.models import Condition, ExitRules, StopLoss, Strat
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 FIXTURE = os.path.join(FIXTURES, "SPX_1min_10d.csv")
 
+# The values that reproduce the pre-realism Monte Carlo bit for bit: no commission, stops
+# fill at trigger + stop_extra, checked on the bar close, entries at the natural-capped fill.
+LEGACY = {"commission_per_contract": 0.0, "stop_fill": "trigger", "stop_slippage": None,
+          "stop_check": "close", "entry_fill": "natural"}
+
 CASES = {
-    "z": {"pricing_tier": "cold"},
-    "z_skew": {"pricing_tier": "cold", "skew_beta": 1.0},
+    "z": {**LEGACY, "pricing_tier": "cold"},
+    "z_skew": {**LEGACY, "pricing_tier": "cold", "skew_beta": 1.0},
 }
 
 
-def _strategy():
+def _strategy(stop_multiplier=6.0):
     return Strategy(
         name="T", direction="bull_put",
         conditions=[
@@ -41,14 +46,16 @@ def _strategy():
             Condition(kind="credit", params={"min": 0.05}),
             Condition(kind="entry_window", params={"start": "09:35", "end": "14:00"}),
         ],
-        exit_rules=ExitRules(stop_loss=StopLoss(multiplier=6.0)), budget=None)
+        exit_rules=ExitRules(stop_loss=StopLoss(multiplier=stop_multiplier)), budget=None)
 
 
 def _cell(dials=None):
     """Deterministic pipeline slice: calibrate -> paths -> entry -> exits."""
     cfg = SimRunConfig(strategy_name="T", source="csv", csv_path=FIXTURE,
                        bar_size="1m", lookback_days=10, n_paths=60, seed=42)
-    for k, v in (dials or {}).items():
+    dials = dict(dials or {})
+    strategy = _strategy(dials.pop("stop_multiplier", 6.0))   # a strategy knob, not a cfg field
+    for k, v in dials.items():
         setattr(cfg, k, v)
     cfg.validate()
     bars = load_bars(cfg)
@@ -57,8 +64,8 @@ def _cell(dials=None):
     ladder = build_ladder(spot0, cfg.ladder_range_pct)
     paths = simulate_chunk(model, cfg, spot0, cfg.n_paths,
                            np.random.SeedSequence(entropy=cfg.seed))
-    entry = run_entry(model, cfg, _strategy(), paths, ladder)
-    trials = run_exits(model, cfg, _strategy(), paths, ladder, entry)
+    entry = run_entry(model, cfg, strategy, paths, ladder)
+    trials = run_exits(model, cfg, strategy, paths, ladder, entry)
     return entry, trials
 
 
@@ -73,6 +80,8 @@ def _assert_cell_matches(z, entry, trials):
     assert np.array_equal(entry.long_idx, z["long_idx"])
     assert np.array_equal(entry.fill_credit, z["fill"])
     assert np.array_equal(np.array([t.pnl for t in trials]), z["pnl"])
+    if "commission" in z.files:
+        assert np.array_equal(np.array([t.commission for t in trials]), z["commission"])
     if not np.isnan(z["mtm0"]).all():
         mtm = next(t.mtm for t in trials if t.mtm is not None)
         # entries land after bar 0, so the leading mtm minutes are NaN;
@@ -91,20 +100,37 @@ def test_skew_beta_changes_the_pinned_fills():
     assert not np.array_equal(_npz("z")["fill"], _npz("z_skew")["fill"])
 
 
-def write_baselines():
-    """Re-pin (outside pytest):
+def test_default_config_differs_from_the_legacy_pin():
+    """The realistic defaults are a deliberate behavior change for the Monte Carlo."""
+    defaults = {k: getattr(SimRunConfig(strategy_name="T"), k) for k in LEGACY}
+    assert defaults != LEGACY
+
+
+def write_baselines(tags=None):
+    """Re-pin (outside pytest), all cases or only the named ones:
     python -c "from tests.test_sim_regression import write_baselines; write_baselines()"
-    Isolated like the test session: no local chain library, no VIX1D download."""
+    python -c "from tests.test_sim_regression import write_baselines; write_baselines(['z_real'])"
+    Isolated like the test session: no local chain library, no VIX1D download, no fill
+    calibration file."""
+    from spx_trade_desk import resources
     from spx_trade_desk.sim import data as sim_data
+    from spx_trade_desk.sim import fillcal
     from spx_trade_desk.sim import library
-    library.MODEL_PATH = Path(tempfile.mkdtemp()) / "pricing_model.json"
+    tmp = Path(tempfile.mkdtemp())
+    library.MODEL_PATH = tmp / "pricing_model.json"
     sim_data.load_vix1d_daily = lambda period="2y": {}
+    resources.HISTORY_DIR = tmp / "no_history"
+    resources.FILL_CALIBRATION_PATH = fillcal.FILL_CALIBRATION_PATH = (
+        tmp / "no_history" / "fill_calibration.json")
     for tag, dials in CASES.items():
+        if tags is not None and tag not in tags:
+            continue
         entry, trials = _cell(dials)
         assert entry.entered.any(), f"{tag}: no entries; the baseline would pin nothing"
         mtm0 = next((t.mtm for t in trials if t.mtm is not None), np.full(390, np.nan))
         np.savez(os.path.join(FIXTURES, f"sim_baseline_{tag}.npz"),
                  entered=entry.entered, entry_minute=entry.entry_minute,
                  short_idx=entry.short_idx, long_idx=entry.long_idx,
-                 fill=entry.fill_credit, pnl=np.array([t.pnl for t in trials]), mtm0=mtm0)
+                 fill=entry.fill_credit, pnl=np.array([t.pnl for t in trials]), mtm0=mtm0,
+                 commission=np.array([t.commission for t in trials]))
         print(f"{tag}: {int(entry.entered.sum())}/{len(trials)} entered")

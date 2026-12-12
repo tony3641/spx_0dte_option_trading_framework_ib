@@ -4,18 +4,26 @@ Pricing is computed per minute inside the loops (no path x step x strike tensors
 through a ``PriceSource`` (``price_source.py``; ``None`` = the run's z-model).
 Candidate masking/ranking mirrors strategy_engine.generate_candidates: conditions on
 credit MID, best-first by mid; the FILL is the spec's combo rule (never better than
-the natural, tick-floored). Entry window defaults and unset-bound semantics match
-strategy_engine._lo/_hi.
+the natural, tick-floored) or, with ``entry_fill="mid"``, the tick-floored mid less a
+concession. Entry window defaults and unset-bound semantics match strategy_engine._lo/_hi.
+
+Costs (``resolve_costs``): commissions per contract per leg at entry and at a stop or
+take-profit exit (none at expiry: index options cash-settle), and the stop's slippage.
+A stop fills at the trigger (``stop_fill="trigger"``) or at the mark that tripped it, never
+better than the trigger (``"mark"``: a gap-through fills at the gap). With
+``stop_check="extreme"`` and paths that carry bar lows, the stop also checks the mark at the
+low; the take profit stays on the close (conservative).
 """
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import numpy as np
 
+from spx_trade_desk.sim import fillcal
 from spx_trade_desk.sim.calibrate import CalibratedModel
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.sim.price_source import PriceSource, ZModelSource
-from spx_trade_desk.sim.pricing import combo_fill_credit
+from spx_trade_desk.sim.pricing import combo_fill_credit, tick_floor
 from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.strategy.models import Condition, Strategy
 
@@ -131,6 +139,53 @@ def _qty_for(budget, margin: np.ndarray) -> np.ndarray:
     return np.maximum(np.floor(float(budget) / np.maximum(margin, 1.0)), 0).astype(np.int32)
 
 
+Costs = Tuple[float, float, float, List[str]]
+
+
+def resolve_costs(cfg: SimRunConfig) -> Costs:
+    """``(commission_open, commission_close, stop_slippage_dollars, warnings)``.
+
+    An explicit ``commission_per_contract`` sets both commissions; ``None`` takes the fill
+    calibration's separate open and close medians. ``stop_slippage`` is ticks x tick_size,
+    ``None`` = the legacy ``stop_extra`` dollars, ``"calibrated"`` = the calibration's median
+    ticks. The calibration file is read only when a field asks for it; a missing calibration
+    falls back to 0 commission / ``stop_extra`` with one warning per field.
+    """
+    warnings: List[str] = []
+    cal = None
+    if cfg.commission_per_contract is None or cfg.stop_slippage == "calibrated":
+        cal = fillcal.load_calibration(fillcal.FILL_CALIBRATION_PATH)   # read at call time
+    if cfg.commission_per_contract is not None:
+        c_open = c_close = float(cfg.commission_per_contract)
+    elif cal is not None:
+        c_open, c_close = float(cal.commission_open), float(cal.commission_close)
+    else:
+        c_open = c_close = 0.0
+        warnings.append("costs: no fill calibration; commission = 0.00 per contract")
+    if cfg.stop_slippage is None:
+        slip = float(cfg.stop_extra)
+    elif cfg.stop_slippage == "calibrated":
+        if cal is not None:
+            slip = float(cal.slippage_ticks["median"]) * cfg.tick_size
+        else:
+            slip = float(cfg.stop_extra)
+            warnings.append(f"costs: no fill calibration; stop slippage = stop_extra "
+                            f"({cfg.stop_extra:.2f})")
+    else:
+        slip = float(cfg.stop_slippage) * cfg.tick_size
+    return c_open, c_close, slip, warnings
+
+
+def entry_fill_credit(cfg: SimRunConfig, mid_credit: float, natural_credit: float) -> float:
+    """Entry fill per ``cfg.entry_fill``: the natural-capped combo rule, or the tick-floored
+    mid less ``entry_concession`` ticks, floored at one tick."""
+    tick = cfg.tick_size
+    if cfg.entry_fill == "mid":
+        fill = round(tick_floor(mid_credit, tick) - float(cfg.entry_concession) * tick, 6)
+        return float(max(tick, fill))
+    return combo_fill_credit(mid_credit, natural_credit, tick)
+
+
 def _ensure_source(model: CalibratedModel, cfg: SimRunConfig, source: Optional[PriceSource],
                    steps: int) -> PriceSource:
     if source is not None:
@@ -188,7 +243,7 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         short_idx, long_idx = np.where(ok, s_idx, -1).astype(np.int32), np.where(ok, l_idx, -1).astype(np.int32)
         width, qty = np.where(ok, (s_idx - l_idx) * step, 0.0), np.where(ok, q, 0).astype(np.int32)
         theo = np.where(ok, cm, 0.0)
-        fill = np.where(ok, [combo_fill_credit(a, b, cfg.tick_size) for a, b in zip(cm, cc)], 0.0)
+        fill = np.where(ok, [entry_fill_credit(cfg, a, b) for a, b in zip(cm, cc)], 0.0)
         return EntryState(entered, entry_minute, short_idx, long_idx, width, qty, fill, theo)
 
     # ---- engine mode: per-minute scan over the window, same semantics as generate_candidates ----
@@ -254,7 +309,7 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
                 width[r_ok] = best_w[r_ok]
                 qty[r_ok] = q_r[q_r > 0]
                 for j in r_ok:
-                    fill[j] = combo_fill_credit(float(best_cm[j]), float(best_cc[j]), cfg.tick_size)
+                    fill[j] = entry_fill_credit(cfg, float(best_cm[j]), float(best_cc[j]))
                 theo[r_ok] = best_cm[r_ok]
             best_cm[r] = -np.inf   # clear per-minute best (entered + unaffordable alike)
         # (best_* state is reused next minute only for still-unentered paths)
@@ -278,16 +333,23 @@ class TrialResult:
     qty: int
     fill_credit: float
     exit_debit: float
-    pnl: float
+    pnl: float                          # net of commission
     mtm: Optional[np.ndarray] = None
+    commission: float = 0.0             # entry legs + stop/take-profit exit legs, $
 
 
 def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               paths, ladder: np.ndarray, entry: EntryState,
               sl_multiplier: Optional[float] = None,
-              source: Optional[PriceSource] = None) -> List[TrialResult]:
+              source: Optional[PriceSource] = None,
+              costs: Optional[Costs] = None) -> List[TrialResult]:
+    """``costs`` is ``resolve_costs(cfg)``, resolved by the caller once per run (worker
+    processes must not read the calibration themselves); None resolves it here."""
     n, steps = paths.spots.shape
     source = _ensure_source(model, cfg, source, steps)
+    c_open, c_close, slip, _ = costs if costs is not None else resolve_costs(cfg)
+    lows = getattr(paths, "lows", None) if cfg.stop_check == "extreme" else None
+    fill_at_mark = cfg.stop_fill == "mark"
     if sl_multiplier is None:
         sl = strategy.exit_rules.stop_loss
         mult = float(sl.multiplier) if sl is not None else float("inf")
@@ -319,10 +381,16 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
             mtm[t] = (fc - mark) * qty * 100.0
             if t == t0:
                 continue                                       # no exit on the entry bar
-            if stop_level < float("inf") and mark >= stop_level:
-                exit_t, exit_reason = t, "stop"
-                exit_debit = stop_level + cfg.stop_extra       # trigger + 0.10, exactly
-                break
+            if stop_level < float("inf"):
+                check = mark
+                if lows is not None and lows[p, t] < paths.spots[p, t]:
+                    put_lo = source.mark(t, lows[p, t], ladder, paths.sigmas[p, t])
+                    check = max(mark, float(put_lo[si] - put_lo[li]))   # the bar's worst mark
+                if check >= stop_level:
+                    exit_t, exit_reason = t, "stop"
+                    # legacy: trigger + stop_extra, exactly; "mark": a gap fills at the gap
+                    exit_debit = (max(stop_level, check) if fill_at_mark else stop_level) + slip
+                    break
             if tp_price is not None and mark <= tp_price:
                 exit_t, exit_reason = t, "take_profit"
                 exit_debit = tp_price
@@ -332,24 +400,29 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
                 exit_debit = max(Ks - paths.spots[p, t], 0.0) - max(Kl - paths.spots[p, t], 0.0)
                 exit_t = t
                 break
-        pnl = (fc - exit_debit) * qty * 100.0
+        commission = c_open * 2 * qty                          # 2 legs at entry
+        if exit_reason in ("stop", "take_profit"):
+            commission += c_close * 2 * qty                    # expiry cash-settles: no exit legs
+        pnl = (fc - exit_debit) * qty * 100.0 - commission
         if exit_reason == "expired" and exit_t == -1:
             exit_t, exit_debit = steps - 1, 0.0                # single-bar edge: expiry, OTM
         out.append(TrialResult(entered=True, entry_minute=t0, exit_minute=exit_t,
                                exit_reason=exit_reason, short_strike=float(ladder[si]),
                                long_strike=float(ladder[li]), width=float(entry.width[p]),
-                               qty=qty, fill_credit=fc, exit_debit=exit_debit, pnl=pnl, mtm=mtm))
+                               qty=qty, fill_credit=fc, exit_debit=exit_debit, pnl=pnl, mtm=mtm,
+                               commission=commission))
     return out
 
 
 def run_cell(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
              paths, ladder: np.ndarray, sl_multiplier: Optional[float] = None,
              k: Optional[float] = None,
-             source: Optional[PriceSource] = None) -> List[TrialResult]:
+             source: Optional[PriceSource] = None,
+             costs: Optional[Costs] = None) -> List[TrialResult]:
     source = _ensure_source(model, cfg, source, paths.spots.shape[1])
     entry = run_entry(model, cfg, strategy, paths, ladder, k=k, source=source)
     return run_exits(model, cfg, strategy, paths, ladder, entry,
-                     sl_multiplier=sl_multiplier, source=source)
+                     sl_multiplier=sl_multiplier, source=source, costs=costs)
 
 
 def _parse_hhmm_to_bar(hm: str, bar_seconds: int) -> int:
@@ -409,11 +482,13 @@ def trigger_minutes(parent_results: List[TrialResult], child: Strategy,
 
 def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
                children: List[Strategy], paths, ladder: np.ndarray,
-               source: Optional[PriceSource] = None):
+               source: Optional[PriceSource] = None, costs: Optional[Costs] = None):
     """Root cell (its own stop multiplier — SL/k sweeps are rejected in family mode);
     children re-enter per their own triggers/rules."""
     source = _ensure_source(model, cfg, source, paths.spots.shape[1])
-    root_results = run_cell(model, cfg, root, paths, ladder, source=source)
+    if costs is None:
+        costs = resolve_costs(cfg)
+    root_results = run_cell(model, cfg, root, paths, ladder, source=source, costs=costs)
     results = {root.name: root_results}
     total = np.array([r.pnl for r in root_results])
     bar_secs = BAR_SECONDS_GET(cfg)
@@ -426,7 +501,7 @@ def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
         child_results = run_exits(
             model, cfg, child, paths, ladder,
             run_entry(model, cfg, child, paths, ladder, per_path_start=starts_c, source=source),
-            sl_multiplier=None, source=source)                  # child keeps its own stop
+            sl_multiplier=None, source=source, costs=costs)     # child keeps its own stop
         results[child.name] = child_results
         total = total + np.array([r.pnl if r.entered else 0.0 for r in child_results])
     return results, total
