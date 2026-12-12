@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from spx_trade_desk.sim.clock import CAL_TO_SIM, sim_rate, t_cal, t_sim
-from spx_trade_desk.sim.historical_source import CTable, HistoricalModelSource
+from spx_trade_desk.sim.historical_source import (STRESS_VARS, CTable, HistoricalModelSource,
+                                               stress_series)
 from spx_trade_desk.sim.history import DayBars
 from spx_trade_desk.sim.price_source import PriceSource, Quote
 from spx_trade_desk.sim.pricing import RISK_FREE_RATE, bsm_put
@@ -153,3 +154,47 @@ def test_z_and_iv_cal_are_the_ones_mark_prices_with():
         iv = src.iv_cal(t, S, K)
         expected = bsm_put(S, K, float(src.t_sim[t]), src.rate, iv * CAL_TO_SIM)
         assert np.allclose(src.mark(t, S, K), expected, rtol=1e-12, atol=1e-12)
+
+
+def test_stress_zero_keeps_source_identical():
+    day, tables = _day(), _tables()
+    zg = np.asarray(Z_GRID)
+    c = CTable(z_grid=zg, tau_centers=np.asarray(TAU_CENTERS),
+               log_c=np.full((N_TAU, len(zg)), 0.1), counts=np.ones((N_TAU, len(zg))))
+    for c_table in (None, c):
+        plain = HistoricalModelSource(day, tables, c_table)
+        for var in STRESS_VARS:
+            zero = HistoricalModelSource(day, tables, c_table, stress_beta=0.0, stress_var=var)
+            for t in (0, 150, 380):
+                spot = np.array([[day.close[t]], [day.close[t] - 20.0]])
+                ladder = _ladder(day.close[t])
+                a, b = plain.quote(t, spot, ladder), zero.quote(t, spot, ladder)
+                assert np.array_equal(a.mid, b.mid) and np.array_equal(a.delta, b.delta)
+                assert np.array_equal(a.half_spread, b.half_spread)
+                assert np.array_equal(plain.mark(t, float(day.close[t]), ladder),
+                                      zero.mark(t, float(day.close[t]), ladder))
+
+
+def test_stress_scales_iv_by_the_day_variable():
+    n = 390
+    close = np.concatenate([np.linspace(4300.0, 4340.0, 100), np.linspace(4340.0, 4200.0, 290)])
+    vix = np.concatenate([np.full(200, 14.0), np.full(190, 21.0)])
+    base = _day(vix1d=vix)
+    day = DayBars(day=base.day, ts=base.ts, open=close.copy(), high=close + 1.0, low=close - 1.0,
+                  close=close, vix1d=vix, vix=None, session_close=base.session_close,
+                  flags=base.flags)
+    sig = close * 0.14 / math.sqrt(252.0)
+    dd_high = stress_series(day, "dd_high")
+    assert dd_high[:100] == pytest.approx(1.0 / sig[:100])      # 1 point under the high
+    assert dd_high[-1] == pytest.approx((4341.0 - 4200.0) / sig[-1])
+    assert stress_series(day, "dd_close")[-1] == pytest.approx((4340.0 - 4200.0) / sig[-1])
+    assert stress_series(day, "vix1d_log")[-1] == pytest.approx(math.log(21.0 / 14.0))
+    assert np.all(stress_series(day, "dd_close")[:100] == 0.0)
+    with pytest.raises(ValueError):
+        stress_series(day, "nope")
+    plain = HistoricalModelSource(day, _tables(), None)
+    hot = HistoricalModelSource(day, _tables(), None, stress_beta=0.2)
+    for t in (50, 300):
+        K = np.array([close[t] - 40.0, close[t] - 10.0])
+        assert hot.iv_cal(t, close[t], K) == pytest.approx(
+            plain.iv_cal(t, close[t], K) * math.exp(0.2 * dd_high[t]), rel=1e-12)

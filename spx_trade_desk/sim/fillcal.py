@@ -20,22 +20,33 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
   sparse cell stays near its bucket's level, an empty cell takes the level, and a bucket
   with no entries stays at 0 (c = 1). The grid is ``pricing_tables.TAU_CENTERS`` x
   ``Z_GRID``; log c is stored. Beyond the z grid ``CTable`` blends to c = 1.
-- **Exit slippage.** Put-spread early closes that are a spread price at their second
-  (``same_second_close``), not a roll, and at a loss (``exit_debit > credit``):
-  ``(exit_debit - model mark) / TICK`` with the mark from the source built WITH the fitted
-  c, on the bar containing the exit second. Stored as median / p25 / p75 / p90 / n.
+- **Selloff stress term** (``HistoricalModelSource(stress_beta=, stress_var=)``):
+  ``log c += beta * stress[t]``, with ``stress`` = ``STRESS_VAR`` of the real day's bars
+  (``historical_source.stress_series``: the drawdown from the session's running high in daily
+  sigmas). The model's sticky-moneyness wing underprices puts after a selloff; the fills
+  measure by how much. Order (no iteration): fit the two-stage c on the entries with
+  beta = 0; regress the residual log c through the origin on the stress variable, over the
+  entries (mid-based raw log c) and the stop exits below (the flat IV at which the modeled
+  ask, BSM mid + both legs' table half-spreads, equals the real debit), each minus the
+  beta-0 c that ``CTable.factor`` applies at its z and tau; clip beta at >= 0; refit the
+  two-stage c once on the entries net of ``beta * stress``.
+- **Exit slippage** (execution cost beyond the modeled ask). Put-spread early closes that
+  are a spread price at their second (``same_second_close``), not a roll, and at a loss
+  (``exit_debit > credit``): ``(exit_debit - (mid + half-spread of both legs)) / TICK`` with
+  the quote from the source built WITH the fitted c and stress, on the bar containing the
+  exit second. Stored as median / p25 / p75 / p90 / n.
 - **Commissions** per contract per leg: ``comm / (2 x qty)``. Opens: one per deduped entry
   (all rights; pieces summed). Closes: every ``early_close`` row with ``close_comm > 0``
   (expired legs pay none). Medians.
 
 ``holdout="odd-months"`` (default) fits on the even calendar months only (by entry month), so
 the odd months are out of sample for ``replay validate``; ``"none"`` fits on everything. The
-split applies to all three fits. Pricing tables per day: the tier "auto" would select
+split applies to every fit. Pricing tables per day: the tier "auto" would select
 (``select_tables`` with the library model and the Cold default; the VIX1D prior close is
 the previous stored day's last VIX1D print).
 
 ``load_calibration`` returns None when the file is missing; a corrupt file or another
-``version`` logs a warning and returns None (never raises). Callers pass
+``version`` (files before the stress term are version 1: rebuild them) logs a warning and returns None (never raises). Callers pass
 ``FILL_CALIBRATION_PATH`` read from this module at call time, so the test session's
 isolation (which repoints the module attribute) reaches them.
 
@@ -48,7 +59,7 @@ import argparse
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Union
@@ -63,7 +74,8 @@ if TYPE_CHECKING:                                   # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-VERSION = 1
+VERSION = 2                       # 2: stress term; slippage net of the modeled half-spread
+STRESS_VAR = "dd_high"            # historical_source.STRESS_VARS; chosen on the user's fills
 SHRINK_N = 20                     # shrinkage: sum / (n + SHRINK_N), per bucket level and per cell
 TICK = 0.05                       # SPX spread tick, per spread
 IV_BRACKET = (1e-3, 8.0)          # calendar IV search range for the flat-IV solve
@@ -78,6 +90,7 @@ class FillCalibration:
     commission_open: float        # $ per contract per leg (median; NaN = no sample)
     commission_close: float
     provenance: dict
+    stress: dict = field(default_factory=lambda: {"var": STRESS_VAR, "beta": 0.0, "n": 0})
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -169,11 +182,13 @@ class _Days:
             self.tiers[info["tier"]] = self.tiers.get(info["tier"], 0) + 1
         return self._tables[day]
 
-    def source(self, day: date, c_table=None):
+    def source(self, day: date, c_table=None, stress_beta: float = 0.0):
         from spx_trade_desk.sim.historical_source import HistoricalModelSource
-        key = (day, id(c_table))
+        key = (day, id(c_table), float(stress_beta))
         if key not in self._sources:
-            self._sources[key] = HistoricalModelSource(self.bars(day), self.tables(day), c_table)
+            self._sources[key] = HistoricalModelSource(self.bars(day), self.tables(day), c_table,
+                                                       stress_beta=stress_beta,
+                                                       stress_var=STRESS_VAR)
         return self._sources[key]
 
 
@@ -198,6 +213,31 @@ def _flat_iv(src, t: int, spot: float, k_short: float, k_long: float,
     return float(brentq(gap, lo, hi, xtol=1e-12))
 
 
+def _ask_iv(src, t: int, spot: float, k_short: float, k_long: float,
+            debit: float) -> Optional[float]:
+    """Calendar IV at which the modeled spread ask (BSM mid + both legs' table half-spreads,
+    as ``src.quote`` adds them) equals a real closing ``debit``."""
+    from scipy.optimize import brentq
+
+    from spx_trade_desk.sim.clock import CAL_TO_SIM
+    from spx_trade_desk.sim.pricing import bsm_put
+    from spx_trade_desk.sim.pricing_model import half_spread_at
+    T = float(src.t_sim[t])
+    ks = np.array([k_short, k_long], dtype=float)
+    hs_row = src.hs_rows[t]
+
+    def gap(iv: float) -> float:
+        p = bsm_put(spot, ks, T, src.rate, iv * CAL_TO_SIM)
+        hs = half_spread_at(hs_row, p)
+        return float(p[0] - p[1] + hs[0] + hs[1]) - debit
+
+    lo, hi = IV_BRACKET
+    g_lo, g_hi = gap(lo), gap(hi)
+    if not (math.isfinite(g_lo) and math.isfinite(g_hi)) or g_lo * g_hi > 0:
+        return None
+    return float(brentq(gap, lo, hi, xtol=1e-12))
+
+
 def _two_stage(sums: np.ndarray, counts: np.ndarray):
     """(log c per (tau bucket, z node), level per bucket): the bucket level pooled over z
     plus the cell's shrunk residual around it (an empty cell is the level)."""
@@ -213,11 +253,13 @@ def _months(dates) -> List[str]:
 # ---------------------------------------------------------------------------- the fit
 
 def fit(fills, holdout: str = "odd-months", history_root=None,
-        tables: Optional["PricingTables"] = None) -> FillCalibration:
+        tables: Optional["PricingTables"] = None,
+        stress_beta: Optional[float] = None) -> FillCalibration:
     """Fit a ``FillCalibration`` from a fills frame (``load_activity_statement.FILLS_COLUMNS``).
 
     ``history_root`` is the history store (None: ``history.HISTORY_DIR``); ``tables`` fixes
-    the pricing tables for every day (None: the tier "auto" resolves per day).
+    the pricing tables for every day (None: the tier "auto" resolves per day);
+    ``stress_beta`` fixes the stress weight instead of fitting it (None: fit).
     """
     import pandas as pd
 
@@ -237,15 +279,14 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
                .agg(expiry=("expiry", "first"), credit=("credit", "first"), qty=("qty", "sum"),
                     open_comm=("open_comm", "sum"), is_train=("is_train", "first")))
 
-    # --- c(z, tau): one sample per put-spread entry
-    sums = np.zeros((N_TAU, N_Z))
-    counts = np.zeros((N_TAU, N_Z), dtype=int)
+    # --- entry samples: raw mid-based log c per put-spread entry (c = 1, no stress)
     skipped: Dict[str, int] = {}
 
     def skip(reason: str) -> None:
         skipped[reason] = skipped.get(reason, 0) + 1
 
     used_days: List[date] = []
+    samples: List[tuple] = []                     # (b, j, raw log c, z, tau, stress var)
     for e in entries.itertuples(index=False):
         when = e.entry_ts.to_pydatetime()
         day = when.date()
@@ -282,20 +323,30 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
             skip("z_off_grid")
             continue
         model_iv = float(src.iv_cal(t, spot, [float(e.k_short)])[0])
-        b = int(tau_bucket(float(src.tau_min[t])))
-        sums[b, j] += math.log(flat / model_iv)
-        counts[b, j] += 1
+        tau = float(src.tau_min[t])
+        samples.append((int(tau_bucket(tau)), j, math.log(flat / model_iv), z, tau,
+                        float(src.stress[t])))
         used_days.append(day)
-    log_c, level = _two_stage(sums, counts)
-    c_table = CTable(z_grid=np.asarray(Z_GRID, dtype=float),
-                     tau_centers=np.asarray(TAU_CENTERS, dtype=float),
-                     log_c=log_c, counts=counts)
 
-    # --- exit slippage against the model mark with the fitted c
+    def c_fit(beta: float):
+        sums = np.zeros((N_TAU, N_Z))
+        counts = np.zeros((N_TAU, N_Z), dtype=int)
+        for b, j, raw, _, _, x in samples:
+            sums[b, j] += raw - beta * x
+            counts[b, j] += 1
+        log_c, level = _two_stage(sums, counts)
+        table = CTable(z_grid=np.asarray(Z_GRID, dtype=float),
+                       tau_centers=np.asarray(TAU_CENTERS, dtype=float),
+                       log_c=log_c, counts=counts)
+        return table, level, counts
+
+    c_zero, _, _ = c_fit(0.0)
+
+    # --- the stop exits (the slippage sample)
     stops = df[train & (df["right"] == "P") & (df["exit_kind"] == "early_close")
                & df["same_second_close"].astype(bool) & ~df["rolled"].astype(bool)
                & (df["exit_debit"] > df["credit"])]
-    ticks: List[float] = []
+    exits: List[tuple] = []                       # (row, day, bar, spot)
     slip_skipped: Dict[str, int] = {}
     for r in stops.itertuples(index=False):
         when = r.exit_ts.to_pydatetime()
@@ -312,9 +363,45 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         if reason is not None:
             slip_skipped[reason] = slip_skipped.get(reason, 0) + 1
             continue
-        src = days.source(day, c_table)
-        m = src.mark(t, float(bars.close[t]), np.array([r.k_short, r.k_long], dtype=float))
-        ticks.append((float(r.exit_debit) - float(m[0] - m[1])) / TICK)
+        exits.append((r, day, t, float(bars.close[t])))
+
+    # --- stress beta: residual log c (raw - the beta-0 c) through the origin on the stress
+    # variable, entries (mid-based) and stop exits (ask-based) together
+    xs: List[float] = []
+    ys: List[float] = []
+    for _, _, raw, z, tau, x in samples:
+        xs.append(x)
+        ys.append(raw - float(np.log(c_zero.factor(np.array([z]), tau)[0])))
+    exit_obs = exit_no_root = 0
+    for r, day, t, spot in exits:
+        src = days.source(day)
+        ks, kl = float(r.k_short), float(r.k_long)
+        flat = _ask_iv(src, t, spot, ks, kl, float(r.exit_debit))
+        if flat is None:
+            exit_no_root += 1
+            continue
+        z = float(src.z(t, spot, [ks])[0])
+        raw = math.log(flat / float(src.iv_cal(t, spot, [ks])[0]))
+        xs.append(float(src.stress[t]))
+        ys.append(raw - float(np.log(c_zero.factor(np.array([z]), float(src.tau_min[t]))[0])))
+        exit_obs += 1
+    x_arr, y_arr = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+    sxx = float(x_arr @ x_arr)
+    fitted = max(0.0, float(x_arr @ y_arr) / sxx) if sxx > 0.0 else 0.0
+    beta = fitted if stress_beta is None else float(stress_beta)
+    r2 = (1.0 - float(((y_arr - beta * x_arr) ** 2).sum()) / float((y_arr ** 2).sum())
+          if len(y_arr) and float((y_arr ** 2).sum()) > 0.0 else math.nan)
+
+    # --- the two-stage c, refitted once on the entries net of the stress term
+    c_table, level, counts = c_fit(beta)
+
+    # --- exit slippage beyond the modeled ask (mid + both legs' half-spreads)
+    ticks: List[float] = []
+    for r, day, t, spot in exits:
+        src = days.source(day, c_table, beta)
+        q = src.quote(t, np.array([[spot]]), np.array([r.k_short, r.k_long], dtype=float))
+        ask = float(q.mid[0, 0] - q.mid[0, 1] + q.half_spread[0, 0] + q.half_spread[0, 1])
+        ticks.append((float(r.exit_debit) - ask) / TICK)
 
     # --- commissions per contract per leg
     opens = entries[entries["is_train"] & (entries["open_comm"] > 0) & (entries["qty"] > 0)]
@@ -340,6 +427,13 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "tau_level_log_c": _plain(level.tolist()),
         "tau_level_n": [int(n) for n in counts.sum(axis=1)],
         "tick": TICK,
+        "stress_fixed": stress_beta is not None,
+        "stress_fitted_beta": fitted,
+        "stress_r2": r2,
+        "stress_n_entries": len(samples),
+        "stress_n_exits": exit_obs,
+        "stress_exit_no_root": exit_no_root,
+        "slippage_basis": "exit debit - (model mid + both legs' half-spreads), c and stress applied",
         "slippage_rows": len(ticks),
         "slippage_skipped": dict(sorted(slip_skipped.items())),
         "commission_open_rows": len(open_pc),
@@ -348,7 +442,8 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     }
     return FillCalibration(c_table=c_table, slippage_ticks=_quantiles(ticks),
                            commission_open=_median(open_pc), commission_close=_median(close_pc),
-                           provenance=provenance)
+                           provenance=provenance,
+                           stress={"var": STRESS_VAR, "beta": beta, "n": len(xs)})
 
 
 def load_fills(statement_paths: Sequence[Union[str, Path]]):
@@ -374,11 +469,12 @@ def load_fills(statement_paths: Sequence[Union[str, Path]]):
 
 def build(statement_paths: List[str], out: Path = FILL_CALIBRATION_PATH,
           holdout: str = "odd-months", history_root=None,
-          tables: Optional["PricingTables"] = None) -> FillCalibration:
+          tables: Optional["PricingTables"] = None,
+          stress_beta: Optional[float] = None) -> FillCalibration:
     """Fit from IBKR Activity Statement CSVs and write the calibration JSON to ``out``."""
     _check_holdout(holdout)
     cal = fit(load_fills(statement_paths), holdout=holdout, history_root=history_root,
-              tables=tables)
+              tables=tables, stress_beta=stress_beta)
     cal.provenance["statements"] = len(statement_paths)
     cal.provenance["built"] = datetime.now().isoformat(timespec="seconds")
     save_calibration(cal, out)
@@ -423,6 +519,8 @@ def to_dict(cal: FillCalibration) -> dict:
             "slippage_ticks": _plain(cal.slippage_ticks),
             "commission_open": _num(cal.commission_open),
             "commission_close": _num(cal.commission_close),
+            "stress": {"var": str(cal.stress["var"]), "beta": float(cal.stress["beta"]),
+                       "n": int(cal.stress["n"])},
             "provenance": _plain(cal.provenance)}
 
 
@@ -449,7 +547,16 @@ def from_dict(d: dict) -> FillCalibration:
                            slippage_ticks=slip,
                            commission_open=_float(d["commission_open"]),
                            commission_close=_float(d["commission_close"]),
-                           provenance=dict(d.get("provenance") or {}))
+                           provenance=dict(d.get("provenance") or {}),
+                           stress=_stress(d["stress"]))
+
+
+def _stress(v: dict) -> dict:
+    from spx_trade_desk.sim.historical_source import STRESS_VARS
+    var, beta = str(v["var"]), float(v["beta"])
+    if var not in STRESS_VARS or not math.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"stress term {var!r} / {beta!r} is not usable")
+    return {"var": var, "beta": beta, "n": int(v["n"])}
 
 
 def _float_list(v) -> list:
@@ -497,7 +604,10 @@ def _summary(cal: FillCalibration, out: Path) -> str:
              "  tau-bucket levels (log c, n): " + ", ".join(
                  f"{fmt(v) if v is None else f'{v:+.3f}'} ({n})"
                  for v, n in zip(p["tau_level_log_c"], p["tau_level_n"])),
-             f"  slippage: n={s['n']} median {fmt(s['median'])} p90 {fmt(s['p90'])} ticks",
+             f"  stress: {cal.stress['var']} beta {cal.stress['beta']:.4f} on n={cal.stress['n']} "
+             f"(entries {p['stress_n_entries']}, exits {p['stress_n_exits']}; R2 {fmt(p['stress_r2'])})",
+             f"  slippage beyond the modeled ask: n={s['n']} median {fmt(s['median'])} "
+             f"p90 {fmt(s['p90'])} ticks",
              f"  commissions: open rows {p['commission_open_rows']}, "
              f"close rows {p['commission_close_rows']}"]
     return "\n".join(lines)

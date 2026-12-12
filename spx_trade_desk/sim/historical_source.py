@@ -4,12 +4,14 @@
 the day's real 1-minute SPX bars (the engine hands it in), and the ATM level comes from
 the same day's real 1-minute VIX1D:
 
-    IV(K, t) = ATM(t) * f(z, tau) * c(z, tau),   ATM(t) = VIX1D[t] / 100 * atm_scale,
-    z = ln(K / S) / (ATM(t) * sqrt(T_cal)).
+    IV(K, t) = ATM(t) * f(z, tau) * c(z, tau) * exp(beta * stress[t]),
+    ATM(t) = VIX1D[t] / 100 * atm_scale,   z = ln(K / S) / (ATM(t) * sqrt(T_cal)).
 
 f is the library smile (``pricing_model.ratio_at`` on the tau-interpolated f row, exactly
 as the z-model reads it) and c is an optional fill-calibrated skew correction
-(``CTable``, ``None`` = 1). BSM runs on the sim clock with sigma_sim = IV * CAL_TO_SIM and
+(``CTable``, ``None`` = 1). ``stress`` is a selloff variable of the real day's own bars
+(``stress_series``; replay's path is the real day) and ``beta`` its fill-calibrated weight
+(``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim clock with sigma_sim = IV * CAL_TO_SIM and
 the sim-clock rate, like ``PricingModel``; the half-spread comes from the tables.
 
 Read-only: nothing here touches IB.
@@ -28,6 +30,34 @@ from spx_trade_desk.sim.pricing import RISK_FREE_RATE, bsm_put, bsm_put_delta
 from spx_trade_desk.sim.pricing_model import (SIGMA_MAX, SIGMA_MIN, half_spread_at, ratio_at,
                                               tau_row_weights)
 from spx_trade_desk.sim.pricing_tables import PricingTables, tau_bucket
+
+
+STRESS_VARS = ("dd_high", "dd_close", "vix1d_log")
+
+
+def stress_series(day: DayBars, var: str = "dd_high") -> np.ndarray:
+    """The selloff variable per bar of a real day, from that day's bars only (no lookahead):
+
+    - ``dd_high``: (running max of the bar highs so far - close) in daily sigmas, where one
+      daily sigma = close * VIX1D(first bar) / 100 / sqrt(252);
+    - ``dd_close``: the same with the running max of the closes;
+    - ``vix1d_log``: log(VIX1D[t] / VIX1D(first bar)).
+
+    A day without a usable first VIX1D print gives zeros (no stress).
+    """
+    if var not in STRESS_VARS:
+        raise ValueError(f"stress var must be one of {STRESS_VARS}, got {var!r}")
+    close = np.asarray(day.close, dtype=float)
+    vix1d = np.asarray(day.vix1d, dtype=float)
+    v0 = float(vix1d[0]) if len(vix1d) else math.nan
+    if not (math.isfinite(v0) and v0 > 0.0):
+        return np.zeros(len(close))
+    if var == "vix1d_log":
+        out = np.log(vix1d / v0)
+    else:
+        top = np.maximum.accumulate(np.asarray(day.high if var == "dd_high" else close, dtype=float))
+        out = (top - close) / (close * v0 / 100.0 / math.sqrt(252.0))
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 @dataclass(frozen=True, eq=False)
@@ -83,7 +113,8 @@ class HistoricalModelSource:
     """
 
     def __init__(self, day: DayBars, tables: PricingTables, c_table: Optional[CTable] = None,
-                 bar_seconds: int = 60, atm_scale: float = 1.0):
+                 bar_seconds: int = 60, atm_scale: float = 1.0, stress_beta: float = 0.0,
+                 stress_var: str = "dd_high"):
         self.day = day
         self.tables = tables
         self.c_table = c_table
@@ -102,6 +133,9 @@ class HistoricalModelSource:
         f = np.asarray(tables.f, dtype=float)
         self.f_rows = f[lo] * (1.0 - w)[:, None] + f[lo + 1] * w[:, None]
         self.hs_rows = np.asarray(tables.hs, dtype=float)[tau_bucket(self.tau_min)]
+        self.stress_beta = float(stress_beta)
+        self.stress_var = stress_var
+        self.stress = stress_series(day, stress_var)            # per bar, precomputed
 
     def atm(self, t: int) -> float:
         """Calendar-unit ATM IV at bar t."""
@@ -124,6 +158,8 @@ class HistoricalModelSource:
         iv = atm * ratio_at(self.f_rows[t], z, sw)
         if self.c_table is not None:
             iv = iv * self.c_table.factor(z, float(self.tau_min[t]))
+        if self.stress_beta:                                     # 0: exactly the plain source
+            iv = iv * math.exp(self.stress_beta * float(self.stress[t]))
         return np.clip(iv * CAL_TO_SIM, SIGMA_MIN, SIGMA_MAX)
 
     def quote(self, t: int, spot: np.ndarray, ladder: np.ndarray, sigma=None) -> Quote:

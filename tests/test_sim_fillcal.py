@@ -21,6 +21,7 @@ from spx_trade_desk.tradelog.io.load_activity_statement import FILLS_COLUMNS
 FEB_A, FEB_B, MAR = date(2024, 2, 6), date(2024, 2, 8), date(2024, 3, 5)
 FEB_PARTIAL = date(2024, 2, 7)          # too few bars: excluded from replay
 FEB_ABSENT = date(2024, 2, 9)           # not in the store at all
+SELL = date(2024, 2, 13)                # rallies to 11:00, sells off to 14:00, then flat
 TICK = 0.05
 Z_NODE = 18                             # Z_GRID[18] == -1.5
 
@@ -47,7 +48,8 @@ def _write(path, stamps, close):
 
 @pytest.fixture(scope="module")
 def store(tmp_path_factory):
-    """Three complete invented days (two in February, one in March) and one partial day."""
+    """Three complete invented days (two in February, one in March), one partial day and a
+    selloff day."""
     tmp = tmp_path_factory.mktemp("fillcal_store")
     root = tmp / "history"
     for i, (day, end) in enumerate(((FEB_A, time(16, 0)), (FEB_B, time(16, 0)),
@@ -60,6 +62,13 @@ def store(tmp_path_factory):
         _write(tmp / f"vix1d_{day}.csv", st, vix1d)
         history.import_csvs([str(tmp / f"spx_{day}.csv")], "SPX", root=root, label="close")
         history.import_csvs([str(tmp / f"vix1d_{day}.csv")], "VIX1D", root=root, label="close")
+    st = _stamps(SELL)
+    n = len(st)
+    spx = np.interp(np.arange(n), [0, 89, 269, n - 1], [4100.0, 4130.0, 3990.0, 3992.0])
+    _write(tmp / "spx_sell.csv", st, spx)
+    _write(tmp / "vix1d_sell.csv", st, np.full(n, 15.0))
+    history.import_csvs([str(tmp / "spx_sell.csv")], "SPX", root=root, label="close")
+    history.import_csvs([str(tmp / "vix1d_sell.csv")], "VIX1D", root=root, label="close")
     return root
 
 
@@ -133,7 +142,7 @@ def test_shrinkage_keeps_sparse_cell_near_one(store):
     # two sparse entries at log c 0.5 only move their own cell a little.
     flat = _planted_rows(store, FEB_A, 200, 0.0, z=-3.0)
     rows = _planted_rows(store, FEB_A, 2, 0.5)
-    cal = fillcal.fit(_frame(flat + rows), history_root=store, tables=_tables())
+    cal = fillcal.fit(_frame(flat + rows), history_root=store, tables=_tables(), stress_beta=0.0)
     bars = history.load_day(FEB_A, root=store)
     b, j = _cell(rows[0]["entry_ts"], bars)
     assert _cell(flat[-1]["entry_ts"], bars)[0] == b
@@ -156,7 +165,7 @@ def test_level_recovered_per_tau_bucket(store):
     for i, z in enumerate(zs):
         rows += _planted_rows(store, FEB_A if i % 2 else FEB_B, 10, 0.3, z=float(z),
                               start=time(11, 30, i))
-    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0)
     b = _cell(rows[0]["entry_ts"], history.load_day(FEB_B, root=store))[0]
     assert {_cell(r["entry_ts"], history.load_day(r["entry_ts"].date(), root=store))[0]
             for r in rows} == {b}
@@ -170,7 +179,7 @@ def test_level_recovered_per_tau_bucket(store):
 def test_recovers_planted_c(store):
     rows = (_planted_rows(store, FEB_A, 100, 0.15)
             + _planted_rows(store, FEB_B, 100, 0.15))
-    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0)
     b, j = _cell(rows[0]["entry_ts"], history.load_day(FEB_A, root=store))
     assert _cell(rows[-1]["entry_ts"], history.load_day(FEB_B, root=store)) == (b, j)
     assert cal.c_table.counts[b, j] == 200
@@ -204,15 +213,19 @@ def test_fit_sample_skips_and_dedupes(store):
 
 # ------------------------------------------------------------------------------ slippage
 
-def _model_debit(store, c_table, row) -> float:
+def _model_ask(store, cal, row) -> float:
+    """The modeled spread ask at the bar containing the exit: mid + both half-spreads, with
+    the calibration's c and stress term."""
     bars = history.load_day(row["exit_ts"].date(), root=store)
-    src = HistoricalModelSource(bars, _tables(), c_table)
+    src = HistoricalModelSource(bars, _tables(), cal.c_table, stress_beta=cal.stress["beta"],
+                                stress_var=cal.stress["var"])
     t = _bar(bars, row["exit_ts"])
-    m = src.mark(t, float(bars.close[t]), np.array([row["k_short"], row["k_long"]]))
-    return float(m[0] - m[1])
+    q = src.quote(t, np.array([[float(bars.close[t])]]),
+                  np.array([row["k_short"], row["k_long"]], dtype=float))
+    return float(q.mid[0, 0] - q.mid[0, 1] + q.half_spread[0, 0] + q.half_spread[0, 1])
 
 
-def test_slippage_against_model_mark(store):
+def test_slippage_net_of_half_spread(store):
     bars = history.load_day(FEB_A, root=store)
     base = _planted_rows(store, FEB_A, 40, 0.15)
     stops = []
@@ -227,12 +240,24 @@ def test_slippage_against_model_mark(store):
     stops[6]["same_second_close"] = False                 # legs closed apart: not a price
     stops[7]["exit_kind"] = "expired"
     stops[8]["credit"] = 50.0                             # closed for less than the credit
-    first = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables())
+    # A fixed stress weight: the c fit then depends on the entries only.
+    first = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables(),
+                        stress_beta=0.1)
+    asks = []
     for s, k in zip(stops, (1, 2, 3, 4, 10, 7, 7, 7, 7)):
-        s["exit_debit"] = _model_debit(store, first.c_table, s) + k * TICK
+        asks.append(_model_ask(store, first, s))
+        s["exit_debit"] = asks[-1] + k * TICK
     stops[8]["exit_debit"] = 49.0
-    cal = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables())
+    cal = fillcal.fit(_frame(base + stops), history_root=store, tables=_tables(),
+                      stress_beta=0.1)
     assert np.array_equal(cal.c_table.log_c, first.c_table.log_c)   # exits don't move c
+    assert cal.stress["beta"] == 0.1 and cal.provenance["stress_fixed"]
+    # the half-spreads are part of the modeled ask, not of the slippage
+    bars_t = _bar(bars, stops[0]["exit_ts"])
+    src = HistoricalModelSource(bars, _tables(), cal.c_table, stress_beta=0.1)
+    mid = src.mark(bars_t, float(bars.close[bars_t]),
+                   np.array([stops[0]["k_short"], stops[0]["k_long"]]))
+    assert asks[0] - float(mid[0] - mid[1]) >= 2 * 0.025
     ticks = np.array([1, 2, 3, 4, 10], dtype=float)
     s = cal.slippage_ticks
     assert s["n"] == 5
@@ -240,6 +265,63 @@ def test_slippage_against_model_mark(store):
     assert s["p25"] == pytest.approx(np.percentile(ticks, 25), abs=1e-6)
     assert s["p75"] == pytest.approx(np.percentile(ticks, 75), abs=1e-6)
     assert s["p90"] == pytest.approx(np.percentile(ticks, 90), abs=1e-6)
+
+
+# ------------------------------------------------------------------------------ stress term
+
+def test_stress_beta_recovered(store):
+    """Entries in the morning rally and stop exits after the selloff, all priced by a source
+    with a planted beta of 0.15 on the drawdown (exits at the modeled ask)."""
+    bars = history.load_day(SELL, root=store)
+    planted = HistoricalModelSource(bars, _tables(), None, stress_beta=0.15, stress_var="dd_high")
+    rows = []
+    for i in range(60):                                   # calm entries, short at z = -2
+        when = datetime.combine(SELL, time(9, 45)) + timedelta(seconds=60 * i + 3)
+        t = _bar(bars, when)
+        spot = float(bars.close[t])
+        ks = spot * math.exp(-2.0 * planted.atm(t) * math.sqrt(float(planted.t_cal[t])))
+        m = planted.mark(t, spot, np.array([ks, ks - 10.0]))
+        rows.append(_row(entry_ts=when, k_short=ks, k_long=ks - 10.0, credit=float(m[0] - m[1])))
+    for i in range(40):                                   # stops after the selloff
+        entry = datetime.combine(SELL, time(10, 50)) + timedelta(seconds=5 * i + 1)
+        exit_ = datetime.combine(SELL, time(13, 0)) + timedelta(seconds=90 * i + 7)
+        te, tx = _bar(bars, entry), _bar(bars, exit_)
+        sx = float(bars.close[tx])
+        ks = sx * math.exp(-1.5 * planted.atm(tx) * math.sqrt(float(planted.t_cal[tx])))
+        me = planted.mark(te, float(bars.close[te]), np.array([ks, ks - 10.0]))
+        q = planted.quote(tx, np.array([[sx]]), np.array([ks, ks - 10.0]))
+        ask = float(q.mid[0, 0] - q.mid[0, 1] + q.half_spread[0, 0] + q.half_spread[0, 1])
+        rows.append(_row(entry_ts=entry, k_short=ks, k_long=ks - 10.0,
+                         credit=float(me[0] - me[1]), exit_kind="early_close", exit_ts=exit_,
+                         exit_debit=ask, close_comm=1.3, same_second_close=True))
+    assert planted.stress[_bar(bars, datetime.combine(SELL, time(14, 0)))] > 3.0
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
+    assert cal.stress["var"] == "dd_high"
+    assert cal.stress["beta"] == pytest.approx(0.15, abs=0.03)
+    assert cal.provenance["stress_n_exits"] == 40
+    assert cal.stress["n"] == cal.provenance["stress_n_entries"] + 40
+    assert not cal.provenance["stress_fixed"]
+    assert abs(cal.slippage_ticks["median"]) < 1.0       # the planted exits are at the ask
+    # A plain model (beta 0) leaves the stop exits far above its ask.
+    flat = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0)
+    assert flat.slippage_ticks["median"] > 5.0
+
+
+def test_stress_beta_is_clipped_at_zero(store):
+    """Fills cheaper after a selloff than the model would fit a negative beta: clipped to 0."""
+    bars = history.load_day(SELL, root=store)
+    planted = HistoricalModelSource(bars, _tables(), None, stress_beta=-0.1)
+    rows = []
+    for i in range(30):
+        when = datetime.combine(SELL, time(13, 30)) + timedelta(seconds=60 * i + 3)
+        t = _bar(bars, when)
+        spot = float(bars.close[t])
+        ks = spot * math.exp(-2.0 * planted.atm(t) * math.sqrt(float(planted.t_cal[t])))
+        m = planted.mark(t, spot, np.array([ks, ks - 10.0]))
+        rows.append(_row(entry_ts=when, k_short=ks, k_long=ks - 10.0, credit=float(m[0] - m[1])))
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
+    assert cal.stress["beta"] == 0.0
+    assert cal.provenance["stress_fitted_beta"] == 0.0
 
 
 # ------------------------------------------------------------------------------ commissions
@@ -280,7 +362,7 @@ def test_holdout_excludes_odd_months(store):
     mar = _planted_rows(store, MAR, 30, 0.5)
     b, j = _cell(feb[0]["entry_ts"], history.load_day(FEB_A, root=store))
     assert _cell(mar[0]["entry_ts"], history.load_day(MAR, root=store)) == (b, j)
-    cal = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables())
+    cal = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), stress_beta=0.0)
     assert cal.c_table.counts[b, j] == 30
     assert cal.c_table.log_c[b, j] == pytest.approx(_two_stage({j: (30 * 0.15, 30)})[0][j],
                                                     abs=1e-6)
@@ -289,7 +371,8 @@ def test_holdout_excludes_odd_months(store):
     assert p["train_months"] == ["2024-02"] and p["holdout_months"] == ["2024-03"]
     assert p["skipped_by_reason"] == {"holdout": 30}
 
-    every = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), holdout="none")
+    every = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), holdout="none",
+                        stress_beta=0.0)
     assert every.c_table.counts[b, j] == 60
     want = _two_stage({j: (30 * 0.15 + 30 * 0.5, 60)})[0][j]
     assert every.c_table.log_c[b, j] == pytest.approx(want, abs=1e-6)
@@ -308,7 +391,8 @@ def test_roundtrip_json(store, tmp_path, caplog):
     out = tmp_path / "fills" / "fill_calibration.json"
     fillcal.save_calibration(cal, out)
     raw = json.loads(out.read_text(encoding="utf-8"))
-    assert raw["version"] == 1
+    assert raw["version"] == 2
+    assert raw["stress"] == {"var": "dd_high", "beta": cal.stress["beta"], "n": cal.stress["n"]}
     assert raw["slippage_ticks"]["median"] is None              # NaN is stored as null
     back = fillcal.load_calibration(out)
     assert isinstance(back, fillcal.FillCalibration)
@@ -319,17 +403,22 @@ def test_roundtrip_json(store, tmp_path, caplog):
     assert back.commission_open == cal.commission_open
     assert math.isnan(back.commission_close) and math.isnan(cal.commission_close)  # no closes
     assert math.isnan(back.slippage_ticks["median"]) and back.slippage_ticks["n"] == 0
-    assert back.provenance == json.loads(json.dumps(cal.provenance))
+    assert back.stress == cal.stress
+    assert back.provenance == json.loads(json.dumps(fillcal._plain(cal.provenance)))
 
     assert fillcal.load_calibration(tmp_path / "absent.json") is None
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
     old = tmp_path / "old.json"
-    old.write_text(json.dumps(dict(raw, version=2)), encoding="utf-8")
+    old.write_text(json.dumps(dict(raw, version=1)), encoding="utf-8")   # before the stress term
+    neg = tmp_path / "neg.json"
+    neg.write_text(json.dumps(dict(raw, stress={"var": "dd_high", "beta": -0.1, "n": 5})),
+                   encoding="utf-8")
     with caplog.at_level(logging.WARNING, logger=fillcal.__name__):
         assert fillcal.load_calibration(bad) is None
         assert fillcal.load_calibration(old) is None
-    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+        assert fillcal.load_calibration(neg) is None
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 3
 
 
 def test_default_path_is_read_at_call_time(store, tmp_path, monkeypatch):
