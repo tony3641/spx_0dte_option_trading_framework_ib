@@ -7,6 +7,10 @@ VIX1D prior close (the GARCH anchor; conftest isolates both). Outputs must match
 committed npz with np.array_equal (exact float equality), not allclose. Re-pin with
 write_baselines() only when the fixture, the Cold default or the model changes, in a
 commit that says why.
+
+`z` and `z_skew` pass the legacy realism values explicitly (they pin the pre-realism Monte
+Carlo); `z_real` pins invented explicit costs with stops filled at the mark and mid entry
+fills. Runs made before the realism fields are not comparable with the new defaults.
 """
 import os
 import tempfile
@@ -34,6 +38,10 @@ LEGACY = {"commission_per_contract": 0.0, "stop_fill": "trigger", "stop_slippage
 CASES = {
     "z": {**LEGACY, "pricing_tier": "cold"},
     "z_skew": {**LEGACY, "pricing_tier": "cold", "skew_beta": 1.0},
+    # Invented, explicit costs (never the calibration file): the realistic-defaults pin.
+    # A tighter stop (2x) so the pin also covers stops filled at the mark.
+    "z_real": {"pricing_tier": "cold", "commission_per_contract": 1.00, "stop_slippage": 1,
+               "stop_fill": "mark", "entry_fill": "mid", "stop_multiplier": 2.0},
 }
 
 
@@ -98,6 +106,14 @@ def test_baseline_unchanged(tag):
 
 def test_skew_beta_changes_the_pinned_fills():
     assert not np.array_equal(_npz("z")["fill"], _npz("z_skew")["fill"])
+
+
+def test_realistic_costs_change_the_pinned_fills_and_pnl():
+    z, real = _npz("z"), _npz("z_real")
+    assert not np.array_equal(z["fill"], real["fill"])
+    assert not np.array_equal(z["pnl"], real["pnl"])
+    assert (real["commission"][real["entered"]] > 0).all()
+    assert (real["commission"] == 4.0).any()          # some stops: entry + exit legs
 
 
 def test_default_config_differs_from_the_legacy_pin():
