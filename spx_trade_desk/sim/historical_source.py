@@ -11,8 +11,10 @@ f is the library smile (``pricing_model.ratio_at`` on the tau-interpolated f row
 as the z-model reads it) and c is an optional fill-calibrated skew correction
 (``CTable``, ``None`` = 1). ``stress`` is a selloff variable of the real day's own bars
 (``stress_series``; replay's path is the real day) and ``beta`` its fill-calibrated weight
-(``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim clock with sigma_sim = IV * CAL_TO_SIM and
-the sim-clock rate, like ``PricingModel``; the half-spread comes from the tables.
+(``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim
+clock with sigma_sim = IV * CAL_TO_SIM and the sim-clock rate, like ``PricingModel``; the
+half-spread comes from the tables. ``vix1d_ema_min`` > 0 anchors ATM on a causal EMA of the
+VIX1D minute series instead of the raw prints (``vix1d_ema``; 0 = the raw series, exactly).
 
 ``RecordedChainSource`` replays the day's recorded chain-library snapshots on the same
 clock and falls back to a ``HistoricalModelSource`` per strike and per bar.
@@ -66,6 +68,23 @@ def stress_series(day: DayBars, var: str = "dd_high") -> np.ndarray:
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
+def vix1d_ema(vix1d, span_min: int, bar_seconds: int = 60) -> np.ndarray:
+    """Causal EMA of a VIX1D bar series: span N = ``span_min`` minutes in bars, alpha =
+    2 / (N + 1), seeded with the first print; bar t uses bars <= t only. A non-finite print
+    leaves the EMA where it was (a series that starts non-finite seeds on its first finite
+    print)."""
+    v = np.asarray(vix1d, dtype=float)
+    n_bars = max(float(span_min) * 60.0 / float(bar_seconds), 1.0)
+    a = 2.0 / (n_bars + 1.0)
+    out = np.empty_like(v)
+    e = math.nan
+    for i, x in enumerate(v):
+        if math.isfinite(x):
+            e = x if not math.isfinite(e) else e + a * (x - e)
+        out[i] = e
+    return out
+
+
 @dataclass(frozen=True, eq=False)
 class CTable:
     """Fill-calibrated multiplicative skew correction c(z, tau) = exp(log_c).
@@ -105,7 +124,8 @@ class CTable:
 class HistoricalModelSource:
     """The z-model smile anchored to one real day's minute-by-minute VIX1D.
 
-    ATM anchor: ``atm(t) = vix1d[t] / 100 * atm_scale``. Unlike the Monte Carlo
+    ATM anchor: ``atm(t) = vix1d[t] / 100 * atm_scale`` (``vix1d`` is the EMA of the prints
+    when ``vix1d_ema_min`` > 0). Unlike the Monte Carlo
     ``PricingModel`` there is no ``atm_vix1d_ratio`` and no intraday ``g`` curve: those
     map the PRIOR-day VIX1D close to ATM(09:45) and model the intraday ATM path, while the
     real VIX1D minute series already carries both the day's level and its intraday path.
@@ -120,7 +140,7 @@ class HistoricalModelSource:
 
     def __init__(self, day: DayBars, tables: PricingTables, c_table: Optional[CTable] = None,
                  bar_seconds: int = 60, atm_scale: float = 1.0, stress_beta: float = 0.0,
-                 stress_var: str = "dd_high"):
+                 stress_var: str = "dd_high", vix1d_ema_min: int = 0):
         self.day = day
         self.tables = tables
         self.c_table = c_table
@@ -134,7 +154,10 @@ class HistoricalModelSource:
         self.tau_min = np.maximum(tau, 0.0)
         self.t_cal = t_cal(np.maximum(self.tau_min, 0.5 * self.bar_seconds / 60.0))
         self.t_sim = t_sim(self.tau_min)
+        self.vix1d_ema_min = int(vix1d_ema_min)
         self.vix1d = np.asarray(day.vix1d, dtype=float)
+        if self.vix1d_ema_min > 0:                               # 0: the raw prints, exactly
+            self.vix1d = vix1d_ema(self.vix1d, self.vix1d_ema_min, self.bar_seconds)
         lo, w = tau_row_weights(self.tau_min)
         f = np.asarray(tables.f, dtype=float)
         self.f_rows = f[lo] * (1.0 - w)[:, None] + f[lo + 1] * w[:, None]

@@ -12,7 +12,7 @@ one path per day: the day's real 1-minute SPX closes (``DayPaths.spots``) and lo
 ``cfg.price_source`` picks it: ``model``, ``recorded`` (whatever the day's library file
 holds, model elsewhere) or ``auto`` (recorded when ``recorded_coverage >= AUTO_COVERAGE``).
 Pricing tables per day are the tier "auto" selects, chosen exactly as ``fillcal`` does when
-it fits the calibration (``fillcal._Days.tables``).
+it fits the calibration (``fillcal.Days.tables``).
 
 Per day, in order: the strategy's schedule gate (``day_skip_reason``: the live engine's
 ``_strategy_should_run_today`` order, without the holiday check: a day in the store is a
@@ -329,7 +329,7 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
     costs = resolve_costs(cfg)                    # once, in the parent
     warnings.extend(costs[3])
     cal, cal_info = _calibration(warnings)
-    store = fillcal._Days(history_root)           # the tables fillcal fits against
+    store = fillcal.Days(history_root)           # the tables fillcal fits against
 
     all_days = history.trading_days(start, end, history_root)
     members = [strategy] + children
@@ -498,6 +498,22 @@ def _print_run(res: ReplayResult, out: Path, seconds: float) -> None:
     print(f"  written to {out}")
 
 
+def _validate(args) -> int:
+    from spx_trade_desk.resources import REPORT_OUTPUT_DIR
+    from spx_trade_desk.sim import replay_report
+    cal = fillcal.load_calibration()                       # path resolved at call time
+    if cal is None:
+        print("no fill calibration: run 'python -m spx_trade_desk.sim.fillcal build "
+              "--statement ...' first")
+        return 1
+    res = replay_report.validate(args.statement, cal=cal, history_root=args.history_root)
+    out = replay_report.write_report(res, Path(args.out) if args.out else REPORT_OUTPUT_DIR)
+    for line in replay_report.summary_lines(res):
+        print(line)
+    print(f"report written to {out}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m spx_trade_desk.sim.replay",
                                  description="Replay a strategy through the real days of the "
@@ -514,15 +530,16 @@ def main(argv=None) -> int:
     run.add_argument("--price-source", default="auto", choices=("auto", "model", "recorded"))
     run.add_argument("--history-root", default=None, help=argparse.SUPPRESS)
     run.add_argument("--library-root", default=None, help=argparse.SUPPRESS)
-    val = sub.add_parser("validate", help="score replay fills against statements (not yet "
-                                          "implemented)")
-    val.add_argument("--statement", action="append", default=[])
-    val.add_argument("--out", default=None)
+    val = sub.add_parser("validate", help="score the model's prices against real fills "
+                                          "(IBKR Activity Statement CSVs)")
+    val.add_argument("--statement", action="append", required=True,
+                     help="an IBKR Activity Statement CSV (repeatable)")
+    val.add_argument("--out", default=None, help="report directory (default: reports/output)")
+    val.add_argument("--history-root", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     if args.cmd == "validate":
-        print("replay validate is not yet implemented")
-        return 2
+        return _validate(args)
     strategy, children = _load_family(args.strategy, args.strategies)
     years = history._years_present("SPX", args.history_root)
     cov_days = (history.trading_days(date(years[0], 1, 1), date(years[-1], 12, 31),

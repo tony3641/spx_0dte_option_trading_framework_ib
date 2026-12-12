@@ -106,11 +106,12 @@ def _check_holdout(holdout: str) -> str:
     return holdout
 
 
-def _is_train(month: int, holdout: str) -> bool:
+def is_train(month: int, holdout: str) -> bool:
+    """True when an entry month is fitted on under ``holdout`` (``odd-months``: even months)."""
     return holdout == "none" or month % 2 == 0
 
 
-def _bar_index(bars, when) -> int:
+def bar_index(bars, when) -> int:
     """Index of the bar containing ``when``: the first close label >= when rounded up to the
     minute (an entry at 10:00:30 uses the bar labelled 10:01); ``len(ts)`` after the close."""
     import pandas as pd
@@ -131,8 +132,9 @@ def _median(x: Sequence[float]) -> float:
     return float(np.median(x)) if len(x) else math.nan
 
 
-class _Days:
-    """Per-day bars, exclusion reasons and pricing tables, loaded once per build."""
+class Days:
+    """Per-day bars, exclusion reasons, pricing tables and sources, loaded once per build
+    (also the day store ``replay`` and ``replay_report`` price against)."""
 
     def __init__(self, history_root=None, tables: Optional["PricingTables"] = None):
         from spx_trade_desk.sim import history
@@ -187,14 +189,76 @@ class _Days:
             self.tiers[info["tier"]] = self.tiers.get(info["tier"], 0) + 1
         return self._tables[day]
 
-    def source(self, day: date, c_table=None, stress_beta: float = 0.0):
+    def source(self, day: date, c_table=None, stress_beta: float = 0.0, ema_min: int = 0):
         from spx_trade_desk.sim.historical_source import HistoricalModelSource
-        key = (day, id(c_table), float(stress_beta))
+        key = (day, id(c_table), float(stress_beta), int(ema_min))
         if key not in self._sources:
             self._sources[key] = HistoricalModelSource(self.bars(day), self.tables(day), c_table,
                                                        stress_beta=stress_beta,
-                                                       stress_var=STRESS_VAR)
+                                                       stress_var=STRESS_VAR,
+                                                       vix1d_ema_min=ema_min)
         return self._sources[key]
+
+
+# ---------------------------------------------------------------------------- the samples
+
+ENTRY_KEY = ["entry_ts", "right", "k_short", "k_long"]
+
+
+def entry_frame(df, train: np.ndarray):
+    """One row per entry (a try that exits in pieces repeats its entry): deduped on
+    ``ENTRY_KEY``, with the first credit and expiry, summed qty and opening commission, and
+    ``is_train`` from the row mask ``train``."""
+    return (df.assign(is_train=train)
+            .groupby(ENTRY_KEY, sort=True, as_index=False)
+            .agg(expiry=("expiry", "first"), credit=("credit", "first"), qty=("qty", "sum"),
+                 open_comm=("open_comm", "sum"), is_train=("is_train", "first")))
+
+
+def stop_mask(df):
+    """The stop-exit (slippage) sample rows, any month: put-spread early closes that are a
+    spread price at their second (``same_second_close``), not a roll, at a loss."""
+    return ((df["right"] == "P") & (df["exit_kind"] == "early_close")
+            & df["same_second_close"].astype(bool) & ~df["rolled"].astype(bool)
+            & (df["exit_debit"] > df["credit"]))
+
+
+def locate_entry(days: Days, e) -> tuple:
+    """(skip reason or None, bar) of an entry row (``entry_ts``, ``expiry``): 0DTE, a
+    replayable day, inside the session and before the close bar. Bar = the one containing
+    the entry second."""
+    import pandas as pd
+    when = pd.Timestamp(e.entry_ts).to_pydatetime()
+    day = when.date()
+    if pd.Timestamp(e.expiry).date() != day:
+        return "not_0dte", -1
+    why = days.reason(day)
+    if why is not None:
+        return why, -1
+    t = bar_index(days.bars(day), when)
+    if when.time() < _SESSION_OPEN or t >= len(days.bars(day).ts):
+        return "outside_session", -1
+    if days.source(day).tau_min[t] <= 0.0:
+        return "at_close", -1
+    return None, t
+
+
+def locate_exit(days: Days, r) -> tuple:
+    """(skip reason or None, bar) of an exit row (``entry_ts``, ``exit_ts``, ``expiry``):
+    exited on its 0DTE entry day, a replayable day, inside the session. Bar = the one
+    containing the exit second."""
+    import pandas as pd
+    when = pd.Timestamp(r.exit_ts).to_pydatetime()
+    day = when.date()
+    if day != pd.Timestamp(r.entry_ts).date() or pd.Timestamp(r.expiry).date() != day:
+        return "not_0dte", -1
+    why = days.reason(day)
+    if why is not None:
+        return why, -1
+    t = bar_index(days.bars(day), when)
+    if when.time() < _SESSION_OPEN or t >= len(days.bars(day).ts):
+        return "outside_session", -1
+    return None, t
 
 
 def _flat_iv(src, t: int, spot: float, k_short: float, k_long: float,
@@ -272,17 +336,13 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     from spx_trade_desk.sim.pricing_tables import N_TAU, N_Z, TAU_CENTERS, Z_GRID, Z_STEP, tau_bucket
 
     _check_holdout(holdout)
-    days = _Days(history_root, tables)
+    days = Days(history_root, tables)
     df = fills.copy()
     df["entry_ts"] = pd.to_datetime(df["entry_ts"])
     df["exit_ts"] = pd.to_datetime(df["exit_ts"])
     entry_day = df["entry_ts"].dt.date
-    train = np.array([_is_train(d.month, holdout) for d in entry_day], dtype=bool)
-    key = ["entry_ts", "right", "k_short", "k_long"]
-    entries = (df.assign(is_train=train)
-               .groupby(key, sort=True, as_index=False)
-               .agg(expiry=("expiry", "first"), credit=("credit", "first"), qty=("qty", "sum"),
-                    open_comm=("open_comm", "sum"), is_train=("is_train", "first")))
+    train = np.array([is_train(d.month, holdout) for d in entry_day], dtype=bool)
+    entries = entry_frame(df, train)
 
     # --- entry samples: raw mid-based log c per put-spread entry (c = 1, no stress)
     skipped: Dict[str, int] = {}
@@ -293,30 +353,19 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     used_days: List[date] = []
     samples: List[tuple] = []                     # (b, j, raw log c, z, tau, stress var)
     for e in entries.itertuples(index=False):
-        when = e.entry_ts.to_pydatetime()
-        day = when.date()
+        day = e.entry_ts.date()
         if e.right != "P":
             skip("call")
             continue
         if not e.is_train:
             skip("holdout")
             continue
-        if pd.Timestamp(e.expiry).date() != day:
-            skip("not_0dte")
-            continue
-        why = days.reason(day)
+        why, t = locate_entry(days, e)
         if why is not None:
             skip(why)
             continue
         bars = days.bars(day)
-        t = _bar_index(bars, when)
-        if when.time() < _SESSION_OPEN or t >= len(bars.ts):
-            skip("outside_session")
-            continue
         src = days.source(day)
-        if src.tau_min[t] <= 0.0:
-            skip("at_close")
-            continue
         spot = float(bars.close[t])
         flat = _flat_iv(src, t, spot, float(e.k_short), float(e.k_long), float(e.credit))
         if flat is None:
@@ -348,27 +397,16 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     c_zero, _, _ = c_fit(0.0)
 
     # --- the stop exits (the slippage sample)
-    stops = df[train & (df["right"] == "P") & (df["exit_kind"] == "early_close")
-               & df["same_second_close"].astype(bool) & ~df["rolled"].astype(bool)
-               & (df["exit_debit"] > df["credit"])]
+    stops = df[train & stop_mask(df)]
     exits: List[tuple] = []                       # (row, day, bar, spot)
     slip_skipped: Dict[str, int] = {}
     for r in stops.itertuples(index=False):
-        when = r.exit_ts.to_pydatetime()
-        day = when.date()
-        if day != r.entry_ts.date() or pd.Timestamp(r.expiry).date() != day:
-            reason = "not_0dte"
-        else:
-            reason = days.reason(day)
-        if reason is None:
-            bars = days.bars(day)
-            t = _bar_index(bars, when)
-            if when.time() < _SESSION_OPEN or t >= len(bars.ts):
-                reason = "outside_session"
+        reason, t = locate_exit(days, r)
         if reason is not None:
             slip_skipped[reason] = slip_skipped.get(reason, 0) + 1
             continue
-        exits.append((r, day, t, float(bars.close[t])))
+        day = r.exit_ts.date()
+        exits.append((r, day, t, float(days.bars(day).close[t])))
 
     # --- stress beta: residual log c (raw - the beta-0 c) through the origin on the stress
     # variable, entries (mid-based) and stop exits (ask-based) together

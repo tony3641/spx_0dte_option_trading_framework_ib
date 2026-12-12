@@ -323,7 +323,7 @@ def test_cli_run_writes_outputs(store, tmp_path, capsys):
     assert (out / "days.csv").exists() and (out / "summary.json").exists()
     assert (out / "meta.json").exists()
     assert "days traded" in capsys.readouterr().out
-    assert replay.main(["validate", "--statement", "x.csv"]) == 2
+    assert replay.main(["validate", "--statement", "x.csv"]) == 1      # no calibration
 
 
 # ---------------------------------------------------------------- fix round 1
