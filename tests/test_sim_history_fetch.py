@@ -1,0 +1,238 @@
+"""History refresh from TWS (read-only): month requests, per-day backfill, epoch -> ET, errors.
+
+Every bar is invented and served by ``MockIBClient.historical_bars_responder``; nothing here
+talks to TWS or reads the developer's history store.
+"""
+import inspect
+import re
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from spx_trade_desk.core import config
+from spx_trade_desk.ib import client as ib_client
+from spx_trade_desk.sim import history, history_fetch
+from tests.conftest import MockHistoricalReply
+
+ET = ZoneInfo("America/New_York")
+UTC = timezone.utc
+JUL1, JUL2, JUL31 = date(2026, 7, 1), date(2026, 7, 2), date(2026, 7, 31)
+BASES = {"SPX": 1000.0, "VIX1D": 15.0, "VIX": 18.0}
+
+
+def _session_bars(day: date, base: float) -> list:
+    """Bar-open stamped RTH bars of one day, dated in epoch seconds as TWS sends them."""
+    start = datetime.combine(day, time(9, 30), tzinfo=ET)
+    out = []
+    for i in range(history.expected_bars(day)):
+        c = base + 0.01 * i
+        out.append(SimpleNamespace(date=str(int((start + timedelta(minutes=i)).timestamp())),
+                                   open=c - 0.05, high=c + 0.1, low=c - 0.1, close=c,
+                                   volume=0))
+    return out
+
+
+def _end_et(end_date_time: str) -> datetime:
+    return datetime.strptime(end_date_time, "%Y%m%d-%H:%M:%S").replace(tzinfo=UTC).astimezone(ET)
+
+
+def _responder(error_on=None):
+    """'1 M' serves the sessions in (end - 30 days, end]: a request ending on Jul 31 misses
+    Jul 1, like TWS. '1 D' serves the last session at or before the end. ``error_on`` maps a
+    symbol to the IB error that ends its first request."""
+    error_on = dict(error_on or {})
+
+    def respond(contract, end_date_time, duration):
+        end = _end_et(end_date_time)
+        if contract.symbol in error_on:
+            return MockHistoricalReply(bars=[], error=error_on.pop(contract.symbol))
+        if duration == "1 M":
+            days = history_fetch.missing_days(set(), (end - timedelta(days=29)).date(), end.date())
+        else:
+            days = history_fetch.missing_days(set(), end.date() - timedelta(days=7), end.date())[-1:]
+        bars = []
+        for d in days:
+            bars.extend(_session_bars(d, BASES[contract.symbol]))
+        return bars
+
+    return respond
+
+
+def _calls(ib, symbol=None):
+    return [c for c in ib.call_log if c["method"] == "req_historical_bars"
+            and (symbol is None or c["symbol"] == symbol)]
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    slept = []
+
+    async def fake_sleep(s):
+        slept.append(s)
+
+    monkeypatch.setattr(history_fetch, "_sleep", fake_sleep)
+    return slept
+
+
+@pytest.mark.asyncio
+async def test_month_fetch_backfills_first_day_after_31_day_month(tmp_path, mock_ib, no_sleep):
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder()
+
+    res = await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL31)
+
+    n_sessions = len(history_fetch.missing_days(set(), JUL1, JUL31))
+    assert res == {"SPX": n_sessions, "VIX1D": n_sessions, "VIX": n_sessions}
+    for symbol in history.SERIES:
+        calls = _calls(mock_ib, symbol)
+        # 20:00 ET on Jul 31 (EDT) is 00:00 UTC on Aug 1; Jul 1 is backfilled by one '1 D'
+        assert [(c["duration"], c["end_date_time"]) for c in calls] == [
+            ("1 M", "20260801-00:00:00"), ("1 D", "20260702-00:00:00")]
+        for c in calls:
+            assert (c["secType"], c["exchange"], c["bar_size"]) == ("IND", "CBOE", "1 min")
+            assert (c["what_to_show"], c["use_rth"], c["format_date"]) == ("TRADES", True, 2)
+    jul1 = history.load_day(JUL1, root=root)
+    assert jul1 is not None and jul1.vix is not None
+    # the bar-open 09:30 bar is stored with the bar-close label 09:31
+    assert jul1.ts[0] == history._grid(JUL1)[0]
+    assert jul1.close[0] == pytest.approx(BASES["SPX"])
+    assert jul1.vix1d[0] == pytest.approx(BASES["VIX1D"])
+    assert history.load_day(JUL31, root=root) is not None
+
+
+def test_epoch_to_et_conversion():
+    summer = int(datetime(2026, 7, 1, 13, 30, tzinfo=UTC).timestamp())     # EDT, UTC-4
+    winter = int(datetime(2026, 1, 5, 14, 30, tzinfo=UTC).timestamp())     # EST, UTC-5
+    assert history_fetch.bar_time_et(str(summer)) == datetime(2026, 7, 1, 9, 30)
+    assert history_fetch.bar_time_et(float(winter)) == datetime(2026, 1, 5, 9, 30)
+    # the real client hands back tz-aware datetimes; a session-local (Central) time converts too
+    central = datetime(2026, 7, 1, 8, 30, tzinfo=ZoneInfo("America/Chicago"))
+    assert history_fetch.bar_time_et(central) == datetime(2026, 7, 1, 9, 30)
+    # a 'YYYYMMDD' daily stamp or a naive time is ambiguous: refused, never guessed
+    with pytest.raises(ValueError):
+        history_fetch.bar_time_et("20260701")
+    with pytest.raises(ValueError):
+        history_fetch.bar_time_et(datetime(2026, 7, 1, 9, 30))
+
+
+@pytest.mark.asyncio
+async def test_fetch_day_returns_et_bar_open_frame(mock_ib):
+    mock_ib.historical_bars_responder = _responder()
+    df = await history_fetch.fetch_day(mock_ib, "VIX1D", JUL2)
+    assert list(df.columns) == ["ts", "open", "high", "low", "close"]
+    assert df["ts"].iloc[0] == datetime(2026, 7, 2, 9, 30)
+    assert df["ts"].iloc[-1] == datetime(2026, 7, 2, 15, 59)
+    assert df["close"].iloc[0] == pytest.approx(BASES["VIX1D"])
+    assert _calls(mock_ib)[0]["end_date_time"] == "20260703-00:00:00"
+
+
+def test_no_order_api_referenced():
+    pattern = re.compile(r"placeOrder|cancelOrder|place_order|cancel_order|reqGlobalCancel")
+    for mod in (history_fetch, history):
+        assert not pattern.search(Path(mod.__file__).read_text(encoding="utf-8")), mod.__name__
+    # the pieces of ib/client.py this task touched
+    for obj in (ib_client.IBClient.req_historical_bars, ib_client.IBClient.error,
+                ib_client._Request):
+        assert not pattern.search(inspect.getsource(obj)), obj.__qualname__
+
+
+def test_missing_days_uses_nyse_sessions():
+    # Jul 3 2026 is the observed Independence Day holiday; Jul 4-5 a weekend
+    assert history_fetch.missing_days({JUL1}, date(2026, 6, 29), date(2026, 7, 7)) == [
+        date(2026, 6, 29), date(2026, 6, 30), JUL2, date(2026, 7, 6), date(2026, 7, 7)]
+    assert history_fetch.missing_days(set(), JUL2, JUL1) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [162, 10197])
+async def test_entitlement_error_stops_refresh(tmp_path, mock_ib, no_sleep, code):
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder({"VIX1D": (code, "invented message")})
+
+    res = await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL2)
+
+    assert res["SPX"] == 2 and res["VIX1D"] == 0 and "VIX" not in res
+    assert str(code) in res["error"]
+    calls = _calls(mock_ib)
+    assert len(_calls(mock_ib, "VIX1D")) == 1 and not _calls(mock_ib, "VIX")
+    assert calls[-1]["symbol"] == "VIX1D"
+    assert history.trading_days(JUL1, JUL2, root=root) == [JUL1, JUL2]   # what was written stays
+
+
+@pytest.mark.asyncio
+async def test_other_errors_leave_the_day_missing_and_continue(tmp_path, mock_ib, no_sleep):
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder({"VIX": (200, "invented: no definition")})
+
+    res = await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL2)
+
+    assert "error" not in res
+    assert res["SPX"] == 2 and res["VIX1D"] == 2 and res["VIX"] == 1
+    assert res["missing"] == {"VIX": ["2026-07-01"]}
+
+
+@pytest.mark.asyncio
+async def test_default_since_is_day_after_store_last_day(tmp_path, mock_ib, no_sleep):
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder()
+    await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL1)
+    mock_ib.call_log.clear()
+    no_sleep.clear()
+
+    res = await history_fetch.refresh(mock_ib, None, root=root, until=date(2026, 7, 6))
+
+    assert res == {"SPX": 2, "VIX1D": 2, "VIX": 2}          # Jul 2 and Jul 6
+    assert [(c["symbol"], c["duration"]) for c in _calls(mock_ib)] == [
+        (s, "1 D") for s in history.SERIES for _ in range(2)]
+    # every request but the first waits at least 2 s
+    assert len(no_sleep) == len(_calls(mock_ib)) - 1 and min(no_sleep) >= 2.0
+
+
+@pytest.mark.asyncio
+async def test_empty_store_needs_since(tmp_path, mock_ib):
+    with pytest.raises(ValueError, match="since"):
+        await history_fetch.refresh(mock_ib, None, root=tmp_path / "store", until=JUL2)
+
+
+def test_last_complete_session():
+    at = lambda *a: datetime(*a, tzinfo=ET)
+    assert history_fetch.last_complete_session(at(2026, 7, 1, 15, 0)) == date(2026, 6, 30)
+    assert history_fetch.last_complete_session(at(2026, 7, 1, 16, 30)) == JUL1
+    assert history_fetch.last_complete_session(at(2026, 7, 4, 12, 0)) == JUL2
+
+
+def test_cli_refresh_uses_record_client_id(tmp_path, mock_ib, no_sleep, monkeypatch, capsys):
+    monkeypatch.setenv("RECORD_IB_CLIENT_ID", "4242")
+    mock_ib.historical_bars_responder = _responder()
+    monkeypatch.setattr(history_fetch, "_make_client", lambda: mock_ib)
+    root = tmp_path / "store"
+
+    rc = history.main(["refresh", "--root", str(root), "--since", "2026-07-01",
+                       "--until", "2026-07-01"])
+
+    assert rc == 0
+    connect = [c for c in mock_ib.call_log if c["method"] == "connect"]
+    assert [(c["host"], c["port"], c["client_id"]) for c in connect] == [
+        (config.IB_HOST, config.IB_PORT, 4242)]
+    assert mock_ib.call_log[-1]["method"] == "disconnect"
+    assert "SPX: 1" in capsys.readouterr().out
+    assert history.trading_days(JUL1, JUL1, root=root) == [JUL1]
+
+
+@pytest.mark.asyncio
+async def test_empty_month_is_not_backfilled_day_by_day(tmp_path, mock_ib, no_sleep):
+    """A month with no bars at all (before an index existed, say) costs one request, not one
+    per session; its days are reported missing."""
+    root = tmp_path / "store"
+    serve = _responder()
+    mock_ib.historical_bars_responder = (
+        lambda c, end, dur: [] if c.symbol == "VIX1D" else serve(c, end, dur))
+
+    res = await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL31)
+
+    assert [c["duration"] for c in _calls(mock_ib, "VIX1D")] == ["1 M"]
+    assert res["VIX1D"] == 0 and res["missing"]["VIX1D"][0] == "2026-07-01"
+    assert "SPX" not in res["missing"]

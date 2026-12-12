@@ -259,3 +259,97 @@ def test_cli_import_and_coverage(tmp_path, capsys):
     assert history.main(["coverage", "--root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "days: 1" in out and "excluded: 0" in out
+
+
+# ---------------------------------------------------------------- import hardening
+
+def test_import_drops_bad_prices_and_unaligned_stamps(tmp_path):
+    day = date(2026, 3, 17)
+    raw = tmp_path / "spx.csv"
+    df = _write_csv(raw, _spx_open_labels(day))
+    df.loc[10, "close"] = np.nan
+    df.loc[20, "open"] = 0.0
+    df.loc[30, "low"] = -1.0
+    df.loc[40, "high"] = np.inf
+    df.loc[50, "ts"] = "2026-03-17 10:20:30"          # not on a minute boundary
+    df.to_csv(raw, index=False)
+
+    res = history.import_csvs([str(raw)], "SPX", root=tmp_path / "store")
+
+    assert res["dropped"] == 5 and res["added"] == 385
+    stored = pd.read_csv(tmp_path / "store" / "SPX_1m_2026.csv")
+    assert np.isfinite(stored[["open", "high", "low", "close"]].to_numpy()).all()
+    assert (stored[["open", "high", "low", "close"]].to_numpy() > 0).all()
+
+
+def test_import_drops_rows_on_non_session_days(tmp_path):
+    session, saturday, holiday = date(2026, 3, 18), date(2026, 3, 21), date(2026, 4, 3)
+    raw = tmp_path / "spx.csv"
+    _write_csv(raw, _spx_open_labels(session) + _spx_open_labels(saturday)
+               + _spx_open_labels(holiday))      # Apr 3 2026 is Good Friday
+
+    res = history.import_csvs([str(raw)], "SPX", root=tmp_path / "store")
+
+    assert res["added"] == 390 and res["dropped"] == 2 * 390
+    assert history.trading_days(session, holiday, root=tmp_path / "store") == [session]
+
+    # past the calendar's reach (about a year ahead) a weekday counts as a session
+    far = tmp_path / "far.csv"
+    _write_csv(far, _spx_open_labels(date(2099, 6, 1)) + _spx_open_labels(date(2099, 6, 6)))
+    res = history.import_csvs([str(far)], "SPX", root=tmp_path / "far_store")
+    assert res["added"] == 390 and res["dropped"] == 390     # Jun 6 2099 is a Saturday
+
+
+def test_import_frame_matches_csv_import(tmp_path):
+    day = date(2026, 3, 19)
+    raw = tmp_path / "spx.csv"
+    df = _write_csv(raw, _spx_open_labels(day))
+    df["ts"] = pd.to_datetime(df["ts"])
+    a = history.import_csvs([str(raw)], "SPX", root=tmp_path / "a")
+    b = history.import_frame(df, "SPX", root=tmp_path / "b")
+    assert a == b
+    assert ((tmp_path / "a" / "SPX_1m_2026.csv").read_bytes()
+            == (tmp_path / "b" / "SPX_1m_2026.csv").read_bytes())
+
+
+def test_dedupe_policy_store_wins_unless_overwrite(tmp_path):
+    day = date(2026, 3, 20)
+    stamps = _spx_open_labels(day)
+    root = tmp_path / "store"
+    first = tmp_path / "first.csv"
+    _write_csv(first, stamps, base=1000.0)
+    history.import_csvs([str(first)], "SPX", root=root)
+
+    second = tmp_path / "second.csv"
+    _write_csv(second, stamps, base=2000.0)
+    res = history.import_csvs([str(second)], "SPX", root=root)
+    assert (res["added"], res["dupes"], res["replaced"]) == (0, 390, 0)
+    stored = pd.read_csv(root / "SPX_1m_2026.csv")
+    assert stored["close"].iloc[0] == pytest.approx(1000.0)            # the store wins
+
+    res = history.import_csvs([str(second)], "SPX", root=root, overwrite=True)
+    assert (res["added"], res["dupes"], res["replaced"]) == (0, 0, 390)
+    stored = pd.read_csv(root / "SPX_1m_2026.csv")
+    assert stored["close"].iloc[0] == pytest.approx(2000.0)
+    assert len(stored) == 390
+
+    # within one input the first row wins, with or without overwrite
+    twice = pd.DataFrame({"ts": [datetime(2026, 3, 20, 9, 30)] * 2, "open": [5.0, 6.0],
+                          "high": [5.0, 6.0], "low": [5.0, 6.0], "close": [5.0, 6.0]})
+    for overwrite in (False, True):
+        r = tmp_path / f"twice_{overwrite}"
+        res = history.import_frame(twice, "SPX", root=r, overwrite=overwrite)
+        assert (res["added"], res["dupes"]) == (1, 1)
+        assert pd.read_csv(r / "SPX_1m_2026.csv")["close"].tolist() == [5.0]
+
+
+def test_load_day_off_grid_stamp_raises_value_error(tmp_path):
+    day = date(2026, 3, 23)
+    root = _import_day(tmp_path, day)
+    path = root / "SPX_1m_2026.csv"
+    with open(path, "a", newline="") as f:        # a hand-edited row past the close
+        f.write("2026-03-23 16:05:00,1.0,1.0,1.0,1.0\n")
+    history._year_cached.cache_clear()
+
+    with pytest.raises(ValueError, match="2026-03-23"):
+        history.load_day(day, root=root)

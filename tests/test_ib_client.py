@@ -925,3 +925,37 @@ async def test_error_101_mid_snapshot_settles_the_batch_and_releases_each_line_o
     assert streams[2].failed_code == 101
     assert len(releases) == 3                                  # one release per line: no double release
     assert client.line_budget.used("poll") == 0 and client._streams == {}
+
+
+@pytest.mark.asyncio
+async def test_req_historical_bars_reports_the_error_that_ended_it(monkeypatch):
+    """``on_error`` hears the IB error that resolved a one-shot bar request early (162, 10197:
+    another session holds the data); the bars delivered before it are still returned."""
+    client = IBClient()
+    client._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda self, *a, **k: None)
+    c = Contract(); c.symbol = "SPX"; c.secType = "IND"
+    heard = []
+    fut = asyncio.create_task(client.req_historical_bars(c, on_error=lambda *e: heard.append(e)))
+    await asyncio.sleep(0.01)
+    req_id = next(iter(client._requests))
+    bar = BarData(); bar.date = 1724176800.0; bar.open = bar.high = bar.low = bar.close = 1.0
+    client.historicalData(req_id, bar)
+    client.error(req_id, 0, 10197, "invented: competing session")
+    bars = await asyncio.wait_for(fut, timeout=1)
+    assert len(bars) == 1
+    assert heard == [(10197, "invented: competing session")]
+
+
+@pytest.mark.asyncio
+async def test_req_historical_bars_without_error_does_not_call_on_error(monkeypatch):
+    client = IBClient()
+    client._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda self, *a, **k: None)
+    c = Contract(); c.symbol = "SPX"; c.secType = "IND"
+    heard = []
+    fut = asyncio.create_task(client.req_historical_bars(c, on_error=lambda *e: heard.append(e)))
+    await asyncio.sleep(0.01)
+    client.historicalDataEnd(next(iter(client._requests)), "", "")
+    assert await asyncio.wait_for(fut, timeout=1) == []
+    assert heard == []

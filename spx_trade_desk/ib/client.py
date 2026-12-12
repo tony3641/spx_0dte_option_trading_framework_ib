@@ -82,6 +82,7 @@ class _Request:
     def __init__(self, loop):
         self.future = loop.create_future()
         self.items: list = []
+        self.error = None       # (code, message) of the IB error that resolved it early
 
 
 def _is_warning(code) -> bool:
@@ -312,6 +313,7 @@ class IBClient(EWrapper, EClient):
         # otherwise leave the request future unresolved forever.
         req = self._requests.get(reqId)
         if req is not None and not req.future.done() and not live_warning:
+            req.error = (errorCode, errorString)
             self._requests.pop(reqId, None)
             self._loop.call_soon_threadsafe(req.future.set_result, list(req.items))
         handler = self.error_handler
@@ -550,7 +552,9 @@ class IBClient(EWrapper, EClient):
 
     async def req_historical_bars(self, contract, end_date_time="", duration="1 D",
                                   bar_size="1 min", what_to_show="TRADES",
-                                  use_rth=True, format_date=2, timeout=30.0):
+                                  use_rth=True, format_date=2, timeout=30.0, on_error=None):
+        """One-shot bars. ``on_error(code, message)``, when given, hears the IB error that ended
+        the request early (e.g. 162 or 10197); the bars delivered before it are still returned."""
         req_id, req = self._start_request()
         EClient.reqHistoricalData(
             self, req_id, contract, end_date_time, duration, bar_size,
@@ -561,6 +565,8 @@ class IBClient(EWrapper, EClient):
             return []
         finally:
             self._requests.pop(req_id, None)
+        if req.error is not None and on_error is not None:
+            on_error(*req.error)
         return [_coerce_bar(b) for b in bars]
 
     async def req_historical_bars_live(self, contract, on_update, on_error=None, *, duration="1 D",

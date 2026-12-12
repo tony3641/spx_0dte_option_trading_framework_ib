@@ -21,12 +21,14 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from spx_trade_desk.market.hours import is_fomc_day, is_nfp_day, is_short_trading_day
+from spx_trade_desk.market.hours import (is_fomc_day, is_nfp_day, is_short_trading_day,
+                                         nyse_calendar_range, nyse_sessions)
 from spx_trade_desk.resources import HISTORY_DIR
 from spx_trade_desk.sim.clock import session_close_time
 
 SERIES = ("SPX", "VIX1D", "VIX")
 COLUMNS = ["ts", "open", "high", "low", "close"]
+_PRICES = COLUMNS[1:]
 LABELS = ("open", "close")
 FIRST_BAR = time(9, 31)                 # bar-close label of the 09:30-09:31 bar
 MAX_MISSING_FRAC = 0.05                 # a day missing more SPX bars than this is excluded
@@ -130,16 +132,19 @@ def _years_present(series: str, root=None) -> list[int]:
 
 # ---------------------------------------------------------------- import
 
-def _read_raw(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path)
+def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
     missing = [c for c in COLUMNS if c not in df.columns]
     if missing:
-        raise ValueError(f"{path}: missing column(s) {missing}; need {COLUMNS}")
+        raise ValueError(f"{source}: missing column(s) {missing}; need {COLUMNS}")
     df = df[COLUMNS].copy()            # unknown columns (an empty 'date', ...) are ignored
     df["ts"] = pd.to_datetime(df["ts"]).astype("datetime64[s]")
-    for c in ("open", "high", "low", "close"):
+    for c in _PRICES:
         df[c] = pd.to_numeric(df[c], errors="raise").astype(float)
     return df
+
+
+def _read_raw(path: str) -> pd.DataFrame:
+    return _normalize(pd.read_csv(path), str(path))
 
 
 def _rth_mask(ts: pd.Series) -> np.ndarray:
@@ -150,43 +155,99 @@ def _rth_mask(ts: pd.Series) -> np.ndarray:
     return ((tod >= FIRST_BAR) & (tod <= closes)).to_numpy()
 
 
-def import_csvs(paths: list[str], series: str, root=None, label: str = "open") -> dict:
+def _session_mask(days: pd.Series) -> np.ndarray:
+    """True for NYSE session days. A day outside the calendar's range (it reaches about a
+    year ahead; invented test data lives further out) counts when it is a weekday."""
+    first, last = nyse_calendar_range()
+    covered = ((days >= first) & (days <= last)).to_numpy()
+    in_cal = days.isin(set(nyse_sessions(days.min(), days.max()))).to_numpy()
+    weekday = np.array([d.weekday() < 5 for d in days], dtype=bool)
+    return np.where(covered, in_cal, weekday)
+
+
+def _keep_mask(raw: pd.DataFrame) -> np.ndarray:
+    """Rows worth storing: finite, positive OHLC; a whole-minute stamp; an NYSE session day;
+    inside 09:31..that session's close."""
+    prices = raw[_PRICES].to_numpy()
+    keep = np.isfinite(prices).all(axis=1) & (prices > 0).all(axis=1)
+    keep &= (raw["ts"].dt.second == 0).to_numpy()
+    keep &= _session_mask(raw["ts"].dt.date)
+    if keep.any():
+        keep[keep] = _rth_mask(raw["ts"][keep])
+    return keep
+
+
+def import_csvs(paths: list[str], series: str, root=None, label: str = "open",
+                overwrite: bool = False) -> dict:
     """Merge 1-minute CSVs (columns ``ts,open,high,low,close``; others ignored) into the store.
 
-    ``label="open"`` (IB bar-open stamps, the review's CSVs) shifts every row by +1 minute to
-    the bar-close label; ``label="close"`` keeps the stamps. Rows outside 09:31..session close
-    after the shift are dropped. Rows whose ts is already in the store, or repeats within the
-    input, are skipped (the first one wins).
-
-    Returns ``{"added": n, "dupes": n, "dropped": n}`` (dropped = outside RTH).
+    See ``import_frame`` for the label, filtering and dedupe rules.
     """
     _check_series(series)
-    if label not in LABELS:
-        raise ValueError(f"label must be one of {LABELS}, got {label!r}")
+    _check_label(label)
     frames = [_read_raw(p) for p in paths]
     raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=COLUMNS)
-    if label == "close" and len(raw) and (raw["ts"].dt.time == time(9, 30)).any():
+    return _merge(raw, series, root, label, overwrite)
+
+
+def import_frame(df: pd.DataFrame, series: str, root=None, label: str = "open",
+                 overwrite: bool = False) -> dict:
+    """Merge a frame with columns ``ts,open,high,low,close`` (ET-naive stamps) into the store.
+
+    ``label="open"`` (IB bar-open stamps) shifts every row by +1 minute to the bar-close label;
+    ``label="close"`` keeps the stamps. Rows are dropped when any price is non-finite or
+    <= 0, the stamp is not on a whole minute, the day is not an NYSE session, or the stamp is
+    outside 09:31..session close after the shift.
+
+    Dedupe: within one input the first row of a ts wins. A ts already in the store keeps the
+    stored row (counted in ``dupes``), unless ``overwrite`` is True: then the incoming row
+    replaces it (counted in ``replaced``).
+
+    Returns ``{"added": n, "dupes": n, "dropped": n, "replaced": n}``.
+    """
+    _check_series(series)
+    _check_label(label)
+    return _merge(_normalize(df, "frame"), series, root, label, overwrite)
+
+
+def _check_label(label: str) -> None:
+    if label not in LABELS:
+        raise ValueError(f"label must be one of {LABELS}, got {label!r}")
+
+
+def _merge(raw: pd.DataFrame, series: str, root, label: str, overwrite: bool) -> dict:
+    out = {"added": 0, "dupes": 0, "dropped": 0, "replaced": 0}
+    if not len(raw):
+        return out
+    if label == "close" and (raw["ts"].dt.time == time(9, 30)).any():
         raise ValueError("label='close' but rows are stamped 09:30: these look like bar-open "
                          "labels (import with label='open')")
     if label == "open":
         raw["ts"] = raw["ts"] + pd.Timedelta(minutes=1)
-    keep = _rth_mask(raw["ts"]) if len(raw) else np.zeros(0, dtype=bool)
-    dropped = int((~keep).sum())
+    keep = _keep_mask(raw)
+    out["dropped"] = int((~keep).sum())
     raw = raw[keep]
+    deduped = raw.drop_duplicates(subset="ts", keep="first")
+    out["dupes"] = len(raw) - len(deduped)
 
-    added = dupes = 0
-    for year, part in raw.groupby(raw["ts"].dt.year, sort=True):
+    for year, part in deduped.groupby(deduped["ts"].dt.year, sort=True):
         path = series_path(series, int(year), root)
         existing = _read_store_frame(path) if path.exists() else pd.DataFrame(columns=COLUMNS)
-        n_before = len(existing)
-        merged = pd.concat([existing, part], ignore_index=True) if n_before else part
-        merged = merged.drop_duplicates(subset="ts", keep="first").sort_values("ts")
-        new = len(merged) - n_before
-        added += new
-        dupes += len(part) - new
-        if new:
-            _write_store(path, merged)
-    return {"added": added, "dupes": dupes, "dropped": dropped}
+        in_store = part["ts"].isin(existing["ts"]).to_numpy()
+        n_in_store = int(in_store.sum())
+        new = len(part) - n_in_store
+        if overwrite:
+            kept = existing[~existing["ts"].isin(part["ts"])]
+            merged = pd.concat([kept, part], ignore_index=True) if len(kept) else part
+            out["replaced"] += n_in_store
+        else:
+            fresh = part[~in_store]
+            merged = pd.concat([existing, fresh], ignore_index=True) if len(existing) else fresh
+            out["dupes"] += n_in_store
+        out["added"] += new
+        if new or (overwrite and n_in_store):
+            _write_store(path, merged.sort_values("ts"))
+    return out
 
 
 def _write_store(path: Path, df: pd.DataFrame) -> None:
@@ -200,14 +261,29 @@ def _write_store(path: Path, df: pd.DataFrame) -> None:
 
 # ---------------------------------------------------------------- day access
 
-def trading_days(start: date, end: date, root=None) -> list[date]:
-    """Days in ``[start, end]`` with at least one SPX row in the store."""
+def series_days(series: str, start: date, end: date, root=None) -> list[date]:
+    """Days in ``[start, end]`` with at least one row of ``series`` in the store."""
+    _check_series(series)
     days: set[date] = set()
     for year in range(start.year, end.year + 1):
-        y = _year("SPX", year, root)
+        y = _year(series, year, root)
         if len(y.ts):
             days.update(pd.DatetimeIndex(np.unique(y.ts.astype("datetime64[D]"))).date)
     return sorted(d for d in days if start <= d <= end)
+
+
+def trading_days(start: date, end: date, root=None) -> list[date]:
+    """Days in ``[start, end]`` with at least one SPX row in the store."""
+    return series_days("SPX", start, end, root)
+
+
+def last_day(series: str, root=None) -> Optional[date]:
+    """The latest day with a row of ``series`` in the store, or None when it has none."""
+    for year in reversed(_years_present(_check_series(series), root)):
+        y = _year(series, year, root)
+        if len(y.ts):
+            return pd.Timestamp(y.ts[-1]).date()
+    return None
 
 
 def exclusion_reason(day: date, root=None) -> Optional[str]:
@@ -233,10 +309,14 @@ def _carry(grid: np.ndarray, ts: np.ndarray, values: np.ndarray) -> np.ndarray:
     return values[np.clip(j, 0, None)]
 
 
-def _spx_on_grid(grid: np.ndarray, y: _Year, sl: slice):
+def _spx_on_grid(day: date, grid: np.ndarray, y: _Year, sl: slice):
     ts = y.ts[sl]
     pos = ((ts - grid[0]) // _MIN).astype(np.int64)
     n = len(grid)
+    off = (pos < 0) | (pos >= n)
+    if off.any():
+        raise ValueError(f"{day.isoformat()}: stored SPX stamp {ts[off][0]} is off the bar grid "
+                         f"{grid[0]}..{grid[-1]} (hand-edited store file?)")
     have = np.zeros(n, dtype=bool)
     have[pos] = True
     if have.all():
@@ -264,7 +344,7 @@ def load_day(day: date, root=None) -> Optional[DayBars]:
         return None
     grid = _grid(day)
     y, sl = _day_slice("SPX", day, root)
-    o, h, lo, c = _spx_on_grid(grid, y, sl)
+    o, h, lo, c = _spx_on_grid(day, grid, y, sl)
     vy, vsl = _day_slice("VIX1D", day, root)
     vix1d = _carry(grid, vy.ts[vsl], vy.close[vsl])
     xy, xsl = _day_slice("VIX", day, root)
@@ -315,21 +395,25 @@ def main(argv=None) -> int:
     imp.add_argument("paths", nargs="+")
     cov = sub.add_parser("coverage", help="print the coverage report")
     cov.add_argument("--root", default=None)
-    ref = sub.add_parser("refresh", help="fetch missing days from TWS (not yet available)")
-    ref.add_argument("--since", default=None)
+    ref = sub.add_parser("refresh", help="fetch missing sessions from TWS (read-only)")
+    ref.add_argument("--since", default=None, type=date.fromisoformat,
+                     help="first day to fill, YYYY-MM-DD (default: the day after the store's "
+                          "last day)")
+    ref.add_argument("--until", default=None, type=date.fromisoformat,
+                     help="last day to fill (default: the last completed session)")
     ref.add_argument("--root", default=None)
     args = ap.parse_args(argv)
 
     if args.cmd == "import":
         res = import_csvs(args.paths, args.series, root=args.root, label=args.label)
-        print(f"{args.series}: added {res['added']}, dupes {res['dupes']}, "
-              f"dropped outside RTH {res['dropped']}")
+        print(f"{args.series}: added {res['added']}, dupes {res['dupes']}, dropped "
+              f"{res['dropped']} (outside RTH, non-session day or bad price)")
         return 0
     if args.cmd == "coverage":
         _print_coverage(coverage(root=args.root))
         return 0
-    print("refresh is not implemented yet")
-    return 2
+    from spx_trade_desk.sim import history_fetch   # lazy: replay never loads the IB layer
+    return history_fetch.cli_refresh(args.since, args.until, root=args.root)
 
 
 if __name__ == "__main__":

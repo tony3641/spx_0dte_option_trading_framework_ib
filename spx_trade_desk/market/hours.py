@@ -25,6 +25,22 @@ def _get_nyse_calendar():
     return _NYSE_CAL
 
 
+def nyse_calendar_range() -> Tuple[date, date]:
+    """First and last day the NYSE calendar knows (it reaches about a year ahead)."""
+    cal = _get_nyse_calendar()
+    return cal.first_session.date(), cal.last_session.date()
+
+
+def nyse_sessions(start: date, end: date) -> List[date]:
+    """NYSE sessions in ``[start, end]``, clipped to ``nyse_calendar_range()``."""
+    cal = _get_nyse_calendar()
+    first, last = nyse_calendar_range()
+    lo, hi = max(start, first), min(end, last)
+    if lo > hi:
+        return []
+    return [ts.date() for ts in cal.sessions_in_range(lo.isoformat(), hi.isoformat())]
+
+
 def now_et() -> datetime:
     """Current datetime in US/Eastern."""
     return datetime.now(ET)
