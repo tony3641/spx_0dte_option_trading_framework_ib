@@ -143,14 +143,24 @@ def _qty_for(budget, margin: np.ndarray) -> np.ndarray:
 Costs = Tuple[float, float, float, List[str]]
 
 
+def _calibrated_commission(value, side: str, warnings: List[str]) -> float:
+    """A calibrated per-contract commission, or 0 with a warning when it has no sample."""
+    if value is not None and math.isfinite(float(value)):
+        return float(value)
+    warnings.append(f"costs: fill calibration has no {side} commission sample; "
+                    f"{side} commission = 0.00 per contract")
+    return 0.0
+
+
 def resolve_costs(cfg: SimRunConfig) -> Costs:
     """``(commission_open, commission_close, stop_slippage_dollars, warnings)``.
 
     An explicit ``commission_per_contract`` sets both commissions; ``None`` takes the fill
     calibration's separate open and close medians. ``stop_slippage`` is ticks x tick_size,
     ``None`` = the legacy ``stop_extra`` dollars, ``"calibrated"`` = the calibration's median
-    ticks (a calibration without a slippage sample, median null, falls back like a missing one). The calibration file is read only when a field asks for it; a missing calibration
-    falls back to 0 commission / ``stop_extra`` with one warning per field.
+    ticks. The calibration file is read only when a field asks for it; a missing calibration
+    falls back to 0 commission / ``stop_extra`` with one warning per field, and so does each
+    calibrated value without a sample (a null or non-finite commission or slippage median).
     """
     warnings: List[str] = []
     cal = None
@@ -159,7 +169,8 @@ def resolve_costs(cfg: SimRunConfig) -> Costs:
     if cfg.commission_per_contract is not None:
         c_open = c_close = float(cfg.commission_per_contract)
     elif cal is not None:
-        c_open, c_close = float(cal.commission_open), float(cal.commission_close)
+        c_open = _calibrated_commission(cal.commission_open, "open", warnings)
+        c_close = _calibrated_commission(cal.commission_close, "close", warnings)
     else:
         c_open = c_close = 0.0
         warnings.append("costs: no fill calibration; commission = 0.00 per contract")

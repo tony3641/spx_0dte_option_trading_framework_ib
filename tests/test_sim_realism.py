@@ -226,6 +226,23 @@ def test_calibration_without_slippage_sample_falls_back_to_stop_extra(monkeypatc
     assert len(warnings) == 1 and "slippage" in warnings[0]
 
 
+@pytest.mark.parametrize("c_open, c_close, want_open, want_close, n_warn", [
+    (float("nan"), 0.45, 0.0, 0.45, 1),
+    (0.60, float("nan"), 0.60, 0.0, 1),
+    (None, 0.45, 0.0, 0.45, 1),
+    (float("nan"), float("inf"), 0.0, 0.0, 2),
+])
+def test_calibration_without_commission_sample_falls_back_to_zero(monkeypatch, c_open, c_close,
+                                                                  want_open, want_close, n_warn):
+    cal = SimpleNamespace(commission_open=c_open, commission_close=c_close,
+                          slippage_ticks={"median": 2.0, "n": 9})
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
+    got_open, got_close, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T"))
+    assert (got_open, got_close) == (want_open, want_close)
+    assert slip == pytest.approx(0.10)                 # the slippage still applies
+    assert len(warnings) == n_warn and all("commission" in w for w in warnings)
+
+
 def test_calibrated_commission_charges_open_and_close_separately(monkeypatch):
     cal = SimpleNamespace(commission_open=0.60, commission_close=0.45,
                           slippage_ticks={"median": 0.0})
@@ -235,6 +252,22 @@ def test_calibrated_commission_charges_open_and_close_separately(monkeypatch):
     assert r.exit_reason == "stop"
     assert r.commission == pytest.approx(0.60 * 2 + 0.45 * 2)
     assert r.exit_debit == pytest.approx(3.00)         # trigger + 0 calibrated ticks
+
+
+def test_calibration_paths_resolve_at_call_time(monkeypatch, tmp_path):
+    target = tmp_path / "elsewhere.json"
+    target.write_text('{"marker": 1}', encoding="utf-8")
+    monkeypatch.setattr(fillcal, "FILL_CALIBRATION_PATH", target)
+    calls = []
+    monkeypatch.setattr(fillcal, "from_dict", lambda d: calls.append(d))
+    fillcal.load_calibration()
+    assert calls == [{"marker": 1}]                    # the repointed file was the one read
+    saved = {}
+    monkeypatch.setattr(fillcal, "fit", lambda *a, **k: SimpleNamespace(provenance={}))
+    monkeypatch.setattr(fillcal, "load_fills", lambda paths: None)
+    monkeypatch.setattr(fillcal, "save_calibration", lambda cal, out: saved.setdefault("out", out))
+    fillcal.build([])
+    assert saved["out"] == target
 
 
 def test_the_test_session_never_sees_a_calibration_file():

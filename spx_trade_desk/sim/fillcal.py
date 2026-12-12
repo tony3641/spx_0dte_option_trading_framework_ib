@@ -50,9 +50,10 @@ split applies to every fit. Pricing tables per day: the tier "auto" would select
 the previous stored day's last VIX1D print).
 
 ``load_calibration`` returns None when the file is missing; a corrupt file or another
-``version`` (files before the stress term are version 1: rebuild them) logs a warning and returns None (never raises). Callers pass
-``FILL_CALIBRATION_PATH`` read from this module at call time, so the test session's
-isolation (which repoints the module attribute) reaches them.
+``version`` (files before the stress term are version 1: rebuild them) logs a warning and
+returns None (never raises). ``load_calibration``, ``save_calibration`` and ``build`` with no
+path resolve this module's ``FILL_CALIBRATION_PATH`` at call time (as ``engine.resolve_costs``
+does), so the test session's isolation (which repoints the module attribute) reaches them.
 
 Imports of pandas, the history store and the trade-log loader are deferred: the sim engine
 imports this module, and spawned sim workers must stay light.
@@ -470,12 +471,14 @@ def load_fills(statement_paths: Sequence[Union[str, Path]]):
                                "exit_kind"]).reset_index(drop=True)
 
 
-def build(statement_paths: List[str], out: Path = FILL_CALIBRATION_PATH,
+def build(statement_paths: List[str], out: Optional[Path] = None,
           holdout: str = "odd-months", history_root=None,
           tables: Optional["PricingTables"] = None,
           stress_beta: Optional[float] = None) -> FillCalibration:
-    """Fit from IBKR Activity Statement CSVs and write the calibration JSON to ``out``."""
+    """Fit from IBKR Activity Statement CSVs and write the calibration JSON to ``out``
+    (None: this module's ``FILL_CALIBRATION_PATH``, read at call time)."""
     _check_holdout(holdout)
+    out = Path(out) if out is not None else FILL_CALIBRATION_PATH
     cal = fit(load_fills(statement_paths), holdout=holdout, history_root=history_root,
               tables=tables, stress_beta=stress_beta)
     cal.provenance["statements"] = len(statement_paths)
@@ -566,8 +569,8 @@ def _float_list(v) -> list:
     return [_float(x) for x in v]
 
 
-def save_calibration(cal: FillCalibration, path: Path = FILL_CALIBRATION_PATH) -> Path:
-    path = Path(path)
+def save_calibration(cal: FillCalibration, path: Optional[Path] = None) -> Path:
+    path = Path(path) if path is not None else FILL_CALIBRATION_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(to_dict(cal), indent=1, allow_nan=False) + "\n", encoding="utf-8")
@@ -575,10 +578,11 @@ def save_calibration(cal: FillCalibration, path: Path = FILL_CALIBRATION_PATH) -
     return path
 
 
-def load_calibration(path: Path = FILL_CALIBRATION_PATH) -> Optional[FillCalibration]:
-    """The fitted calibration at ``path``; None when the file is missing, or (with a
-    warning) unreadable, corrupt or of another version. Never raises."""
-    path = Path(path)
+def load_calibration(path: Optional[Path] = None) -> Optional[FillCalibration]:
+    """The fitted calibration at ``path`` (None: this module's ``FILL_CALIBRATION_PATH``,
+    read at call time); None when the file is missing, or (with a warning) unreadable,
+    corrupt or of another version. Never raises."""
+    path = Path(path) if path is not None else FILL_CALIBRATION_PATH
     try:
         if not path.exists():
             return None
