@@ -276,3 +276,49 @@ def test_c_table_and_skew_are_exclusive():
                log_c=np.zeros((N_TAU, len(zg))), counts=np.zeros((N_TAU, len(zg))))
     with pytest.raises(ValueError):
         HistoricalModelSource(_day(), _tables(), c, skew=_skew(0.0, 0.0))
+
+
+def test_stress_gamma_zero_is_bit_identical():
+    day, tables = _day(), _tables()
+    zg = np.asarray(Z_GRID)
+    c = CTable(z_grid=zg, tau_centers=np.asarray(TAU_CENTERS),
+               log_c=np.full((N_TAU, len(zg)), 0.1), counts=np.ones((N_TAU, len(zg))))
+    for kw in ({}, {"c_table": c}, {"skew": _skew(0.1, 0.05)}):
+        for beta in (0.0, 0.2):
+            plain = HistoricalModelSource(day, tables, stress_beta=beta, **kw)
+            zero = HistoricalModelSource(day, tables, stress_beta=beta, stress_gamma=0.0, **kw)
+            for t in (0, 150, 380, plain.steps - 1):
+                spot = np.array([[day.close[t]], [day.close[t] - 20.0]])
+                ladder = _ladder(day.close[t])
+                a, b = plain.quote(t, spot, ladder), zero.quote(t, spot, ladder)
+                assert np.array_equal(a.mid, b.mid) and np.array_equal(a.delta, b.delta)
+                assert np.array_equal(a.half_spread, b.half_spread)
+                assert np.array_equal(plain.mark(t, float(day.close[t]), ladder),
+                                      zero.mark(t, float(day.close[t]), ladder))
+
+
+def test_stress_gamma_tilts_each_leg_by_the_drawdown():
+    n = 390
+    close = np.concatenate([np.linspace(4300.0, 4340.0, 100), np.linspace(4340.0, 4200.0, 290)])
+    base = _day()
+    day = DayBars(day=base.day, ts=base.ts, open=close.copy(), high=close + 1.0, low=close - 1.0,
+                  close=close, vix1d=np.full(n, 14.0), vix=None,
+                  session_close=base.session_close, flags=base.flags)
+    dd = stress_series(day, "dd_high")
+    plain = HistoricalModelSource(day, _tables(), None, stress_beta=0.1)
+    tilted = HistoricalModelSource(day, _tables(), None, stress_beta=0.1, stress_gamma=0.1)
+    skewed = HistoricalModelSource(day, _tables(), skew=_skew(0.0, 0.0, z_lo=-3.0, z_hi=0.5),
+                                   stress_beta=0.1, stress_gamma=0.1)
+    for t in (50, 300):
+        S = float(close[t])
+        K = np.array([S - 120.0, S - 40.0, S - 10.0, S + 30.0])
+        z = plain.z(t, S, K)
+        assert tilted.iv_cal(t, S, K) == pytest.approx(
+            plain.iv_cal(t, S, K) * np.exp(0.1 * dd[t] * np.clip(z, -8.0, 1.0)), rel=1e-12)
+        assert skewed.iv_cal(t, S, K) == pytest.approx(       # the skew's own z clip
+            plain.iv_cal(t, S, K) * np.exp(0.1 * dd[t] * np.clip(z, -3.0, 0.5)), rel=1e-12)
+    # after the selloff a positive gamma lifts the short's IV relative to the deeper long's
+    t, S = 300, float(close[300])
+    K = np.array([S - 40.0, S - 10.0])
+    r = tilted.iv_cal(t, S, K) / plain.iv_cal(t, S, K)
+    assert r[0] < r[1]

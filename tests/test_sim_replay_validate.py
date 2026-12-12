@@ -67,8 +67,8 @@ def store(tmp_path_factory):
     return root
 
 
-def _cal(level: float = 0.0, slope: float = 0.0, beta: float = 0.0, slip: float = 3.0,
-         split: str = "odd-months") -> FillCalibration:
+def _cal(level: float = 0.0, slope: float = 0.0, beta: float = 0.0, gamma: float = 0.0,
+         slip: float = 3.0, split: str = "odd-months") -> FillCalibration:
     skew = SkewCorrection(tau_centers=np.asarray(TAU_CENTERS, dtype=float),
                           level=np.full(N_TAU, float(level)), slope=np.full(N_TAU, float(slope)))
     return FillCalibration(skew=skew,
@@ -76,13 +76,14 @@ def _cal(level: float = 0.0, slope: float = 0.0, beta: float = 0.0, slip: float 
                                            "p90": slip, "n": 5},
                            commission_open=0.5, commission_close=0.5,
                            provenance={"split": split},
-                           stress={"var": "dd_high", "beta": float(beta), "n": 0})
+                           stress={"var": "dd_high", "beta": float(beta),
+                                   "gamma": float(gamma), "n": 0})
 
 
 def _src(store, cal, day, ema: int = 0) -> HistoricalModelSource:
     return HistoricalModelSource(history.load_day(day, root=store), _tables(), skew=cal.skew,
                                  stress_beta=cal.stress["beta"], stress_var=cal.stress["var"],
-                                 vix1d_ema_min=ema)
+                                 vix1d_ema_min=ema, stress_gamma=cal.stress["gamma"])
 
 
 def _bar(bars, when: datetime) -> int:
@@ -278,10 +279,10 @@ def test_stop_incidence_confusion_counts(store):
 
 
 def test_skew_and_stress_reach_credit_stop_and_walk(store):
-    """A nonzero skew and stress beta price every leg of the validation: entry credits, the
-    stop exits and the stop-incidence walk all use the full calibration (planted at its own
-    mid, every error is 0; dropping either term would move them)."""
-    cal = _cal(level=0.1, slope=0.05, beta=0.2, slip=3.0)
+    """A nonzero skew, stress beta and stress slope gamma price every leg of the validation:
+    entry credits, the stop exits and the stop-incidence walk all use the full calibration
+    (planted at its own mid, every error is 0; dropping any term would move them)."""
+    cal = _cal(level=0.1, slope=0.05, beta=0.2, gamma=0.05, slip=3.0)
     slip = 3.0 * TICK
     rows = [_stop(store, cal, datetime.combine(FEB, time(10, 0, s)),
                   datetime.combine(FEB, time(13, 0, s)), lambda m: 0.8, credit=0.4)
@@ -300,7 +301,7 @@ def test_skew_and_stress_reach_credit_stop_and_walk(store):
     assert oos["credit_pooled"]["before_15:00"]["iqr"] == pytest.approx([0.0, 0.0], abs=1e-9)
     a = oos["stop"]["model_plus_slippage"]
     assert a["n"] == 1 and a["median_err"] == pytest.approx(0.0, abs=1e-9)
-    assert res["meta"]["stress"]["beta"] == 0.2
+    assert res["meta"]["stress"]["beta"] == 0.2 and res["meta"]["stress"]["gamma"] == 0.05
     src = _src(store, cal, SELL)                                 # the walk: same pricing
     minutes = []
     for r in [rows[3]] + late:
@@ -312,11 +313,14 @@ def test_skew_and_stress_reach_credit_stop_and_walk(store):
     o = res["stop_incidence"]["anchors"]["raw"]["out_of_sample"]
     assert o["model_stop_real_stop"] + o["model_stop_real_hold"] == len(minutes)
     assert o["model_minutes_median"] == pytest.approx(float(np.median(minutes)))
-    # the planting is sensitive to both terms: either one alone prices the stop differently
+    # the planting is sensitive to every term: dropping any one reprices the stop; at the
+    # entry (no drawdown yet) only the static skew shows
     at_exit = _mid(store, cal, exit_, near, near - 10.0)
-    for other in (_cal(level=0.1, slope=0.05), _cal(beta=0.2)):
+    for other in (_cal(level=0.1, slope=0.05, beta=0.2), _cal(beta=0.2, gamma=0.05),
+                  _cal(level=0.1, slope=0.05, gamma=0.05)):
         assert abs(_mid(store, other, exit_, near, near - 10.0) / at_exit - 1.0) > 0.01
-        assert abs(_mid(store, other, entry, near, near - 10.0) / credit - 1.0) > 0.01 or             other.stress["beta"] == 0.2                           # no stress yet at 10:00
+    no_skew = _mid(store, _cal(beta=0.2, gamma=0.05), entry, near, near - 10.0)
+    assert abs(no_skew / credit - 1.0) > 0.01
 
 
 # ------------------------------------------------------------------------------ the EMA anchor

@@ -283,7 +283,8 @@ def validate_fills(fills: pd.DataFrame, cal: FillCalibration, history_root=None,
         "skipped": dict(sorted(skipped.items())),
         "stop_exits": len(stops), "stop_skipped": dict(sorted(stop_skipped.items())),
         "slippage_ticks": slip_ticks, "slippage_n": cal.slippage_ticks.get("n"),
-        "stress": {"var": cal.stress["var"], "beta": beta},
+        "stress": {"var": cal.stress["var"], "beta": beta,
+                   "gamma": float(cal.stress.get("gamma", 0.0))},
         "calibration": {"from": p.get("from"), "to": p.get("to"), "built": p.get("built"),
                         "split": p.get("split")},
         "pricing_tiers": dict(sorted(days.tiers.items())) if tables is None else {"fixed": 1},
@@ -434,7 +435,8 @@ def write_report(result: dict, out_dir: Path = REPORT_OUTPUT_DIR) -> Path:
         ("Stop error (a), held out", _fmt(a_oos["median_err"], sign=True),
          f"n {a_oos['n']}; pass at |err| <= {STOP_PASS:.2f}"),
         ("Calibrated slippage", f"{_fmt(m['slippage_ticks'], 1)} ticks",
-         f"stress beta {_fmt(m['stress']['beta'], 3)}"),
+         f"stress beta {_fmt(m['stress']['beta'], 3)}, "
+         f"gamma {_fmt(m['stress']['gamma'], 3, sign=True)}"),
     ])
     intro = (f"<p>Replay's model prices (the library smile on the day's real VIX1D, with the "
              f"fill calibration's skew correction and stress term) against real fills. "

@@ -7,12 +7,15 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
 (``resources.HISTORY_DIR``; gitignored, because it is fitted from private statements):
 
 - **Per-leg skew correction and selloff stress term**, one joint fit. The source prices
-  each leg at its own IV, ``ATM x f(z) x c(z, tau) x exp(beta x stress[t])`` with
+  each leg at its own IV,
+  ``ATM x f(z) x c(z, tau) x exp(beta x stress[t] + gamma x stress[t] x clip(z))`` with
   ``log c = level(tau) + slope(tau) x clip(z)`` (``historical_source.SkewCorrection``, per
   ``pricing_tables.TAU_CENTERS`` bucket, linear in tau between centres) and ``stress`` =
   ``STRESS_VAR`` of the real day's bars (``historical_source.stress_series``: the drawdown
-  from the session's running high in daily sigmas). ``scipy.optimize.least_squares`` fits
-  (level[0..6], slope[0..6], beta) from zeros, ``loss="soft_l1"``, ``f_scale = F_SCALE``
+  from the session's running high in daily sigmas); gamma is a drawdown-dependent skew slope
+  (positive: after a selloff the short's IV rises relative to the deeper long's, the wing
+  flattening a level term cannot produce). ``scipy.optimize.least_squares`` fits
+  (level[0..6], slope[0..6], beta, gamma) from zeros, ``loss="soft_l1"``, ``f_scale = F_SCALE``
   (robust to bad prints), on two kinds of residuals, both weighted 1:
 
   - entries: ``log(model spread mid / real credit)`` per put-spread entry (0DTE, deduped on
@@ -25,9 +28,10 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
 
   Each residual prices both legs through ``historical_source.leg_sigma_sim``, the same
   definition the source marks with, so the fit cannot drift from pricing. A ridge prior
-  adds ``sqrt(lambda) x param`` per parameter: ``lambda = RIDGE_N / n_b`` for a tau
-  bucket's level and slope (n_b = residuals in that bucket, at least 1), ``BETA_LAMBDA``
-  for beta, which is bounded at >= 0. Each sample's legs (uncorrected IV, z, BSM inputs)
+  adds ``sqrt(lambda) x param`` per parameter: ``SKEW_LAMBDA`` (constant, the unit-weight
+  analogue of the old ``sum / (n + 20)`` shrinkage) for every level and slope,
+  ``BETA_LAMBDA`` for beta (bounded at >= 0) and ``GAMMA_LAMBDA`` for gamma (either sign).
+  Each sample's legs (uncorrected IV, z, BSM inputs)
   are precomputed once; the optimizer only re-applies the correction.
 - **Exit slippage**: what a replay stop pays over the model mid. ``engine.run_exits`` fills a
   stop at the model mid mark + ``slip``, so the calibration measures exactly that gap: over
@@ -80,8 +84,9 @@ logger = logging.getLogger(__name__)
 
 VERSION = 3                       # 2: the stress term; 3: the joint per-leg skew fit
 STRESS_VAR = "dd_high"            # historical_source.STRESS_VARS; chosen on the user's fills
-RIDGE_N = 20                      # ridge lambda = RIDGE_N / n_b per tau bucket's level and slope
+SKEW_LAMBDA = 20.0                # ridge lambda of every tau bucket's level and slope
 BETA_LAMBDA = 1.0                 # ridge lambda of the stress beta
+GAMMA_LAMBDA = 1.0                # ridge lambda of the stress skew slope gamma
 LOSS = "soft_l1"                  # least_squares loss: robust to bad prints
 F_SCALE = 0.1                     # its soft margin, in log price
 MID_FLOOR = 1e-4                  # model spread mid floor inside the log residual
@@ -97,7 +102,8 @@ class FillCalibration:
     commission_open: float        # $ per contract per leg (median; NaN = no sample)
     commission_close: float
     provenance: dict
-    stress: dict = field(default_factory=lambda: {"var": STRESS_VAR, "beta": 0.0, "n": 0})
+    stress: dict = field(default_factory=lambda: {"var": STRESS_VAR, "beta": 0.0, "gamma": 0.0,
+                                                  "n": 0})
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -199,10 +205,11 @@ class Days:
         if key not in self._sources:
             skew = None if cal is None else cal.skew
             beta = 0.0 if cal is None else float(cal.stress["beta"])
+            gamma = 0.0 if cal is None else float(cal.stress.get("gamma", 0.0))
             var = STRESS_VAR if cal is None else str(cal.stress["var"])
             src = HistoricalModelSource(self.bars(day), self.tables(day), skew=skew,
                                         stress_beta=beta, stress_var=var,
-                                        vix1d_ema_min=ema_min)
+                                        vix1d_ema_min=ema_min, stress_gamma=gamma)
             self._sources[key] = (cal, src)          # holding cal keeps its id unique
         return self._sources[key][1]
 
@@ -287,12 +294,14 @@ def _months(dates) -> List[str]:
 
 def fit(fills, holdout: str = "odd-months", history_root=None,
         tables: Optional["PricingTables"] = None,
-        stress_beta: Optional[float] = None) -> FillCalibration:
+        stress_beta: Optional[float] = None,
+        stress_gamma: Optional[float] = None) -> FillCalibration:
     """Fit a ``FillCalibration`` from a fills frame (``load_activity_statement.FILLS_COLUMNS``).
 
     ``history_root`` is the history store (None: ``history.HISTORY_DIR``); ``tables`` fixes
     the pricing tables for every day (None: the tier "auto" resolves per day);
-    ``stress_beta`` fixes the stress weight instead of fitting it (None: fit).
+    ``stress_beta`` / ``stress_gamma`` fix the stress weight / stress skew slope instead of
+    fitting them (None: fit).
     """
     import pandas as pd
     from scipy.optimize import least_squares
@@ -383,30 +392,35 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     bucket = np.asarray(tau_bucket(tau), dtype=int) if n else np.zeros(0, dtype=int)
     n_e = np.bincount(bucket[~is_exit], minlength=N_TAU)
     n_x = np.bincount(bucket[is_exit], minlength=N_TAU)
-    lam = RIDGE_N / np.maximum(n_e + n_x, 1).astype(float)
-    fit_beta = stress_beta is None
-    prior_w = np.sqrt(np.concatenate([lam, lam] + ([[BETA_LAMBDA]] if fit_beta else [])))
+    fit_beta, fit_gamma = stress_beta is None, stress_gamma is None
+    i_beta = 2 * N_TAU                            # parameter order: level, slope, beta, gamma
+    i_gamma = i_beta + int(fit_beta)
+    prior_w = np.sqrt(np.concatenate([np.full(2 * N_TAU, SKEW_LAMBDA)]
+                                     + ([[BETA_LAMBDA]] if fit_beta else [])
+                                     + ([[GAMMA_LAMBDA]] if fit_gamma else [])))
 
     def unpack(p: np.ndarray):
-        beta = float(p[2 * N_TAU]) if fit_beta else float(stress_beta)
-        return p[:N_TAU], p[N_TAU:2 * N_TAU], beta
+        beta = float(p[i_beta]) if fit_beta else float(stress_beta)
+        gamma = float(p[i_gamma]) if fit_gamma else float(stress_gamma)
+        return p[:N_TAU], p[N_TAU:2 * N_TAU], beta, gamma
 
     def data_resid(p: np.ndarray) -> np.ndarray:
-        level, slope, beta = unpack(p)
+        level, slope, beta, gamma = unpack(p)
         skew = SkewCorrection(tau_centers=centers, level=level, slope=slope)
-        sig = leg_sigma_sim(base, zs, tau[:, None], skew=skew, stress_log=beta * x[:, None])
+        sig = leg_sigma_sim(base, zs, tau[:, None], skew=skew, stress_log=beta * x[:, None],
+                            stress_slope=gamma * x[:, None])
         put = bsm_put(spot[:, None], strikes, T[:, None], rate, sig)
         return np.log(np.maximum(put[:, 0] - put[:, 1], MID_FLOOR) / target)
 
     def resid(p: np.ndarray) -> np.ndarray:
         return np.concatenate([data_resid(p), prior_w * p])
 
-    p0 = np.zeros(2 * N_TAU + int(fit_beta))
+    p0 = np.zeros(2 * N_TAU + int(fit_beta) + int(fit_gamma))
     r0 = resid(p0)
     if n:
         lo = np.full(p0.shape, -np.inf)
         if fit_beta:
-            lo[-1] = 0.0
+            lo[i_beta] = 0.0
         # dogbox: trf would move the on-bound start (beta = 0) to 1e-10 and seed its trust
         # radius from that norm, so its first steps are too small to beat ftol
         res = least_squares(resid, p0, bounds=(lo, np.full(p0.shape, np.inf)), loss=LOSS,
@@ -415,8 +429,8 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     else:
         p_hat, nfev, status = p0, 0, 0
     if fit_beta:
-        p_hat[-1] = max(0.0, float(p_hat[-1]))
-    level, slope, beta = unpack(p_hat)
+        p_hat[i_beta] = max(0.0, float(p_hat[i_beta]))
+    level, slope, beta, gamma = unpack(p_hat)
     r1 = resid(p_hat)
     skew = SkewCorrection(tau_centers=centers, level=np.array(level, dtype=float),
                           slope=np.array(slope, dtype=float))
@@ -447,9 +461,9 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "skew_z_clip": [skew.z_lo, skew.z_hi],
         "skew_n_entries": [int(v) for v in n_e],
         "skew_n_exits": [int(v) for v in n_x],
-        "ridge_n": RIDGE_N,
-        "ridge_lambda": _plain(list(lam)),
+        "skew_lambda": SKEW_LAMBDA,
         "beta_lambda": BETA_LAMBDA,
+        "gamma_lambda": GAMMA_LAMBDA,
         "cost_before": _robust_cost(r0),
         "cost_after": _robust_cost(r1),
         "resid_median_abs": {"entries": [_med_abs(d0[~is_exit]), _med_abs(d1[~is_exit])],
@@ -458,6 +472,8 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "tick": TICK,
         "stress_fixed": not fit_beta,
         "stress_fitted_beta": beta if fit_beta else None,
+        "stress_gamma_fixed": not fit_gamma,
+        "stress_fitted_gamma": gamma if fit_gamma else None,
         "stress_n_entries": n_entries,
         "stress_n_exits": n_exits,
         "stress_exit_skipped": dict(sorted(exit_skipped.items())),
@@ -468,7 +484,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     cal = FillCalibration(skew=skew, slippage_ticks=_quantiles([]),
                           commission_open=_median(open_pc), commission_close=_median(close_pc),
                           provenance=provenance,
-                          stress={"var": STRESS_VAR, "beta": beta, "n": n})
+                          stress={"var": STRESS_VAR, "beta": beta, "gamma": gamma, "n": n})
 
     # --- exit slippage over the fitted model's mid: what the engine adds to a stop's mark
     ticks: List[float] = []
@@ -507,13 +523,14 @@ def load_fills(statement_paths: Sequence[Union[str, Path]]):
 def build(statement_paths: List[str], out: Optional[Path] = None,
           holdout: str = "odd-months", history_root=None,
           tables: Optional["PricingTables"] = None,
-          stress_beta: Optional[float] = None) -> FillCalibration:
+          stress_beta: Optional[float] = None,
+          stress_gamma: Optional[float] = None) -> FillCalibration:
     """Fit from IBKR Activity Statement CSVs and write the calibration JSON to ``out``
     (None: this module's ``FILL_CALIBRATION_PATH``, read at call time)."""
     _check_holdout(holdout)
     out = Path(out) if out is not None else FILL_CALIBRATION_PATH
     cal = fit(load_fills(statement_paths), holdout=holdout, history_root=history_root,
-              tables=tables, stress_beta=stress_beta)
+              tables=tables, stress_beta=stress_beta, stress_gamma=stress_gamma)
     cal.provenance["statements"] = len(statement_paths)
     cal.provenance["built"] = datetime.now().isoformat(timespec="seconds")
     save_calibration(cal, out)
@@ -558,7 +575,7 @@ def to_dict(cal: FillCalibration) -> dict:
             "commission_open": _num(cal.commission_open),
             "commission_close": _num(cal.commission_close),
             "stress": {"var": str(cal.stress["var"]), "beta": float(cal.stress["beta"]),
-                       "n": int(cal.stress["n"])},
+                       "gamma": float(cal.stress.get("gamma", 0.0)), "n": int(cal.stress["n"])},
             "provenance": _plain(cal.provenance)}
 
 
@@ -594,10 +611,11 @@ def from_dict(d: dict) -> FillCalibration:
 
 def _stress(v: dict) -> dict:
     from spx_trade_desk.sim.historical_source import STRESS_VARS
-    var, beta = str(v["var"]), float(v["beta"])
-    if var not in STRESS_VARS or not math.isfinite(beta) or beta < 0.0:
-        raise ValueError(f"stress term {var!r} / {beta!r} is not usable")
-    return {"var": var, "beta": beta, "n": int(v["n"])}
+    var, beta, gamma = str(v["var"]), float(v["beta"]), float(v["gamma"])
+    if (var not in STRESS_VARS or not math.isfinite(beta) or beta < 0.0
+            or not math.isfinite(gamma)):
+        raise ValueError(f"stress term {var!r} / {beta!r} / {gamma!r} is not usable")
+    return {"var": var, "beta": beta, "gamma": gamma, "n": int(v["n"])}
 
 
 def _float_list(v) -> list:
@@ -645,7 +663,8 @@ def _summary(cal: FillCalibration, out: Path) -> str:
                  f"{lv:+.3f} {sl:+.3f} ({ne}+{nx})" for lv, sl, ne, nx in
                  zip(cal.skew.level, cal.skew.slope, p["skew_n_entries"], p["skew_n_exits"])),
              f"  stress: {cal.stress['var']} beta {cal.stress['beta']:.4f}"
-             f"{' (fixed)' if p['stress_fixed'] else ''} on n={cal.stress['n']}",
+             f"{' (fixed)' if p['stress_fixed'] else ''}, gamma {cal.stress['gamma']:+.4f}"
+             f"{' (fixed)' if p['stress_gamma_fixed'] else ''} on n={cal.stress['n']}",
              f"  cost {fmt(p['cost_before'], 3)} -> {fmt(p['cost_after'], 3)}; median |log resid| "
              f"entries {fmt(ra['entries'][0], 3)} -> {fmt(ra['entries'][1], 3)}, "
              f"exits {fmt(ra['exits'][0], 3)} -> {fmt(ra['exits'][1], 3)}",

@@ -156,7 +156,8 @@ def _trial_row(day: DayBars, r, source: str) -> dict:
 
 def _day_source(day: DayBars, tables, cfg: SimRunConfig, cal: dict, library_root):
     model = HistoricalModelSource(day, tables, skew=cal["skew"], bar_seconds=60,
-                                  stress_beta=cal["beta"], stress_var=cal["var"])
+                                  stress_beta=cal["beta"], stress_var=cal["var"],
+                                  stress_gamma=cal["gamma"])
     if cfg.price_source == "model":
         return model, "model"
     path = Path(library_root) / f"{day.day:%Y%m%d}.jsonl.gz"
@@ -281,13 +282,14 @@ def _calibration(warnings: List[str]) -> tuple:
     if cal is None:
         warnings.append("pricing: no fill calibration; historical model with no skew "
                         "correction and no stress term")
-        return {"skew": None, "beta": 0.0, "var": fillcal.STRESS_VAR}, None
+        return {"skew": None, "beta": 0.0, "gamma": 0.0, "var": fillcal.STRESS_VAR}, None
     p = cal.provenance
     info = {"version": fillcal.VERSION, "from": p.get("from"), "to": p.get("to"),
             "split": p.get("split"), "built": p.get("built"),
-            "stress_var": cal.stress["var"], "stress_beta": float(cal.stress["beta"])}
+            "stress_var": cal.stress["var"], "stress_beta": float(cal.stress["beta"]),
+            "stress_gamma": float(cal.stress["gamma"])}
     return {"skew": cal.skew, "beta": float(cal.stress["beta"]),
-            "var": cal.stress["var"]}, info
+            "gamma": float(cal.stress["gamma"]), "var": cal.stress["var"]}, info
 
 
 def _workers(cfg: SimRunConfig, n_tasks: int) -> int:

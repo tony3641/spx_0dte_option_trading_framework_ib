@@ -162,28 +162,47 @@ def test_per_leg_fit_recovers_planted_skew(store):
         assert sk.slope[b] == pytest.approx(0.08, abs=0.03)
     for b in (1, 3, 4, 5, 6):                                 # weight 0 on every sample
         assert abs(sk.level[b]) < 1e-6 and abs(sk.slope[b]) < 1e-6
-    assert cal.stress["beta"] < 0.03
+    # beta and gamma (lambda 1) may take up a little of the shrunk level on calm-day stress
+    assert cal.stress["beta"] < 0.05 and abs(cal.stress["gamma"]) < 0.05
     p = cal.provenance
     assert p["rows"] == 160
     assert p["skew_n_entries"][B345] == 80 and p["skew_n_entries"][B150] == 80
     assert sum(p["skew_n_exits"]) == 0
-    assert p["ridge_lambda"][B345] == pytest.approx(20.0 / 80.0)
+    assert p["skew_lambda"] == 20.0 and p["beta_lambda"] == 1.0 and p["gamma_lambda"] == 1.0
     assert p["cost_after"] < p["cost_before"]
     assert p["skew_level"] == pytest.approx(list(sk.level)) and len(p["skew_slope"]) == N_TAU
 
 
-def test_ridge_shrinks_a_sparse_bucket(store):
-    """Two entries alone in a bucket barely move it (lambda = 20 / 2 per parameter), while
-    80 entries in another bucket are recovered."""
+def test_shrinkage_keeps_sparse_entries_near_zero(store):
+    """The analogue of the old sparse-cell test: 200 entries at no correction pin their
+    bucket, so two entries planted at 0.5 in the same bucket barely move it."""
+    flat = []
+    for day in (FEB_A, FEB_B):
+        flat += _planted_rows(store, day, 100, None, start=time(13, 29, 0), step_s=0.5, zs=ZS,
+                              widths=WIDTHS)
+    rows = _planted_rows(store, FEB_A, 2, _skew(0.5), start=time(13, 29, 55), step_s=1,
+                         zs=(-2.0, -1.0), widths=(10.0, 20.0))
+    cal = fillcal.fit(_frame(flat + rows), history_root=store, tables=_tables())
+    assert cal.provenance["skew_n_entries"][B150] == 202
+    assert 0.0 < cal.skew.level[B150] < 0.05
+    assert abs(cal.skew.slope[B150]) < 0.05
+
+
+def test_ridge_is_constant_per_skew_parameter(store):
+    """lambda = 20 on every level and slope, whatever the bucket's n. Two entries alone in a
+    bucket are shrunk from their planted 0.5 (by a log-price ridge: a spread's log mid moves
+    a few times a log-IV shift, so the shrinkage is weaker than 2 / (2 + 20) in IV units),
+    while 80 entries in another bucket are recovered."""
     rows = []
     for day in (FEB_A, FEB_B):
         rows += _planted_rows(store, day, 40, _skew(0.1), start=time(13, 29, 0), step_s=1,
                               zs=ZS, widths=WIDTHS)
     rows += _planted_rows(store, FEB_A, 2, _skew(0.5), start=time(10, 14, 0), step_s=1,
                           zs=(-2.0, -1.0), widths=(10.0, 20.0))
-    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0)
-    assert cal.provenance["ridge_lambda"][B345] == pytest.approx(10.0)
-    assert 0.0 < cal.skew.level[B345] < 0.45                  # planted 0.5, shrunk
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0,
+                      stress_gamma=0.0)
+    assert cal.provenance["skew_lambda"] == 20.0
+    assert 0.0 < cal.skew.level[B345] < 0.35                  # planted 0.5, shrunk
     assert cal.skew.level[B150] + cal.skew.slope[B150] * -2.5 == pytest.approx(0.1, abs=0.03)
 
 
@@ -224,12 +243,56 @@ def test_exit_residuals_pull_the_fit(store):
     assert sum(with_exits.provenance["skew_n_exits"]) == 30
     assert without.stress["beta"] < 0.05
     assert with_exits.stress["beta"] == pytest.approx(0.15, abs=0.03)
+    assert abs(with_exits.stress["gamma"]) < 0.02              # no planted stress slope
     for cal in (without, with_exits):                          # the calm entries' bucket
         assert abs(cal.skew.level[B90]) < 0.02 and abs(cal.skew.slope[B90]) < 0.02
     ra = with_exits.provenance["resid_median_abs"]["exits"]
     assert ra[1] < 0.1 * ra[0]                                 # the exits are now priced
     assert with_exits.stress["n"] == 80 + 30
     assert not with_exits.provenance["stress_fixed"]
+
+
+def _stops_after_selloff(store, truth_beta, truth_gamma, n=40):
+    """n stop exits on the selloff day after 14:10, priced at the planted mid (entries
+    stamped before the open, so only the exits enter the fit)."""
+    bars = history.load_day(SELL, root=store)
+    truth = HistoricalModelSource(bars, _tables(), stress_beta=truth_beta,
+                                  stress_gamma=truth_gamma, stress_var="dd_high")
+    stops = []
+    for i in range(n):
+        entry = datetime.combine(SELL, time(9, 0)) + timedelta(seconds=5 * i + 1)
+        exit_ = datetime.combine(SELL, time(14, 10)) + timedelta(seconds=60 * i + 7)
+        tx = _bar(bars, exit_)
+        sx = float(bars.close[tx])
+        ks = _strike(truth, tx, sx, ZS[i % len(ZS)] / 2.0)
+        kl = ks - WIDTHS[i % len(WIDTHS)]
+        mx = truth.mark(tx, sx, np.array([ks, kl]))
+        stops.append(_row(entry_ts=entry, k_short=ks, k_long=kl, credit=0.01,
+                          exit_kind="early_close", exit_ts=exit_,
+                          exit_debit=float(mx[0] - mx[1]), close_comm=1.3,
+                          same_second_close=True))
+    assert min(s["exit_debit"] for s in stops) > 0.01
+    return stops
+
+
+def test_stress_slope_recovered(store):
+    """Truth: no static skew correction, beta 0.15 and a stress skew slope gamma 0.1. Calm
+    entries pin the static skew; stop exits after a selloff identify beta and gamma."""
+    rows = []
+    for i in range(2):
+        rows += _planted_rows(store, RISE, 40, None, 0.15, start=time(14, 10, 20 * i + 1),
+                              step_s=60, zs=ZS, widths=WIDTHS)
+    stops = _stops_after_selloff(store, 0.15, 0.1)
+    cal = fillcal.fit(_frame(rows + stops), history_root=store, tables=_tables())
+    assert cal.stress["gamma"] == pytest.approx(0.1, abs=0.03)
+    assert cal.stress["beta"] == pytest.approx(0.15, abs=0.03)
+    assert abs(cal.skew.level[B90]) < 0.03 and abs(cal.skew.slope[B90]) < 0.03
+    assert not cal.provenance["stress_gamma_fixed"]
+    assert cal.provenance["stress_fitted_gamma"] == cal.stress["gamma"]
+    fixed = fillcal.fit(_frame(rows + stops), history_root=store, tables=_tables(),
+                        stress_gamma=0.0)
+    assert fixed.stress["gamma"] == 0.0 and fixed.provenance["stress_gamma_fixed"]
+    assert fixed.provenance["cost_after"] > cal.provenance["cost_after"]
 
 
 def test_stress_beta_is_clipped_at_zero(store):
@@ -277,7 +340,7 @@ def _model_mid(store, cal, row) -> float:
     stress term (what the engine adds the slippage to)."""
     bars = history.load_day(row["exit_ts"].date(), root=store)
     src = HistoricalModelSource(bars, _tables(), skew=cal.skew, stress_beta=cal.stress["beta"],
-                                stress_var=cal.stress["var"])
+                                stress_var=cal.stress["var"], stress_gamma=cal.stress["gamma"])
     t = _bar(bars, row["exit_ts"])
     m = src.mark(t, float(bars.close[t]), np.array([row["k_short"], row["k_long"]], dtype=float))
     return float(m[0] - m[1])
@@ -376,7 +439,8 @@ def test_roundtrip_json(store, tmp_path, caplog):
     fillcal.save_calibration(cal, out)
     raw = json.loads(out.read_text(encoding="utf-8"))
     assert raw["version"] == 3 and "c_table" not in raw
-    assert raw["stress"] == {"var": "dd_high", "beta": cal.stress["beta"], "n": cal.stress["n"]}
+    assert raw["stress"] == {"var": "dd_high", "beta": cal.stress["beta"],
+                             "gamma": cal.stress["gamma"], "n": cal.stress["n"]}
     assert raw["slippage_ticks"]["median"] is None              # NaN is stored as null
     back = fillcal.load_calibration(out)
     assert isinstance(back, fillcal.FillCalibration)
@@ -393,8 +457,11 @@ def test_roundtrip_json(store, tmp_path, caplog):
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
     neg = tmp_path / "neg.json"
-    neg.write_text(json.dumps(dict(raw, stress={"var": "dd_high", "beta": -0.1, "n": 5})),
-                   encoding="utf-8")
+    neg.write_text(json.dumps(dict(raw, stress={"var": "dd_high", "beta": -0.1, "gamma": 0.0,
+                                                "n": 5})), encoding="utf-8")
+    nog = tmp_path / "nogamma.json"
+    nog.write_text(json.dumps(dict(raw, stress={"var": "dd_high", "beta": 0.1, "gamma": None,
+                                                "n": 5})), encoding="utf-8")
     short = tmp_path / "short.json"
     short.write_text(json.dumps(dict(raw, skew=dict(raw["skew"], level=[0.0] * 3))),
                      encoding="utf-8")
@@ -404,9 +471,10 @@ def test_roundtrip_json(store, tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger=fillcal.__name__):
         assert fillcal.load_calibration(bad) is None
         assert fillcal.load_calibration(neg) is None
+        assert fillcal.load_calibration(nog) is None
         assert fillcal.load_calibration(short) is None
         assert fillcal.load_calibration(nan) is None
-    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 4
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 5
 
 
 def test_v2_calibration_rejected(store, tmp_path, caplog):

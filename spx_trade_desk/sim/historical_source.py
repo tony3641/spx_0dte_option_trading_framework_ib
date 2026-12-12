@@ -4,7 +4,8 @@
 the day's real 1-minute SPX bars (the engine hands it in), and the ATM level comes from
 the same day's real 1-minute VIX1D:
 
-    IV(K, t) = ATM(t) * f(z, tau) * c(z, tau) * exp(beta * stress[t]),
+    IV(K, t) = ATM(t) * f(z, tau) * c(z, tau) * exp(beta * stress[t]
+                                                    + gamma * stress[t] * clip(z)),
     ATM(t) = VIX1D[t] / 100 * atm_scale,   z = ln(K / S) / (ATM(t) * sqrt(T_cal)).
 
 f is the library smile (``pricing_model.ratio_at`` on the tau-interpolated f row, exactly
@@ -13,8 +14,10 @@ leg, at each strike's own z: ``SkewCorrection`` (``skew=``; log c = level(tau) +
 * clip(z), fitted by ``fillcal``) or the legacy ``CTable`` (``c_table=``; never both;
 ``None`` = 1). ``leg_sigma_sim`` is the one definition of the corrected per-leg IV, shared
 with the fit. ``stress`` is a selloff variable of the real day's own bars
-(``stress_series``; replay's path is the real day) and ``beta`` its fill-calibrated weight
-(``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim
+(``stress_series``; replay's path is the real day), ``beta`` its fill-calibrated weight
+(``stress_beta``) and ``gamma`` a drawdown-dependent skew slope on each leg's clipped z
+(``stress_gamma``; same clip as ``SkewCorrection``); both default 0 = off, bit-identical to
+no stress term. BSM runs on the sim
 clock with sigma_sim = IV * CAL_TO_SIM and the sim-clock rate, like ``PricingModel``; the
 half-spread comes from the tables. ``vix1d_ema_min`` > 0 anchors ATM on a causal EMA of the
 VIX1D minute series instead of the raw prints (``vix1d_ema``; 0 = the raw series, exactly).
@@ -44,6 +47,7 @@ from spx_trade_desk.sim.pricing_tables import PricingTables, tau_bucket
 
 
 STRESS_VARS = ("dd_high", "dd_close", "vix1d_log")
+Z_CLIP = (-8.0, 1.0)            # z range the skew slopes (static and stress) act on
 
 
 def stress_series(day: DayBars, var: str = "dd_high") -> np.ndarray:
@@ -138,8 +142,8 @@ class SkewCorrection:
     tau_centers: np.ndarray   # (n_tau,) minutes to the close
     level: np.ndarray         # (n_tau,) log-IV shift at z = 0
     slope: np.ndarray         # (n_tau,) d log-IV / dz
-    z_lo: float = -8.0        # z is clipped to [z_lo, z_hi] before the slope applies
-    z_hi: float = 1.0
+    z_lo: float = Z_CLIP[0]   # z is clipped to [z_lo, z_hi] before the slope applies
+    z_hi: float = Z_CLIP[1]
 
     def _at(self, tau):
         centers = np.asarray(self.tau_centers, dtype=float)
@@ -159,13 +163,15 @@ class SkewCorrection:
 
 
 def leg_sigma_sim(iv, z, tau, skew: Optional[SkewCorrection] = None,
-                  c_table: Optional[CTable] = None, stress_log=0.0) -> np.ndarray:
+                  c_table: Optional[CTable] = None, stress_log=0.0,
+                  stress_slope=0.0) -> np.ndarray:
     """Sim-clock sigma of each leg: the uncorrected calendar ``iv`` (ATM x smile ratio) times
     the skew correction at the leg's own ``z`` and ``tau`` (``skew``, or the legacy
     ``c_table`` with a scalar tau), times exp(``stress_log`` = beta * stress), times
-    CAL_TO_SIM, clipped to [SIGMA_MIN, SIGMA_MAX]. The single definition
-    ``HistoricalModelSource`` prices with and ``fillcal`` fits with; arrays broadcast (the fit
-    passes (n, 2) legs with (n, 1) tau and stress)."""
+    exp(``stress_slope`` * clip(z)) with ``stress_slope`` = gamma * stress and the skew's z
+    clip (``Z_CLIP`` without one), times CAL_TO_SIM, clipped to [SIGMA_MIN, SIGMA_MAX]. The
+    single definition ``HistoricalModelSource`` prices with and ``fillcal`` fits with; arrays
+    broadcast (the fit passes (n, 2) legs with (n, 1) tau and stress)."""
     if c_table is not None:
         iv = iv * c_table.factor(z, float(tau))
     if skew is not None:
@@ -175,6 +181,10 @@ def leg_sigma_sim(iv, z, tau, skew: Optional[SkewCorrection] = None,
             iv = iv * math.exp(float(stress_log))
     else:
         iv = iv * np.exp(np.asarray(stress_log, dtype=float))
+    if np.ndim(stress_slope) != 0 or stress_slope:               # 0: exactly the plain IV
+        lo, hi = (skew.z_lo, skew.z_hi) if skew is not None else Z_CLIP
+        iv = iv * np.exp(np.asarray(stress_slope, dtype=float)
+                         * np.clip(np.asarray(z, dtype=float), lo, hi))
     return np.clip(iv * CAL_TO_SIM, SIGMA_MIN, SIGMA_MAX)
 
 
@@ -199,7 +209,7 @@ class HistoricalModelSource:
     def __init__(self, day: DayBars, tables: PricingTables, c_table: Optional[CTable] = None,
                  bar_seconds: int = 60, atm_scale: float = 1.0, stress_beta: float = 0.0,
                  stress_var: str = "dd_high", vix1d_ema_min: int = 0,
-                 skew: Optional[SkewCorrection] = None):
+                 skew: Optional[SkewCorrection] = None, stress_gamma: float = 0.0):
         if c_table is not None and skew is not None:
             raise ValueError("pass either c_table (legacy) or skew, not both")
         self.day = day
@@ -225,6 +235,7 @@ class HistoricalModelSource:
         self.f_rows = f[lo] * (1.0 - w)[:, None] + f[lo + 1] * w[:, None]
         self.hs_rows = np.asarray(tables.hs, dtype=float)[tau_bucket(self.tau_min)]
         self.stress_beta = float(stress_beta)
+        self.stress_gamma = float(stress_gamma)
         self.stress_var = stress_var
         self.stress = stress_series(day, stress_var)            # per bar, precomputed
 
@@ -256,8 +267,11 @@ class HistoricalModelSource:
 
     def _iv_sim(self, m: np.ndarray, t: int) -> np.ndarray:
         iv, z = self._base(m, t)
-        stress_log = self.stress_beta * float(self.stress[t]) if self.stress_beta else 0.0
-        return leg_sigma_sim(iv, z, float(self.tau_min[t]), self.skew, self.c_table, stress_log)
+        x = float(self.stress[t])
+        stress_log = self.stress_beta * x if self.stress_beta else 0.0
+        stress_slope = self.stress_gamma * x if self.stress_gamma else 0.0
+        return leg_sigma_sim(iv, z, float(self.tau_min[t]), self.skew, self.c_table, stress_log,
+                             stress_slope)
 
     def quote(self, t: int, spot: np.ndarray, ladder: np.ndarray, sigma=None) -> Quote:
         spot = np.asarray(spot, dtype=float)
