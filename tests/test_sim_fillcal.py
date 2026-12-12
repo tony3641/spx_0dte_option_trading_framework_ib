@@ -172,7 +172,7 @@ def test_per_leg_fit_recovers_planted_skew(store):
     rows = []
     for day in (FEB_A, FEB_B):
         for start in (time(10, 14, 0), time(13, 29, 0)):        # bars 10:15 and 13:30
-            rows += _planted_rows(store, day, 100, planted, start=start, step_s=0.5, zs=ZS,
+            rows += _planted_rows(store, day, 200, planted, start=start, step_s=0.25, zs=ZS,
                                   widths=WIDTHS)
     cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
     sk = cal.skew
@@ -183,11 +183,12 @@ def test_per_leg_fit_recovers_planted_skew(store):
         assert sk.slope[b] > 0.03                              # the planted tilt's sign
     for b in (1, 3, 4, 5, 6):                                 # weight 0 on every sample
         assert abs(sk.level[b]) < 1e-6 and abs(sk.slope[b]) < 1e-6
-    # beta and gamma (lambda 1) may take up a little of the shrunk level on calm-day stress
-    assert cal.stress["beta"] < 0.05 and abs(cal.stress["gamma"]) < 0.05
+    # beta and gamma (lambda 1 against 20) stand in for part of the level on calm-day
+    # stress; the leg IVs above (which include them) are what the data identify
+    assert cal.stress["beta"] < 0.15 and abs(cal.stress["gamma"]) < 0.1
     p = cal.provenance
-    assert p["rows"] == 400
-    assert p["skew_n_entries"][B345] == 200 and p["skew_n_entries"][B150] == 200
+    assert p["rows"] == 800                                    # n large: ridge shrink ~5%
+    assert p["skew_n_entries"][B345] == 400 and p["skew_n_entries"][B150] == 400
     assert sum(p["skew_n_exits"]) == 0
     assert p["skew_lambda"] == 20.0 and p["beta_lambda"] == 1.0 and p["gamma_lambda"] == 1.0
     assert p["cost_after"] < p["cost_before"]
@@ -229,6 +230,34 @@ def test_ridge_is_constant_per_skew_parameter(store):
     sens = p["sensitivity_median"]
     assert sens["entries"] > 1.0 and sens["exits"] is None    # OTM spreads: > 1x IV
     assert cal.skew.level[B150] + cal.skew.slope[B150] * -2.5 == pytest.approx(0.1, abs=0.03)
+
+
+def test_ridge_stays_quadratic_under_the_robust_loss(store):
+    """The robust loss applies to the data rows only: the ridge rows stay quadratic. 40
+    consistent entries at a flat +0.30 in one bucket are shrunk, not overshot, and every
+    leg keeps the planted sign. A soft_l1 ridge acts like L1 past |p| ~ 0.02 and let the
+    fit push the long legs about 0.17 above the planted IV (median)."""
+    rows = []
+    for day in (FEB_A, FEB_B):
+        rows += _planted_rows(store, day, 20, _skew(0.3), start=time(13, 29, 0), step_s=1,
+                              zs=ZS, widths=WIDTHS)
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0,
+                      stress_gamma=0.0)
+    gaps = _iv_gaps(store, cal, rows, _skew(0.3))              # fitted - planted, log IV
+    assert np.median(gaps[:, 0]) <= 0.0                        # shorts: shrunk, not overshot
+    assert np.median(gaps[:, 1]) <= 0.01                       # longs: at the planted IV
+    shift = gaps + 0.3                                         # fitted - no correction
+    assert np.all(shift > 0.0)                                 # every leg keeps the sign
+    assert cal.skew.level[B150] > 0.0
+    # the reported cost is soft_l1 on the data rows plus the quadratic ridge
+    p = cal.provenance
+    assert p["cost_after"] < p["cost_before"]
+
+
+def test_negative_fixed_beta_is_rejected(store):
+    rows = _planted_rows(store, FEB_A, 3, _skew(0.1))
+    with pytest.raises(ValueError):
+        fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=-0.1)
 
 
 def test_exit_residuals_pull_the_fit(store):
@@ -438,7 +467,10 @@ def test_holdout_excludes_odd_months(store):
     mar = _planted_rows(store, MAR, 30, _skew(0.5), start=time(13, 29, 0), step_s=1, zs=ZS,
                         widths=WIDTHS)
     cal = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), stress_beta=0.0)
-    assert np.median(np.abs(_iv_gaps(store, cal, feb, _skew(0.15))[:, 0])) < 0.03
+    # 30 entries: the quadratic ridge (lambda 20) shrinks like the old sum / (n + 20), so the
+    # short legs' shift sits between 0.15 x 30 / 50 (less 0.03) and the planted 0.15
+    odd = np.median(_iv_gaps(store, cal, feb)[:, 0])             # vs no correction
+    assert 0.15 * 30 / 50 - 0.03 < odd < 0.15
     p = cal.provenance
     assert p["split"] == "odd-months" and p["rows"] == 30
     assert p["train_months"] == ["2024-02"] and p["holdout_months"] == ["2024-03"]
@@ -448,7 +480,7 @@ def test_holdout_excludes_odd_months(store):
                         stress_beta=0.0)
     assert every.provenance["rows"] == 60
     shift = np.median(_iv_gaps(store, every, feb + mar)[:, 0])    # vs no correction
-    assert 0.2 < shift < 0.5                                   # between 0.15 and 0.5
+    assert odd + 0.03 < shift < 0.5                            # March (0.5) now pulls it up
     assert every.provenance["split"] == "none"
     assert every.provenance["holdout_months"] == []
     with pytest.raises(ValueError):

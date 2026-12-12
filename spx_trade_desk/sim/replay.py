@@ -48,8 +48,7 @@ from spx_trade_desk.sim import fillcal, history, library
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.sim.engine import (_reject_unsupported_strategy, resolve_costs, run_cell,
                                        run_family)
-from spx_trade_desk.sim.historical_source import (HistoricalModelSource, RecordedChainSource,
-                                                  recorded_coverage)
+from spx_trade_desk.sim.historical_source import RecordedChainSource, recorded_coverage
 from spx_trade_desk.sim.history import DayBars
 from spx_trade_desk.sim.parallel import configured_workers, spawn_pool
 from spx_trade_desk.sim.pricing import build_ladder
@@ -155,10 +154,9 @@ def _trial_row(day: DayBars, r, source: str) -> dict:
     return row
 
 
-def _day_source(day: DayBars, tables, cfg: SimRunConfig, cal: dict, library_root):
-    model = HistoricalModelSource(day, tables, skew=cal["skew"], bar_seconds=60,
-                                  stress_beta=cal["beta"], stress_var=cal["var"],
-                                  stress_gamma=cal["gamma"])
+def _day_source(day: DayBars, tables, cfg: SimRunConfig,
+                cal: Optional[fillcal.FillCalibration], library_root):
+    model = fillcal.model_source(day, tables, cal)           # the path fillcal fits with
     if cfg.price_source == "model":
         return model, "model"
     path = Path(library_root) / f"{day.day:%Y%m%d}.jsonl.gz"
@@ -172,7 +170,8 @@ def _day_source(day: DayBars, tables, cfg: SimRunConfig, cal: dict, library_root
 
 
 def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
-            cfg: SimRunConfig, costs: tuple, cal: dict, library_root) -> dict:
+            cfg: SimRunConfig, costs: tuple, cal: Optional[fillcal.FillCalibration],
+            library_root) -> dict:
     """Run one non-skipped day: {"rows": [(strategy name, row)], "source", "bars": {...},
     "vix_unavailable": bool}."""
     n = len(day.ts)
@@ -283,14 +282,13 @@ def _calibration(warnings: List[str]) -> tuple:
     if cal is None:
         warnings.append("pricing: no fill calibration; historical model with no skew "
                         "correction and no stress term")
-        return {"skew": None, "beta": 0.0, "gamma": 0.0, "var": fillcal.STRESS_VAR}, None
+        return None, None
     p = cal.provenance
     info = {"version": fillcal.VERSION, "from": p.get("from"), "to": p.get("to"),
             "split": p.get("split"), "built": p.get("built"),
             "stress_var": cal.stress["var"], "stress_beta": float(cal.stress["beta"]),
             "stress_gamma": float(cal.stress["gamma"])}
-    return {"skew": cal.skew, "beta": float(cal.stress["beta"]),
-            "gamma": float(cal.stress["gamma"]), "var": cal.stress["var"]}, info
+    return cal, info
 
 
 def _workers(cfg: SimRunConfig, n_tasks: int) -> int:

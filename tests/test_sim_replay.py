@@ -199,14 +199,15 @@ def test_half_day_expires_at_1300(store, tmp_path):
 
 
 def test_steps_guard_names_the_day(store, tmp_path, monkeypatch):
-    real = replay.HistoricalModelSource
+    from spx_trade_desk.sim import fillcal
+    real = fillcal.model_source
 
-    class Short(real):
-        def __init__(self, *a, **kw):
-            super().__init__(*a, **kw)
-            self.steps -= 1
+    def short(*a, **kw):                                      # replay's one model-source path
+        src = real(*a, **kw)
+        src.steps -= 1
+        return src
 
-    monkeypatch.setattr(replay, "HistoricalModelSource", Short)
+    monkeypatch.setattr(fillcal, "model_source", short)
     with pytest.raises(ValueError, match=MON.isoformat()):
         _run(store, tmp_path, start=MON, end=MON)
 
@@ -307,6 +308,55 @@ def test_calibration_missing_warns_and_is_recorded(store, tmp_path):
     res = _run(store, tmp_path, start=MON, end=MON)
     assert res.meta["calibration"] is None
     assert any("calibration" in w for w in res.meta["warnings"])
+
+
+def _calibration_on_disk(tmp_path, monkeypatch):
+    """An invented calibration with a nonzero skew, beta and gamma, saved and made current."""
+    from spx_trade_desk.sim import fillcal
+    from spx_trade_desk.sim.historical_source import SkewCorrection
+    from spx_trade_desk.sim.pricing_tables import N_TAU, TAU_CENTERS
+    cal = fillcal.FillCalibration(
+        skew=SkewCorrection(tau_centers=np.asarray(TAU_CENTERS, dtype=float),
+                            level=np.full(N_TAU, 0.2), slope=np.full(N_TAU, 0.03)),
+        slippage_ticks={"median": 2.0, "p25": 1.0, "p75": 3.0, "p90": 4.0, "n": 5},
+        commission_open=0.5, commission_close=0.5,
+        provenance={"split": "odd-months", "from": "2027-01-04", "to": "2027-06-30"},
+        stress={"var": "dd_high", "beta": 0.1, "gamma": 0.05, "n": 9})
+    path = tmp_path / "cal" / "fill_calibration.json"
+    fillcal.save_calibration(cal, path)
+    monkeypatch.setattr(fillcal, "FILL_CALIBRATION_PATH", path)
+    return fillcal.load_calibration(path)
+
+
+def test_replay_prices_with_the_calibration_on_disk(store, tmp_path, monkeypatch):
+    from spx_trade_desk.sim import fillcal
+    plain = _run(store, tmp_path, start=MON, end=TUE)
+    cal = _calibration_on_disk(tmp_path, monkeypatch)
+    seen = []
+    real = fillcal.model_source
+
+    def spy(bars, tables, cal=None, **kw):
+        src = real(bars, tables, cal, **kw)
+        seen.append(src)
+        return src
+    monkeypatch.setattr(fillcal, "model_source", spy)        # serial: the same process
+    res = _run(store, tmp_path, start=MON, end=TUE)
+    info = res.meta["calibration"]
+    assert info["stress_beta"] == 0.1 and info["stress_gamma"] == 0.05
+    assert len(seen) == 2                                     # one model source per day
+    for src in seen:                                          # the one path fillcal prices with
+        assert np.array_equal(src.skew.level, cal.skew.level)
+        assert np.array_equal(src.skew.slope, cal.skew.slope)
+        assert src.stress_beta == 0.1 and src.stress_gamma == 0.05
+        assert src.stress_var == "dd_high" and src.c_table is None
+    a, b = _row(plain, MON), _row(res, MON)
+    assert a["traded"] and b["traded"]
+    assert (a["fill_credit"], a["short"]) != (b["fill_credit"], b["short"])   # it priced
+    # the calibration crosses into spawned workers (pickled in the payload): same days
+    monkeypatch.setattr(fillcal, "model_source", real)
+    monkeypatch.setattr(replay, "CHUNK_DAYS", 1)
+    parallel = _run(store, tmp_path, cfg=_cfg(n_workers=2), start=MON, end=TUE)
+    pd.testing.assert_frame_equal(res.days, parallel.days)
 
 
 def test_cli_run_writes_outputs(store, tmp_path, capsys):

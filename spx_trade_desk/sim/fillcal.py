@@ -15,8 +15,9 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
   from the session's running high in daily sigmas); gamma is a drawdown-dependent skew slope
   (positive: after a selloff the short's IV rises relative to the deeper long's, the wing
   flattening a level term cannot produce). ``scipy.optimize.least_squares`` fits
-  (level[0..6], slope[0..6], beta, gamma) from zeros, ``loss="soft_l1"``, ``f_scale = F_SCALE``
-  (robust to bad prints), on two kinds of residuals, both weighted 1:
+  (level[0..6], slope[0..6], beta, gamma) from zeros, soft_l1 with ``f_scale = F_SCALE`` on
+  the data rows only (robust to bad prints; ``_soft_l1_rows`` with a linear loss, so the
+  ridge rows stay quadratic), on two kinds of residuals, both weighted 1:
 
   - entries: ``log(model spread mid / real credit)`` per put-spread entry (0DTE, deduped on
     ``(entry_ts, right, k_short, k_long)`` because a try that exits in pieces repeats its
@@ -91,8 +92,8 @@ STRESS_VAR = "dd_high"            # historical_source.STRESS_VARS; chosen on the
 SKEW_LAMBDA = 20.0                # ridge lambda of every tau bucket's level and slope
 BETA_LAMBDA = 1.0                 # ridge lambda of the stress beta
 GAMMA_LAMBDA = 1.0                # ridge lambda of the stress skew slope gamma
-LOSS = "soft_l1"                  # least_squares loss: robust to bad prints
-F_SCALE = 0.1                     # its soft margin, in log price
+LOSS = "soft_l1"                  # robust loss of the data rows (the ridge rows stay quadratic)
+F_SCALE = 0.1                     # its soft margin, in log IV (the residuals' units)
 MID_FLOOR = 1e-4                  # model spread mid floor inside the log residual
 SENSITIVITY_FLOOR = 0.5           # floor of d log(mid) / d log IV, the residual's IV-unit divisor
 SENSITIVITY_STEP = 1e-4           # log-IV step of its central difference
@@ -144,6 +145,21 @@ def _quantiles(x: Sequence[float]) -> dict:
 
 def _median(x: Sequence[float]) -> float:
     return float(np.median(x)) if len(x) else math.nan
+
+
+def model_source(bars, tables: "PricingTables", cal: Optional[FillCalibration] = None,
+                 ema_min: int = 0, bar_seconds: int = 60):
+    """The ``HistoricalModelSource`` of one day priced with ``cal``'s skew correction and
+    stress term (beta, gamma, var; None: no correction, no stress). The one construction
+    path: ``Days.source`` (fit, validation) and replay's day source both call it."""
+    from spx_trade_desk.sim.historical_source import HistoricalModelSource
+    if cal is None:
+        return HistoricalModelSource(bars, tables, bar_seconds=bar_seconds,
+                                     stress_var=STRESS_VAR, vix1d_ema_min=ema_min)
+    return HistoricalModelSource(bars, tables, skew=cal.skew, bar_seconds=bar_seconds,
+                                 stress_beta=float(cal.stress["beta"]),
+                                 stress_gamma=float(cal.stress["gamma"]),
+                                 stress_var=str(cal.stress["var"]), vix1d_ema_min=ema_min)
 
 
 class Days:
@@ -206,16 +222,9 @@ class Days:
     def source(self, day: date, cal: Optional["FillCalibration"] = None, ema_min: int = 0):
         """The day's ``HistoricalModelSource`` priced with ``cal``'s skew correction and
         stress term (None: no correction, no stress), cached per (day, cal, ema_min)."""
-        from spx_trade_desk.sim.historical_source import HistoricalModelSource
         key = (day, id(cal), int(ema_min))
         if key not in self._sources:
-            skew = None if cal is None else cal.skew
-            beta = 0.0 if cal is None else float(cal.stress["beta"])
-            gamma = 0.0 if cal is None else float(cal.stress.get("gamma", 0.0))
-            var = STRESS_VAR if cal is None else str(cal.stress["var"])
-            src = HistoricalModelSource(self.bars(day), self.tables(day), skew=skew,
-                                        stress_beta=beta, stress_var=var,
-                                        vix1d_ema_min=ema_min, stress_gamma=gamma)
+            src = model_source(self.bars(day), self.tables(day), cal, ema_min=ema_min)
             self._sources[key] = (cal, src)          # holding cal keeps its id unique
         return self._sources[key][1]
 
@@ -281,10 +290,21 @@ def locate_exit(days: Days, r) -> tuple:
     return None, t
 
 
-def _robust_cost(r: np.ndarray) -> float:
-    """The ``least_squares`` cost of residuals ``r`` under ``LOSS`` / ``F_SCALE``."""
-    u = (np.asarray(r, dtype=float) / F_SCALE) ** 2
-    return float(0.5 * F_SCALE ** 2 * np.sum(2.0 * (np.sqrt(1.0 + u) - 1.0)))
+def _soft_l1_rows(r: np.ndarray) -> np.ndarray:
+    """Data rows transformed so that their plain sum of squares is soft_l1's cost:
+    t = f sign(r) sqrt(2 (sqrt(1 + (r/f)^2) - 1)), written as r sqrt(2 / (sqrt(1 + u) + 1))
+    with u = (r/f)^2 (smooth through 0). The fit runs ``least_squares`` with a linear loss
+    on [t, ridge rows], so the robust loss never reaches the ridge rows."""
+    r = np.asarray(r, dtype=float)
+    u = (r / F_SCALE) ** 2
+    return r * np.sqrt(2.0 / (np.sqrt(1.0 + u) + 1.0))
+
+
+def _robust_cost(rows: np.ndarray) -> float:
+    """The fit's cost of its residual vector (soft_l1-transformed data rows, then the
+    quadratic ridge rows): half the sum of squares, as ``least_squares`` reports it."""
+    rows = np.asarray(rows, dtype=float)
+    return float(0.5 * rows @ rows)
 
 
 def _median_or_none(x) -> Optional[float]:
@@ -323,6 +343,11 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     from spx_trade_desk.sim.pricing_tables import N_TAU, TAU_CENTERS, tau_bucket
 
     _check_holdout(holdout)
+    for name, v in (("stress_beta", stress_beta), ("stress_gamma", stress_gamma)):
+        if v is not None and not math.isfinite(float(v)):
+            raise ValueError(f"{name} must be finite, got {v!r}")
+    if stress_beta is not None and float(stress_beta) < 0.0:
+        raise ValueError(f"stress_beta must be >= 0, got {stress_beta!r}")
     days = Days(history_root, tables)
     df = fills.copy()
     df["entry_ts"] = pd.to_datetime(df["entry_ts"])
@@ -437,7 +462,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         return price_resid(p) / sens
 
     def resid(p: np.ndarray) -> np.ndarray:
-        return np.concatenate([data_resid(p), prior_w * p])
+        return np.concatenate([_soft_l1_rows(data_resid(p)), prior_w * p])
 
     p0 = np.zeros(2 * N_TAU + int(fit_beta) + int(fit_gamma))
     r0 = resid(p0)
@@ -447,8 +472,8 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
             lo[i_beta] = 0.0
         # dogbox: trf would move the on-bound start (beta = 0) to 1e-10 and seed its trust
         # radius from that norm, so its first steps are too small to beat ftol
-        res = least_squares(resid, p0, bounds=(lo, np.full(p0.shape, np.inf)), loss=LOSS,
-                            f_scale=F_SCALE, method="dogbox")
+        res = least_squares(resid, p0, bounds=(lo, np.full(p0.shape, np.inf)),
+                            loss="linear", method="dogbox")
         p_hat, nfev, status = res.x, int(res.nfev), int(res.status)
     else:
         p_hat, nfev, status = p0, 0, 0
@@ -458,7 +483,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     r1 = resid(p_hat)
     skew = SkewCorrection(tau_centers=centers, level=np.array(level, dtype=float),
                           slope=np.array(slope, dtype=float))
-    d0, d1 = r0[:n], r1[:n]
+    d0, d1 = data_resid(p0), data_resid(p_hat)
     q0, q1 = price_resid(p0), price_resid(p_hat)
 
     # --- commissions per contract per leg
@@ -479,8 +504,9 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "skipped": int(sum(skipped.values())),
         "skipped_by_reason": dict(sorted(skipped.items())),
         "fit_days": len(set(used_days)),
-        "fit": "joint per-leg skew (level + slope x clip(z) per tau bucket) and stress beta: "
-               f"least_squares, loss {LOSS}, f_scale {F_SCALE}, on entries and stop exits",
+        "fit": "joint per-leg skew (level + slope x clip(z) per tau bucket), stress beta and "
+               "stress skew slope gamma: least_squares on entries and stop exits, log-IV "
+               f"residuals, {LOSS} (f_scale {F_SCALE}) on the data rows, quadratic ridge",
         "skew_level": _plain(list(skew.level)),
         "skew_slope": _plain(list(skew.slope)),
         "skew_z_clip": [skew.z_lo, skew.z_hi],
