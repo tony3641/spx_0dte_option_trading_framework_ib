@@ -14,9 +14,10 @@ import numpy as np
 from spx_trade_desk.market.hours import ET
 from spx_trade_desk.sim import library as sim_library
 from spx_trade_desk.sim.calibrate import CalibratedModel, calibrate
-from spx_trade_desk.sim.config import SimRunConfig, sweep_cells
+from spx_trade_desk.sim.config import BAR_SECONDS, SimRunConfig, sweep_cells
 from spx_trade_desk.sim.data import BarSeries, load_bars
 from spx_trade_desk.sim.parallel import chunk_payloads, compute_chunk, resolve_workers, spawn_pool
+from spx_trade_desk.sim.price_source import ZModelSource
 from spx_trade_desk.sim.pricing import build_ladder
 from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.sim.risk import build_cell_payload, spot_fan_quantiles
@@ -188,7 +189,8 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
         run_warnings.append("pricing: ATM anchor = GARCH level (no VIX1D prior close)")
     cells = sweep_cells(cfg)
     n_chunks = (cfg.n_paths + cfg.chunk_size - 1) // cfg.chunk_size
-    payloads = chunk_payloads(cfg, model, strat, children, ladder, pricer, cells,
+    source = ZModelSource(pricer, cfg.steps_per_day(), BAR_SECONDS[cfg.bar_size])
+    payloads = chunk_payloads(cfg, model, strat, children, ladder, source, cells,
                               n_chunks, spot0)
     workers = resolve_workers(cfg, len(payloads))
 

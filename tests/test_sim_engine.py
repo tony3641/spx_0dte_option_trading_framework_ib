@@ -6,6 +6,7 @@ from spx_trade_desk.sim.calibrate import CalibratedModel, GarchParams, calibrate
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.sim.engine import EntryState, extract_conditions, run_entry, window_minutes
 from spx_trade_desk.sim.paths import SimPaths
+from spx_trade_desk.sim.price_source import ZModelSource
 from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.sim.pricing_tables import load_cold
 from spx_trade_desk.strategy.models import Condition, ExitRules, StopLoss, Strategy, TakeProfit
@@ -264,11 +265,11 @@ def test_run_cell_end_to_end_small():
             assert r.mtm is not None and np.isnan(r.mtm[: r.entry_minute]).all()
 
 
-def test_explicit_pricer_matches_lazy_build():
+def test_explicit_source_matches_lazy_build():
     model, cfg = _model(), SimRunConfig(strategy_name="T", bar_size="1m")
     es_lazy = run_entry(model, cfg, _strategy(), _paths(), _ladder())
     es_explicit = run_entry(model, cfg, _strategy(), _paths(), _ladder(),
-                            pricer=build_pricing_model(model, cfg))
+                            source=ZModelSource(build_pricing_model(model, cfg), 390, 60))
     assert es_lazy.entered.any()
     assert np.array_equal(es_lazy.entered, es_explicit.entered)
     assert np.array_equal(es_lazy.fill_credit, es_explicit.fill_credit)
@@ -280,7 +281,8 @@ def test_entry_delta_and_price_share_one_sigma():
     model, cfg = _model(), SimRunConfig(strategy_name="T", bar_size="1m")
     paths, ladder = _paths(), _ladder()
     pricer = build_pricing_model(model, cfg)
-    es = run_entry(model, cfg, _strategy(), paths, ladder, pricer=pricer)
+    es = run_entry(model, cfg, _strategy(), paths, ladder,
+                   source=ZModelSource(pricer, 390, 60))
     for p in np.nonzero(es.entered)[0][:5]:
         t, spot = int(es.entry_minute[p]), float(paths.spots[p, es.entry_minute[p]])
         T = (389 - t) * bar_year_frac(60)

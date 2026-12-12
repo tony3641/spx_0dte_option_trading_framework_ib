@@ -195,9 +195,10 @@ def test_compute_chunk_is_deterministic():
     from spx_trade_desk.strategy.models import Strategy
     strat = jobs._STRATEGY_CACHE["T"]
     ladder = jobs.build_ladder(SPOT0, cfg.ladder_range_pct)
-    pricer = jobs.build_pricing_model(model, cfg)
+    source = jobs.ZModelSource(jobs.build_pricing_model(model, cfg), cfg.steps_per_day(),
+                               jobs.BAR_SECONDS[cfg.bar_size])
     cell = {"sl_multiplier": None, "k": None}
-    a = parallel.compute_chunk((cfg, model, strat, [], ladder, pricer, cell, 0, 0, 20, SPOT0))
-    b = parallel.compute_chunk((cfg, model, strat, [], ladder, pricer, cell, 0, 0, 20, SPOT0))
+    a = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0))
+    b = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0))
     assert [t.pnl for t in a["trials"]] == [t.pnl for t in b["trials"]]
     assert (a["spots"] == b["spots"]).all()

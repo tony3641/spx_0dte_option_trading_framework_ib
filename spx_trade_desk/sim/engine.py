@@ -1,6 +1,7 @@
 """Strategy simulation over synthetic paths: entry scan, exit scans, family re-entry.
 
-Pricing is computed per minute inside the loops (no path x step x strike tensors).
+Pricing is computed per minute inside the loops (no path x step x strike tensors), always
+through a ``PriceSource`` (``price_source.py``; ``None`` = the run's z-model).
 Candidate masking/ranking mirrors strategy_engine.generate_candidates: conditions on
 credit MID, best-first by mid; the FILL is the spec's combo rule (never better than
 the natural, tick-floored). Entry window defaults and unset-bound semantics match
@@ -13,8 +14,9 @@ import numpy as np
 
 from spx_trade_desk.sim.calibrate import CalibratedModel
 from spx_trade_desk.sim.config import SimRunConfig
-from spx_trade_desk.sim.pricing import bar_year_frac, bsm_put, bsm_put_delta, combo_fill_credit
-from spx_trade_desk.sim.pricing_model import PricingModel, build_pricing_model
+from spx_trade_desk.sim.price_source import PriceSource, ZModelSource
+from spx_trade_desk.sim.pricing import combo_fill_credit
+from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.strategy.models import Condition, Strategy
 
 RTH_START_MIN = 570          # 09:30
@@ -129,22 +131,23 @@ def _qty_for(budget, margin: np.ndarray) -> np.ndarray:
     return np.maximum(np.floor(float(budget) / np.maximum(margin, 1.0)), 0).astype(np.int32)
 
 
-def _ensure_pricer(model: CalibratedModel, cfg: SimRunConfig,
-                   pricer: Optional[PricingModel]) -> PricingModel:
-    return pricer if pricer is not None else build_pricing_model(model, cfg)
+def _ensure_source(model: CalibratedModel, cfg: SimRunConfig, source: Optional[PriceSource],
+                   steps: int) -> PriceSource:
+    if source is not None:
+        return source
+    return ZModelSource(build_pricing_model(model, cfg), steps, BAR_SECONDS_GET(cfg))
 
 
 def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               paths, ladder: np.ndarray, per_path_start=None, k: Optional[float] = None,
-              pricer: Optional[PricingModel] = None) -> EntryState:
+              source: Optional[PriceSource] = None) -> EntryState:
     n, steps = paths.spots.shape
-    pricer = _ensure_pricer(model, cfg, pricer)
+    source = _ensure_source(model, cfg, source, steps)
     bar_secs = BAR_SECONDS_GET(cfg)
     w0, w1 = window_minutes(strategy, steps, bar_secs)
     starts = np.broadcast_to(
         np.asarray(per_path_start if per_path_start is not None else 0, dtype=int), (n,)).copy()
     cond = extract_conditions(strategy)
-    T_left = np.arange(steps - 1, -1, -1) * bar_year_frac(bar_secs)   # years to expiry after bar t
     step = float(ladder[1] - ladder[0]) if len(ladder) > 1 else 5.0
 
     entered = np.zeros(n, dtype=bool)
@@ -173,10 +176,8 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         w_pts = float(cfg.width_points)
         l_idx = np.clip(s_idx - int(round(w_pts / step)), 0, len(ladder) - 1)
         ok = active & (s_idx > l_idx)
-        m = np.log(ladder / s_entry[:, None])                      # (n, M) log-moneyness
-        iv_t = pricer.iv_sim(m, t, paths.sigmas[:, t:t + 1])
-        put = bsm_put(paths.spots[:, t:t + 1], ladder[None, :], T_left[t], pricer.rate, iv_t)
-        hs = pricer.half_spread(put, t)
+        q_t = source.quote(t, paths.spots[:, t:t + 1], ladder, paths.sigmas[:, t:t + 1])
+        put, hs = q_t.mid, q_t.half_spread
         rows = np.arange(n)
         cm = put[rows, s_idx] - put[rows, l_idx]              # mid
         cc = (put[rows, s_idx] - hs[rows, s_idx]) - (put[rows, l_idx] + hs[rows, l_idx])
@@ -202,13 +203,10 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         todo = (~entered) & (starts <= t)
         if not todo.any():
             continue
-        m = np.log(ladder / paths.spots[:, t:t + 1])               # (n, M) log-moneyness
-        iv_t = pricer.iv_sim(m, t, paths.sigmas[:, t:t + 1])
-        put = bsm_put(paths.spots[:, t:t + 1], ladder[None, :], T_left[t], pricer.rate, iv_t)
-        hs = pricer.half_spread(put, t)
+        q_t = source.quote(t, paths.spots[:, t:t + 1], ladder, paths.sigmas[:, t:t + 1])
+        put, hs = q_t.mid, q_t.half_spread
         bid, ask = put - hs, put + hs
-        delta = bsm_put_delta(paths.spots[:, t:t + 1], ladder[None, :], T_left[t], pricer.rate, iv_t)
-        adelta = np.abs(delta)
+        adelta = np.abs(q_t.delta)
         short_ok = (adelta >= cond["dmin"]) & (adelta <= cond["dmax"])
         if cond["vix"] is not None:
             v = vix_map(model, paths.sigmas[:, t])
@@ -287,10 +285,9 @@ class TrialResult:
 def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               paths, ladder: np.ndarray, entry: EntryState,
               sl_multiplier: Optional[float] = None,
-              pricer: Optional[PricingModel] = None) -> List[TrialResult]:
+              source: Optional[PriceSource] = None) -> List[TrialResult]:
     n, steps = paths.spots.shape
-    pricer = _ensure_pricer(model, cfg, pricer)
-    bar_secs = BAR_SECONDS_GET(cfg)
+    source = _ensure_source(model, cfg, source, steps)
     if sl_multiplier is None:
         sl = strategy.exit_rules.stop_loss
         mult = float(sl.multiplier) if sl is not None else float("inf")
@@ -317,10 +314,7 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         exit_t, exit_reason, exit_debit = -1, "expired", 0.0
         active = True
         for t in range(t0, steps):
-            T = (steps - 1 - t) * bar_year_frac(bar_secs)
-            m = np.log(ladder / paths.spots[p, t])
-            iv_t = pricer.iv_sim(m, t, paths.sigmas[p, t])
-            put = bsm_put(paths.spots[p, t], ladder, T, pricer.rate, iv_t)
+            put = source.mark(t, paths.spots[p, t], ladder, paths.sigmas[p, t])
             mark = float(put[si] - put[li])                    # mid mark of the spread
             mtm[t] = (fc - mark) * qty * 100.0
             if t == t0:
@@ -351,10 +345,11 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
 def run_cell(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
              paths, ladder: np.ndarray, sl_multiplier: Optional[float] = None,
              k: Optional[float] = None,
-             pricer: Optional[PricingModel] = None) -> List[TrialResult]:
-    entry = run_entry(model, cfg, strategy, paths, ladder, k=k, pricer=pricer)
+             source: Optional[PriceSource] = None) -> List[TrialResult]:
+    source = _ensure_source(model, cfg, source, paths.spots.shape[1])
+    entry = run_entry(model, cfg, strategy, paths, ladder, k=k, source=source)
     return run_exits(model, cfg, strategy, paths, ladder, entry,
-                     sl_multiplier=sl_multiplier, pricer=pricer)
+                     sl_multiplier=sl_multiplier, source=source)
 
 
 def _parse_hhmm_to_bar(hm: str, bar_seconds: int) -> int:
@@ -414,10 +409,11 @@ def trigger_minutes(parent_results: List[TrialResult], child: Strategy,
 
 def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
                children: List[Strategy], paths, ladder: np.ndarray,
-               pricer: Optional[PricingModel] = None):
+               source: Optional[PriceSource] = None):
     """Root cell (its own stop multiplier — SL/k sweeps are rejected in family mode);
     children re-enter per their own triggers/rules."""
-    root_results = run_cell(model, cfg, root, paths, ladder, pricer=pricer)
+    source = _ensure_source(model, cfg, source, paths.spots.shape[1])
+    root_results = run_cell(model, cfg, root, paths, ladder, source=source)
     results = {root.name: root_results}
     total = np.array([r.pnl for r in root_results])
     bar_secs = BAR_SECONDS_GET(cfg)
@@ -429,8 +425,8 @@ def run_family(model: CalibratedModel, cfg: SimRunConfig, root: Strategy,
         starts_c = np.where(eligible, starts, paths.spots.shape[1])   # never-eligible -> out of range
         child_results = run_exits(
             model, cfg, child, paths, ladder,
-            run_entry(model, cfg, child, paths, ladder, per_path_start=starts_c, pricer=pricer),
-            sl_multiplier=None, pricer=pricer)                  # child keeps its own stop
+            run_entry(model, cfg, child, paths, ladder, per_path_start=starts_c, source=source),
+            sl_multiplier=None, source=source)                  # child keeps its own stop
         results[child.name] = child_results
         total = total + np.array([r.pnl if r.entered else 0.0 for r in child_results])
     return results, total
