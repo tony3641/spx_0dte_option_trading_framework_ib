@@ -33,7 +33,9 @@ from spx_trade_desk.ib.connection import (
 )
 from spx_trade_desk.ib.line_budget import split_lines
 from spx_trade_desk.market.chain_fetcher import fetch_option_chain, get_chain_params
-from spx_trade_desk.market.chain_recorder import ChainRecorder, record_interval, session_close
+from spx_trade_desk.market.chain_recorder import (
+    RECORD_START, ChainRecorder, record_interval, session_close,
+)
 from spx_trade_desk.market import record_settings
 from spx_trade_desk.market.hours import ET, now_et, nyse_sessions
 from spx_trade_desk.resources import CHAIN_LIBRARY_DIR
@@ -42,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 HEARTBEAT_STALE_S = 180.0
 IDLE_CHECK_S = 60
+TAKEOVER_GRACE_S = 60       # the standalone's first heartbeat check waits this long: a recorder
+                            # started by the same 09:20 trigger gets to claim the heartbeat first
 STEP_S = 5
 MAX_FAILURES = 5
 
@@ -63,14 +67,17 @@ async def _sweep(ib, state):
 async def capture_session(ib, state, recorder: ChainRecorder, dashboard_heartbeat: Optional[Path],
                           *, clock=now_et, epoch=time.time, mono=time.monotonic,
                           sleep=asyncio.sleep, fetch=_sweep,
-                          on_tick: Optional[Callable[[], None]] = None) -> int:
+                          on_data: Optional[Callable[[], None]] = None,
+                          pre_window_tick: Optional[Callable[[], None]] = None) -> int:
     """Capture until the session close; return the number of records written.
 
     A failed or empty sweep is not repeated before the recorder's interval has passed;
-    MAX_FAILURES failures in a row end the session. Idling while the dashboard is alive
+    MAX_FAILURES failures in a row end the session early. Idling while the dashboard is alive
     resets the failure count. ``dashboard_heartbeat=None`` defers to nobody (the
-    separate-login capture is the dashboard's recorder); ``on_tick`` runs on every step that
-    is not idle (the separate-login capture touches the dashboard heartbeat with it).
+    separate-login capture is the dashboard's recorder). ``on_data`` runs after each sweep
+    that returned contracts, and ``pre_window_tick`` on each step before 09:31 ET: the
+    separate-login capture keeps the dashboard heartbeat fresh with them, so it goes stale
+    when the login stops delivering data.
     """
     written = 0
     failures = 0
@@ -83,13 +90,15 @@ async def capture_session(ib, state, recorder: ChainRecorder, dashboard_heartbea
             failures = 0
             await sleep(IDLE_CHECK_S)
             continue
-        if on_tick is not None:
-            on_tick()
+        if pre_window_tick is not None and t.time() < RECORD_START:
+            pre_window_tick()
         if recorder.due(t) and mono() >= next_sweep_mono:
             try:
                 await update_spx_es_prices(state)
                 if (state.spx_price or 0) > 0:
                     opts = await fetch(ib, state)
+                    if opts and on_data is not None:
+                        on_data()
                     if state.quote_book.expiry != state.expiration:
                         state.quote_book.reset(state.expiration)
                     state.quote_book.update(opts, "poll", mono())
@@ -121,13 +130,19 @@ def rebuild_pricing_library() -> None:
 
 
 async def wait_for_turn(heartbeat: Path, *, clock=now_et, epoch=time.time,
-                        sleep=asyncio.sleep) -> bool:
+                        sleep=asyncio.sleep, grace_s: float = TAKEOVER_GRACE_S) -> bool:
     """Idle while ``heartbeat`` is fresh. True once it is stale (this process records), False
-    when the session closed first (the other recorder covered the day)."""
+    when the session closed first (the other recorder covered the day). The first check
+    waits ``grace_s``, so a recorder started at the same moment claims the heartbeat first."""
+    first = True
     while True:
         t = clock()
         if t.time() >= session_close(t.date()):
             return False
+        if first and grace_s > 0:
+            first = False
+            await sleep(grace_s)
+            continue
         if not heartbeat_fresh(heartbeat, epoch()):
             return True
         await sleep(IDLE_CHECK_S)
@@ -160,8 +175,8 @@ def _make_client() -> IBClient:
 
 async def _record_session(ib, state, recorder: ChainRecorder, defer_to: Optional[Path], *,
                           clock=now_et, epoch=time.time, mono=time.monotonic,
-                          sleep=asyncio.sleep,
-                          on_tick: Optional[Callable[[], None]] = None) -> Optional[int]:
+                          sleep=asyncio.sleep, on_data: Optional[Callable[[], None]] = None,
+                          pre_window_tick: Optional[Callable[[], None]] = None) -> Optional[int]:
     """Subscribe and capture today's 0DTE chain; None when there is no 0DTE expiry today."""
     await setup_spx_subscription(ib, state)
     await setup_vix_subscription(ib, state)
@@ -175,22 +190,29 @@ async def _record_session(ib, state, recorder: ChainRecorder, defer_to: Optional
     await sleep(2)
     await update_spx_es_prices(state)
     n = await capture_session(ib, state, recorder, defer_to, clock=clock, epoch=epoch,
-                              mono=mono, sleep=sleep, on_tick=on_tick)
+                              mono=mono, sleep=sleep, on_data=on_data,
+                              pre_window_tick=pre_window_tick)
     logger.info(f"Session over: {n} records written to {recorder.root}")
     return n
 
 
 async def run_capture_day(*, host: str, port: int, client_id: int, recorder: ChainRecorder,
                           defer_to: Optional[Path] = None,
-                          on_tick: Optional[Callable[[], None]] = None,
-                          after_close_if_deferred: bool = True, make_client=None,
+                          on_data: Optional[Callable[[], None]] = None,
+                          pre_window_tick: Optional[Callable[[], None]] = None,
+                          after_close_if_deferred: bool = True,
+                          after_close_on_early_stop: bool = True, make_client=None,
                           connect=connect_ib, clock=now_et, epoch=time.time,
                           mono=time.monotonic, sleep=asyncio.sleep) -> Optional[int]:
     """One trading day on one IB connection; returns the records written.
 
     With ``defer_to`` the heartbeat is checked *before* connecting: while it is fresh nothing
     connects. If it stays fresh until the close, the after-close step still runs (connecting
-    then) unless ``after_close_if_deferred`` is False, in which case nothing connects at all.
+    then) unless ``after_close_if_deferred`` is False, in which case nothing connects at all;
+    with that flag False the after-close step is also skipped when this process connected but
+    wrote nothing (the other recorder covered the day and runs it). With
+    ``after_close_on_early_stop`` False a capture that ends before the close (repeated sweep
+    failures) returns at once without the after-close step, so the caller can reconnect.
     Returns None when nothing was captured: no session today, the other recorder covered it,
     or no 0DTE expiry. Connection errors propagate.
     """
@@ -211,9 +233,17 @@ async def run_capture_day(*, host: str, port: int, client_id: int, recorder: Cha
         n = None
         if turn:
             n = await _record_session(ib, state, recorder, defer_to, clock=clock, epoch=epoch,
-                                      mono=mono, sleep=sleep, on_tick=on_tick)
+                                      mono=mono, sleep=sleep, on_data=on_data,
+                                      pre_window_tick=pre_window_tick)
             if n is None:
                 return None
+            if not after_close_on_early_stop and clock().time() < session_close(today):
+                logger.warning(f"Capture stopped early after {n} records; not running the "
+                               f"after-close step yet")
+                return n
+            if n == 0 and not after_close_if_deferred:
+                logger.info("Nothing recorded here today; the dashboard runs the after-close step")
+                return n
         await after_close(ib, today, clock=clock, sleep=sleep)
         return n
     finally:
@@ -242,7 +272,14 @@ class InProcessCapture:
     Owned like the Discord bot: its task is not in ``state.background_tasks``, so a reconnect
     of the dashboard's main client never cancels it. ``restart`` (lifespan and the settings
     endpoint) stops any running task and starts one only when recording is on and the mode is
-    ``separate``; ``stop`` cancels it on shutdown. A failed connect is retried after RETRY_S;
+    ``separate``; ``stop`` cancels it on shutdown.
+
+    Heartbeat: it claims the dashboard heartbeat when a day starts and on every connect
+    attempt, keeps it fresh before 09:31 while connected, and after that touches it only after
+    a sweep that returned data. A login that delivers nothing for HEARTBEAT_STALE_S lets a
+    scheduled standalone capture take over.
+
+    A failed connect, or a capture that stops before the close, is retried after RETRY_S;
     after a day (or outside a session) it sleeps until 09:20 ET of the next day.
     """
 
@@ -290,6 +327,10 @@ class InProcessCapture:
         self.ib = _make_client()
         return self.ib
 
+    def _keepalive(self) -> None:
+        if self.ib is not None and getattr(self.ib, "connected", False):
+            self.recorder.touch_heartbeat()
+
     def _next_start(self, t: datetime) -> datetime:
         d = t.date()
         start = datetime.combine(d, record_settings.CAPTURE_START_ET, tzinfo=ET)
@@ -303,10 +344,12 @@ class InProcessCapture:
             d = t.date()
             start = datetime.combine(d, record_settings.CAPTURE_START_ET, tzinfo=ET)
             if nyse_sessions(d, d) and start <= t and t.time() < session_close(d):
+                self.recorder.touch_heartbeat()          # claim the day before connecting
                 try:
                     await self._run_day(
                         host=host, port=port, client_id=client_id, recorder=self.recorder,
-                        defer_to=None, on_tick=self.recorder.touch_heartbeat,
+                        defer_to=None, on_data=self.recorder.touch_heartbeat,
+                        pre_window_tick=self._keepalive, after_close_on_early_stop=False,
                         make_client=self._make_client)
                 except Exception as e:
                     logger.warning(f"Chain capture on {host}:{port} failed: {e}; "
@@ -316,6 +359,11 @@ class InProcessCapture:
                 finally:
                     self.ib = None
                 t = self._clock()
+                if t.time() < session_close(d):        # stopped early: reconnect, same day
+                    logger.warning(f"Chain capture on {host}:{port} stopped before the close; "
+                                   f"reconnecting in {self.RETRY_S:.0f}s")
+                    await self._sleep(self.RETRY_S)
+                    continue
             nxt = self._next_start(t)
             await self._sleep(max(0.0, nxt.timestamp() - t.timestamp()))
 

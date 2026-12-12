@@ -419,15 +419,15 @@ async def test_separate_capture_defers_to_nobody_and_keeps_the_heartbeat_fresh(t
     rec = ChainRecorder(tmp_path, source="separate", heartbeat=hb)
     ticks = []
 
-    def on_tick():
+    def on_data():
         ticks.append(clock.t)
         rec.touch_heartbeat()
 
     n = await cap.capture_session(None, _state(app_state), rec, None, clock=clock.now,
                                   epoch=clock.epoch, mono=clock.mono, sleep=clock.sleep,
-                                  fetch=_fetch, on_tick=on_tick)
+                                  fetch=_fetch, on_data=on_data)
     assert n == 3 and {r["source"] for r in _records(tmp_path)} == {"separate"}
-    assert ticks and hb.exists()
+    assert len(ticks) == 3 and hb.exists()
     assert not (tmp_path / ".heartbeat-separate").exists()
 
 
@@ -463,3 +463,111 @@ async def test_main_uses_the_recorder_endpoint_and_the_capture_client_id(monkeyp
     assert seen["recorder"].source == "standalone"
     assert seen["defer_to"].name == ".heartbeat-dashboard"
     assert seen["after_close_if_deferred"] is refresh_if_deferred
+
+
+# ---- fix round 1: heartbeat claim, data-only touches, early-stop reconnect ---------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price,fetched", [(0.0, [OptionData(7700.0, "P", bid=1.0)]),
+                                           (7700.0, [])])
+async def test_on_data_never_fires_without_data(tmp_path, app_state, price, fetched):
+    """No SPX price on the login, or sweeps that return nothing: no liveness touch."""
+    clock = FakeClock(datetime(2026, 10, 5, 15, 50, tzinfo=ET))
+    st = _state(app_state)
+    st.spx_price = price
+    touched = []
+
+    async def fetch(*a, **k):
+        return list(fetched)
+
+    await cap.capture_session(None, st, ChainRecorder(tmp_path, "separate"), None,
+                              clock=clock.now, epoch=clock.epoch, mono=clock.mono,
+                              sleep=clock.sleep, fetch=fetch, on_data=lambda: touched.append(1))
+    assert touched == []
+
+
+@pytest.mark.asyncio
+async def test_pre_window_tick_runs_only_before_0931(tmp_path, app_state):
+    clock = FakeClock(datetime(2026, 10, 5, 9, 29, tzinfo=ET))
+    ticks = []
+
+    async def sleep(s):
+        await clock.sleep(s)
+        if clock.t >= datetime(2026, 10, 5, 9, 40, tzinfo=ET):
+            clock.t = datetime(2026, 10, 5, 16, 0, tzinfo=ET)        # end the session
+
+    await cap.capture_session(None, _state(app_state), ChainRecorder(tmp_path, "separate"),
+                              None, clock=clock.now, epoch=clock.epoch, mono=clock.mono,
+                              sleep=sleep, fetch=_fetch,
+                              pre_window_tick=lambda: ticks.append(clock.t))
+    assert ticks and all(t.time() < datetime(2026, 10, 5, 9, 31).time() for t in ticks)
+
+
+@pytest.mark.asyncio
+async def test_standalone_waits_a_grace_so_a_claim_at_0920_wins(tmp_path):
+    """Both start at 09:20:00 with a stale heartbeat; the in-process claim lands a second
+    later. The standalone (separate mode) never connects."""
+    clock = FakeClock(datetime(2026, 10, 5, 9, 20, tzinfo=ET))
+    hb = tmp_path / ".heartbeat-dashboard"
+    hb.touch()
+    os.utime(hb, (clock.epoch() - 86_400, clock.epoch() - 86_400))     # yesterday's close
+    checks = []
+
+    async def sleep(s):
+        checks.append((clock.t, s))
+        await clock.sleep(s)
+        if clock.t <= datetime(2026, 10, 5, 9, 21, tzinfo=ET):        # the claim lands
+            _fresh_forever(hb, clock)
+
+    connect = FakeConnect(clock)
+    out = await cap.run_capture_day(
+        host="10.1.2.3", port=4102, client_id=97, recorder=ChainRecorder(tmp_path, "standalone"),
+        defer_to=hb, after_close_if_deferred=False, make_client=FakeIB, connect=connect,
+        clock=clock.now, epoch=clock.epoch, mono=clock.mono, sleep=sleep)
+    assert out is None and connect.calls == []
+    assert checks[0] == (datetime(2026, 10, 5, 9, 20, tzinfo=ET), cap.TAKEOVER_GRACE_S)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred_flag,runs", [(False, False), (True, True)])
+async def test_standalone_that_wrote_nothing_skips_the_after_close_step_in_separate_mode(
+        tmp_path, monkeypatch, deferred_flag, runs):
+    clock = FakeClock(datetime(2026, 10, 5, 9, 20, tzinfo=ET))
+    steps = []
+
+    async def record_session(*a, **k):
+        clock.t = datetime(2026, 10, 5, 16, 0, tzinfo=ET)           # idled all day
+        return 0
+    monkeypatch.setattr(cap, "_record_session", record_session)
+
+    async def after_close(ib, day, **kw):
+        steps.append(day)
+    monkeypatch.setattr(cap, "after_close", after_close)
+    await cap.run_capture_day(
+        host="10.1.2.3", port=4102, client_id=97, recorder=ChainRecorder(tmp_path, "standalone"),
+        defer_to=tmp_path / ".hb-missing", after_close_if_deferred=deferred_flag,
+        make_client=FakeIB, connect=FakeConnect(clock), clock=clock.now, epoch=clock.epoch,
+        mono=clock.mono, sleep=clock.sleep)
+    assert bool(steps) is runs
+
+
+@pytest.mark.asyncio
+async def test_early_stop_returns_without_the_after_close_step_when_asked(tmp_path, monkeypatch):
+    clock = FakeClock(datetime(2026, 10, 5, 10, 0, tzinfo=ET))
+    steps = []
+
+    async def record_session(*a, **k):
+        clock.t = datetime(2026, 10, 5, 10, 5, tzinfo=ET)          # gave up after failures
+        return 2
+    monkeypatch.setattr(cap, "_record_session", record_session)
+
+    async def after_close(ib, day, **kw):
+        steps.append(day)
+    monkeypatch.setattr(cap, "after_close", after_close)
+    ib = FakeIB()
+    n = await cap.run_capture_day(
+        host="10.1.2.3", port=4102, client_id=321, recorder=ChainRecorder(tmp_path, "separate"),
+        defer_to=None, after_close_on_early_stop=False, make_client=lambda: ib,
+        connect=FakeConnect(clock), clock=clock.now, epoch=clock.epoch, mono=clock.mono,
+        sleep=clock.sleep)
+    assert n == 2 and steps == [] and ib.disconnects == 1

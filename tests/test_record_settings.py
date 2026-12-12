@@ -290,6 +290,7 @@ async def test_in_process_capture_records_on_the_configured_endpoint(tmp_path, a
     kw = calls[0]
     assert (kw["host"], kw["port"], kw["client_id"]) == ("10.1.2.3", 4102, 321)
     assert kw["defer_to"] is None                          # the dashboard's own recorder
+    assert kw["after_close_on_early_stop"] is False
     assert kw["recorder"].heartbeat == ChainRecorder(tmp_path, "dashboard").heartbeat
     assert kw["recorder"].source == "separate"
     await m.stop()
@@ -342,6 +343,62 @@ async def test_in_process_capture_waits_for_the_next_session(tmp_path):
     await asyncio.wait_for(started.wait(), 1)
     assert clock.t == at(9, 20, day=5)             # Monday 09:20 ET
     await m.stop()
+
+
+@pytest.mark.asyncio
+async def test_in_process_capture_claims_the_heartbeat_before_each_connect(tmp_path):
+    clock = Clock(at(9, 20))
+    hb = ChainRecorder(tmp_path, "dashboard").heartbeat
+    claims = []
+    done = asyncio.Event()
+
+    async def run_day(**kw):
+        claims.append(hb.exists())
+        hb.unlink(missing_ok=True)
+        if len(claims) < 2:
+            raise ConnectionError("refused")
+        done.set()
+        await asyncio.Event().wait()
+
+    m = cap.InProcessCapture(tmp_path, run_day=run_day, clock=clock.now, sleep=clock.sleep)
+    await m.restart(rs.RecordSettings(connection="separate"))
+    await asyncio.wait_for(done.wait(), 1)
+    assert claims == [True, True]
+    await m.stop()
+
+
+@pytest.mark.asyncio
+async def test_in_process_capture_reconnects_when_the_day_stops_early(tmp_path):
+    clock = Clock(at(10, 0))
+    runs = []
+    done = asyncio.Event()
+
+    async def run_day(**kw):
+        runs.append(clock.t)
+        if len(runs) == 1:
+            clock.t = at(10, 5)                 # gave up after repeated sweep failures
+            return 2
+        done.set()
+        await asyncio.Event().wait()
+
+    m = cap.InProcessCapture(tmp_path, run_day=run_day, clock=clock.now, sleep=clock.sleep)
+    await m.restart(rs.RecordSettings(connection="separate"))
+    await asyncio.wait_for(done.wait(), 1)
+    assert runs == [at(10, 0), at(10, 5) + timedelta(seconds=cap.InProcessCapture.RETRY_S)]
+    await m.stop()
+
+
+def test_keepalive_touches_only_while_connected(tmp_path):
+    m = cap.InProcessCapture(tmp_path)
+    hb = m.recorder.heartbeat
+    m._keepalive()
+    assert not hb.exists()                       # no client
+    m.ib = SimpleNamespace(connected=False)
+    m._keepalive()
+    assert not hb.exists()
+    m.ib = SimpleNamespace(connected=True)
+    m._keepalive()
+    assert hb.exists()
 
 
 # ---- read-only ------------------------------------------------------------------
