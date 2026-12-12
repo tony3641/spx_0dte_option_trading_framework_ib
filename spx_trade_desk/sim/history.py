@@ -118,7 +118,7 @@ def _day_slice(series: str, d: date, root=None) -> tuple[_Year, slice]:
     return y, slice(int(np.searchsorted(y.ts, lo, "left")), int(np.searchsorted(y.ts, hi, "left")))
 
 
-def _years_present(series: str, root=None) -> list[int]:
+def years_present(series: str, root=None) -> list[int]:
     base = _root(root)
     if not base.is_dir():
         return []
@@ -279,7 +279,7 @@ def trading_days(start: date, end: date, root=None) -> list[date]:
 
 def last_day(series: str, root=None) -> Optional[date]:
     """The latest day with a row of ``series`` in the store, or None when it has none."""
-    for year in reversed(_years_present(_check_series(series), root)):
+    for year in reversed(years_present(_check_series(series), root)):
         y = _year(series, year, root)
         if len(y.ts):
             return pd.Timestamp(y.ts[-1]).date()
@@ -356,7 +356,7 @@ def load_day(day: date, root=None) -> Optional[DayBars]:
 def coverage(root=None) -> dict:
     """``{"days": n, "usable": n, "excluded": {date: reason}, "first": d, "last": d}``
     over every day with an SPX row in the store."""
-    years = _years_present("SPX", root)
+    years = years_present("SPX", root)
     days = trading_days(date(years[0], 1, 1), date(years[-1], 12, 31), root) if years else []
     excluded = {}
     for d in days:

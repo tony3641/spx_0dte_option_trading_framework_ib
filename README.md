@@ -163,6 +163,20 @@ threads: the exit scan is a per-path Python loop, which the GIL would serialize.
 - **Bars are cached per `(source, csv_path, bar size, lookback)`; the fitted model also
   per pricing tier, pricing-model file and session date** — not per CSV content. If you
   replace a CSV's contents on disk, restart the server.
+- **The Sim tab does not set the realism fields** (see "Replay real days"). It sends only
+  `stop_extra`, so a tab run uses the defaults: calibrated commissions and stop slippage,
+  stops at the mark and mid entries. Other values go in the run config JSON
+  (`POST /api/sim/run`).
+- **Replay P&L is optimistic on model-priced days.** The model's entry credits pass the
+  validation bar, but its stops are under-detected and late, and its stop debits are
+  underpriced after selloffs, so stop losses are understated. Every replay with a
+  model-priced bar says so in `meta.caveats`. Real quotes are the fix: recorded chains
+  for the days from now on, or vendor option history for past days.
+- **The recorded price source keeps the snapshot's half-spread** after its sticky-strike
+  reprice; it does not rescale it to the repriced mid.
+- **The history store has no 1-minute VIX**, so a strategy's VIX gate is off in replay
+  (counted in `meta.vix_gate_unavailable_days`, with a warning). VIX1D, the ATM anchor, is
+  stored.
 
 ### How the pricer marks options (z-model)
 
@@ -188,9 +202,10 @@ threads: the exit scan is a per-path Python loop, which the GIL would serialize.
   - `ATM_open` is the ATM IV % dial if set, else the VIX1D prior close x the library's
     ATM/VIX1D ratio, else the GARCH level.
 - **Half-spread** comes from a table by bucket and put mid, floored at half a tick. The
-  entry fill is the tick-floored conservative side (never better than the natural).
-  Expiry settles at intrinsic value. Stops trigger at mark >= multiplier x collected
-  credit (+ slippage).
+  entry fill is the tick-floored mid by default (`entry_fill`; `"natural"` is the old
+  conservative side). Expiry settles at intrinsic value. Stops trigger at mark >=
+  multiplier x collected credit and fill at the mark that tripped them plus slippage (see
+  the realism fields under "Replay real days").
 - **Flat IV** prices every strike at the ATM level (no smile), as a sanity check.
 
 ### Pricing tables, tiers and the library
@@ -311,11 +326,124 @@ python -m spx_trade_desk.sim.tune --strategy MyStrategy --spec docs/experiments/
 python -m spx_trade_desk.sim.tune --spec docs/experiments/<slug>/variants.json --seeds 42,43,44                 # robustness gate
 ```
 
+With `"dataset": {"source": "replay", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}` (both
+optional: the store's first and last day) the runner replays the baseline and then every
+variant through the same real days instead (next section). A replay has no seed and no
+paths, so `--seed`, `--seeds` and `--n-paths` are refused, and so are the path and pricer
+stress dials (only `stop_extra`, `tick_size` and `ladder_range_pct` apply). `results.csv`
+then has one row per run: `variant, total, y<YYYY>..., win_rate, max_dd, worst_day, stops,
+cvar5, days_traded, knobs`.
+
+### Replay real days
+
+The Monte Carlo asks what could happen; replay asks what a strategy would have done on
+the days that did happen. `python -m spx_trade_desk.sim.replay` runs a saved strategy minute
+by minute through every day of a local 1-minute history store, on the Monte Carlo's engine
+with one path per day (the day's real SPX closes, and its lows for the in-bar stop check).
+It is read-only: nothing here touches IB orders.
+
+- **History store** (`sim/history.py`; `data/history/`, gitignored; `HISTORY_DIR` moves it).
+  One CSV per series and year (`SPX_1m_YYYY.csv`, `VIX1D_1m_YYYY.csv`, optionally
+  `VIX_1m_YYYY.csv`) with `ts,open,high,low,close`: ET, regular hours only, stamped at the
+  bar close (09:31 is the 09:30-09:31 bar).
+  - `python -m spx_trade_desk.sim.history import --series SPX PATH.csv [...]` merges
+    1-minute CSVs. Stamps are bar-open by default, as IB sends them (`--label close` for
+    bar-close stamps). Rows off a session, outside regular hours or with a bad price are
+    dropped; a stamp already stored keeps the stored row.
+  - `python -m spx_trade_desk.sim.history coverage` lists the days, the usable days and
+    each excluded day with its reason.
+  - `python -m spx_trade_desk.sim.history refresh [--since YYYY-MM-DD] [--until YYYY-MM-DD]`
+    fetches missing sessions from TWS (read-only) over the recorder's connection with
+    `RECORD_IB_CLIENT_ID` (see "Chain library" below). A month missing 3 or more sessions
+    gets one `1 M` request; the rest, and the day after a 31-day month that `1 M` misses,
+    get `1 D` requests. IB error 162 or 10197 stops it and keeps what was written. The
+    recorder's after-close step runs it for the day.
+  - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
+    days (13:00 close), FOMC and NFP days stay in the store: each strategy's own schedule
+    (`run_days`, `short_day_enabled`, `run_on_fomc`, `run_on_nfp`) decides, as live.
+- **Price sources** (`sim/historical_source.py`; `--price-source auto|model|recorded`,
+  default `auto`):
+  - `HistoricalModelSource`: the chain library's smile anchored to the day's real 1-minute
+    VIX1D, with the fill calibration's per-leg skew correction and selloff stress term.
+    Without a calibration it prices with neither, and the run warns.
+  - `RecordedChainSource`: the day's recorded chain snapshots, each put repriced sticky
+    strike to the bar's spot, with the model as the fallback per strike and per bar.
+    `auto` uses it on a day whose bars are at least 80% covered by snapshots; `recorded`
+    uses any snapshot there is.
+  - Each day prices with the tables the `auto` tier would select, chosen as the fill
+    calibration chooses them.
+- **Fill calibration** (`sim/fillcal.py`):
+  `python -m spx_trade_desk.sim.fillcal build --statement PATH.csv [--statement ...]` fits,
+  from your own IBKR Activity Statement CSVs, the per-leg skew correction (a level curve by
+  time to the close, a slope and a drawdown stress term), the stop slippage in ticks over
+  the model mid, and the commission per contract per leg (open and close). It writes
+  `data/history/fill_calibration.json` (version 3; gitignored, because it is fitted from
+  private statements). By default it fits on the even calendar months only
+  (`--holdout odd-months`), so the odd months stay out of sample for validation;
+  `--holdout none` fits on everything. Tests never read it.
+- **Running**: `python -m spx_trade_desk.sim.replay run --strategy MyStrategy
+  [--strategies PATH] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--out DIR] [--workers N]
+  [--price-source ...]`.
+  - A parent runs with its children as a family, and each member passes its own schedule
+    gate. A child named on its own is refused: replay its parent.
+  - Output, in `reports/output/replay/<strategy>/` (gitignored): `days.csv` (one row per
+    day: the trade, its exit, gross, commission, net, price source and VIX1D at entry),
+    `days_by_strategy.csv`, `summary.json` (total and by year, win rate, max drawdown, the
+    10 worst days, stops, CVaR 5%, results by VIX1D regime) and `meta.json`.
+  - A skipped day carries its reason (`run_days`, `half_day`, `fomc`, `nfp`, `excluded`).
+    `meta.excluded` lists only the days that passed the strategy's schedule and were then
+    excluded for their data.
+  - Days run in chunks on the simulator's process pool; a parallel run equals the serial
+    one.
+- **Realism fields** (shared with the Monte Carlo, in the run config):
+  - `commission_per_contract`: dollars per contract per leg, each way; `null` (default) =
+    the calibrated open and close medians. Expiry pays none.
+  - `stop_slippage`: ticks, `"calibrated"` (default) or `null` = the legacy `stop_extra`
+    dollars.
+  - `stop_fill`: `"mark"` (default) fills a stop at the mark that tripped it, never better
+    than the trigger, so a jump fills at the jumped mark; `"trigger"` fills at the trigger.
+    A stop debit never exceeds the width.
+  - `stop_check`: `"extreme"` (default) also checks the mark at the bar's SPX low (replay
+    only: Monte Carlo paths have no lows); `"close"`.
+  - `entry_fill`: `"mid"` (default), the tick-floored mid less `entry_concession` ticks;
+    `"natural"`.
+  - Every contract expires at the session close, 13:00 on half days.
+  - Without a calibration, commissions fall back to 0 and slippage to `stop_extra`, with a
+    warning. The legacy values (`0`, `null`, `"trigger"`, `"close"`, `"natural"`)
+    reproduce the earlier results bit for bit; results from before these defaults are not
+    comparable with later runs.
+- **Validation**: `python -m spx_trade_desk.sim.replay validate --statement PATH.csv [...]`
+  prices every real put-spread entry and stop exit on its day with the replay source and
+  writes `reports/output/replay_validation.html`. It scores the credit error by time to the
+  close and VIX1D regime (bar: median absolute error within 25% before 15:00 and 40% after),
+  the stop debit error (bar: 25%), stop incidence and timing against the real exits, and the
+  entry delta. On the held-out months the entry credits pass the bar: the pooled median
+  error is near zero before and after 15:00, and most buckets pass; the misses are high
+  VIX1D days, priced too rich. Stops are the weak side (see "Known limitations").
+
 ### Chain library (input for the sim pricing tables)
 
 While the dashboard runs, the merged 0DTE chain is appended every 60 s (09:31-10:00 and the last hour) or 120 s (otherwise) to `data/chain_library/YYYYMMDD.jsonl.gz`. Each line is one snapshot: spot, VIX, VIX1D, and per strike and side bid/ask/last/IV (IB's raw calendar-clock decimal)/delta/gamma/OI/volume, plus the quote's age and source. The folder is local market data, gitignored and blocked by the pre-commit hook.
 
-When the dashboard is not running, `python -m spx_trade_desk.market.capture` writes the same files. It idles while the dashboard's heartbeat is fresh and takes over within about four minutes of the dashboard stopping (the dashboard refreshes its heartbeat on every successful publish tick, so it also stays quiet from the 09:20 start until the first 09:31 record). A failed or empty sweep is logged and retried only after the next record interval (60-120 s), so a short outage does not end the run; the capture exits after 5 consecutive failed sweeps (an idle spell while the dashboard is alive resets the count). While SPX has no price yet it waits instead of sweeping. To run it every trading day, create a Windows Task Scheduler task yourself (weekdays, 09:20 ET; working directory = repo root; action = `python -m spx_trade_desk.market.capture`). When the dashboard restarts while the capture is sweeping, both can briefly hold lines until the dashboard writes its first record, so with a 100-line account expect a short overlap at the line cap. Stopping the capture before restarting the dashboard avoids it.
+When the dashboard is not running, `python -m spx_trade_desk.market.capture` writes the same files. It idles while the dashboard's heartbeat is fresh and takes over within about four minutes of the dashboard stopping (the dashboard refreshes its heartbeat on every successful publish tick, so it also stays quiet from the 09:20 start until the first 09:31 record). A failed or empty sweep is logged and retried only after the next record interval (60-120 s), so a short outage does not end the run; the capture exits after 5 consecutive failed sweeps (an idle spell while the dashboard is alive resets the count). While SPX has no price yet it waits instead of sweeping. After the close, the recorder refreshes the history store for the day and rebuilds the pricing library; a marker file `.after-close-YYYYMMDD` in the chain library makes sure only one process runs that step per day. When the dashboard restarts while the capture is sweeping, both can briefly hold lines until the dashboard writes its first record, so with a 100-line account expect a short overlap at the line cap. Stopping the capture before restarting the dashboard avoids it.
+
+**Recording settings** (gear menu → *Data recording*, or `.env`; see "Configuration"):
+
+- `RECORD_CHAINS` turns recording off for both the dashboard and the capture.
+- `RECORD_CONNECTION=dashboard` (default) records from the dashboard's own login.
+  `separate` records over a second, data-only login (`RECORD_IB_HOST`, `RECORD_IB_PORT`,
+  client id `RECORD_IB_CLIENT_ID`, default 98), because IB blocks a paper login's market
+  data while the live account is logged in elsewhere (error 10197). The standalone capture
+  keeps `CAPTURE_CLIENT_ID` (97) and connects to the same endpoint. Apply saves to `.env`
+  and restarts the recorder.
+- The status line shows the records written today and the last one; it turns *Dark*
+  when the session is open, recording is on and nothing has been recorded for more than
+  5 minutes.
+- *Schedule* creates (or deletes) a Windows scheduled task that runs the standalone
+  capture on weekdays at 09:20 ET, converted to the machine's local time. If Windows
+  refuses, the page shows the command to run by hand in `cmd.exe`.
+- Endpoints (localhost): `GET`/`POST /api/settings/recording`, `GET /api/recording/status`,
+  `GET`/`POST /api/recording/schedule` (`{"action": "create" | "delete"}`).
 
 ## Trade Log Analysis
 
@@ -665,8 +793,13 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/sim/engine.py` | Entry/exit scans, single + family simulation, experiment modes |
 | `spx_trade_desk/sim/risk.py` | CVaR/exit breakdown/max-DD/bootstrap ruin metrics, SPX path fan |
 | `spx_trade_desk/sim/jobs.py` | Background job registry, progress, cancel, memoized calibration |
-| `spx_trade_desk/sim/tune.py` | Offline knob-tuning runner (`python -m spx_trade_desk.sim.tune`) |
-| `spx_trade_desk/tradelog/io/` | Statement parsers (IBKR QFX/CSV, E*Trade CSV/PDF, consolidated `.xlsx` trade-log workbook) and the SPX/VIX market-data loaders |
+| `spx_trade_desk/sim/tune.py` | Offline knob-tuning runner (`python -m spx_trade_desk.sim.tune`), on Monte Carlo paths or replay days |
+| `spx_trade_desk/sim/history.py` / `sim/history_fetch.py` | Local 1-minute SPX / VIX1D / VIX history store: import, coverage, day flags (`python -m spx_trade_desk.sim.history`), and its read-only refresh from TWS |
+| `spx_trade_desk/sim/historical_source.py` | Replay price sources: the VIX1D-anchored model with the fill-calibrated skew, and recorded chain snapshots with the model as fallback |
+| `spx_trade_desk/sim/fillcal.py` | Fill calibration from IBKR Activity Statements: per-leg skew, stress term, stop slippage, commissions (`python -m spx_trade_desk.sim.fillcal`) |
+| `spx_trade_desk/sim/replay.py` / `sim/replay_report.py` | Replay of a strategy through the store's real days, and its validation against real fills (`python -m spx_trade_desk.sim.replay run` / `validate`) |
+| `spx_trade_desk/market/record_settings.py` | Chain-recorder settings, status line and the daily Windows schedule |
+| `spx_trade_desk/tradelog/io/` | Statement parsers (IBKR QFX/CSV, E*Trade CSV/PDF, consolidated `.xlsx` trade-log workbook) and the SPX/VIX market-data loaders; `load_activity_statement.py` reads IBKR Activity Statement CSVs into per-try spread fills for the fill calibration and replay validation |
 | `spx_trade_desk/tradelog/domain/` | Realized-P&L engine, merge/dedup, SPX/SPXW filter, OCC symbol parse, risk metrics, TWR/MWR, calendar matrix |
 | `spx_trade_desk/tradelog/analysis/` | Spread reconstruction, edge/tail/Monte-Carlo/Kelly analysis, strategy-compliance tagging |
 | `spx_trade_desk/tradelog/report/` | Self-contained HTML monthly report builder |
@@ -710,6 +843,11 @@ Settings are resolved in order: **environment variable → repo-root `.env` → 
 | `PUSH_ORDERED_BACKLOG_MAX` | `1000` | Unsent ordered messages (order status, IB errors, replies) one browser may hold before the server drops it; the page reconnects and gets a fresh `init`. Values below 10 are raised to 10 |
 | `PUSH_SEND_TIMEOUT_S` | `5.0` | One WebSocket send longer than this drops that browser only (the others keep streaming). Values below 0.5 are raised to 0.5 |
 | `CAPTURE_CLIENT_ID` | `97` | IB client id of the standalone chain capture |
+| `RECORD_CHAINS` | `true` | Record the 0DTE chain library (dashboard recorder and standalone capture). Gear menu → Data recording |
+| `RECORD_CONNECTION` | `dashboard` | `dashboard`: record from the dashboard's own login. `separate`: record over a second, data-only login (needed when error 10197 blocks the dashboard login's data) |
+| `RECORD_IB_HOST` / `RECORD_IB_PORT` | `127.0.0.1` / `IB_PORT` | The data-only login of `separate` mode; in that mode the standalone capture and `sim.history refresh` connect there too |
+| `RECORD_IB_CLIENT_ID` | `98` | Client id of the in-process recorder in `separate` mode and of `sim.history refresh` |
+| `HISTORY_DIR` | `data/history` | The replay history store and the fill calibration (env var only; gitignored) |
 | `CHAIN_LIBRARY_DIR` | `data/chain_library` | Where daily 0DTE chain files are written (env var only; gitignored) |
 | `SERVER_HOST` | `0.0.0.0` | Server listen address (all interfaces) |
 | `SERVER_PORT` | `8000` | Server listen port |

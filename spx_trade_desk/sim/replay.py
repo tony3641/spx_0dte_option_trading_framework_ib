@@ -220,7 +220,7 @@ def compute_days(payload: tuple) -> dict:
 
 # ---------------------------------------------------------------- summary
 
-def _regime(v) -> Optional[str]:
+def vix1d_regime(v) -> Optional[str]:
     if v is None or not math.isfinite(float(v)):
         return None
     for name, hi in REGIMES:
@@ -255,7 +255,7 @@ def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None) ->
     years = traded["date"].astype(str).str[:4]
     worst = traded.assign(_n=net).sort_values("_n", kind="stable").head(WORST_DAYS)
     tail = np.sort(net.to_numpy())[:max(1, math.ceil(0.05 * len(net)))] if len(net) else []
-    regimes = traded["vix1d_entry"].map(_regime)
+    regimes = traded["vix1d_entry"].map(vix1d_regime)
     return {
         "days": int(len(days)),
         "traded": int(len(traded)),
@@ -542,7 +542,7 @@ def main(argv=None) -> int:
     if args.cmd == "validate":
         return _validate(args)
     strategy, children = _load_family(args.strategy, args.strategies)
-    years = history._years_present("SPX", args.history_root)
+    years = history.years_present("SPX", args.history_root)
     cov_days = (history.trading_days(date(years[0], 1, 1), date(years[-1], 12, 31),
                                      args.history_root) if years else [])
     if not cov_days:

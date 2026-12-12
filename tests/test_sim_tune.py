@@ -205,3 +205,114 @@ def test_removed_stress_keys_are_dropped_with_a_warning(capsys):
 
 def test_pricing_tier_is_a_stress_key():
     assert tune.validate_spec(_spec(stress={"pricing_tier": "cold"}))["stress"] == {"pricing_tier": "cold"}
+
+
+# ---------------------------------------------------------------- replay (real days)
+# An invented history store in tmp_path: four quiet sessions in a week of 2027 that has no
+# FOMC, NFP or half day. Nothing reads the developer's store or fill calibration.
+
+REPLAY_DAYS = ("2027-11-15", "2027-11-16", "2027-11-17", "2027-11-18")
+
+
+def _write_history(root) -> None:
+    import numpy as np
+    import pandas as pd
+    spx, vix1d = [], []
+    for d in REPLAY_DAYS:
+        ts = pd.date_range(f"{d} 09:31", f"{d} 16:00", freq="1min")
+        close = 4000.0 + 0.5 * np.sin(np.linspace(0.0, 6.0, len(ts)))
+        stamps = ts.strftime("%Y-%m-%d %H:%M:%S")
+        spx.append(pd.DataFrame({"ts": stamps, "open": close, "high": close + 0.5,
+                                 "low": close - 0.5, "close": close}))
+        vix1d.append(pd.DataFrame({"ts": stamps, "open": 15.0, "high": 15.0,
+                                   "low": 15.0, "close": 15.0}))
+    root.mkdir(parents=True, exist_ok=True)
+    pd.concat(spx).to_csv(root / "SPX_1m_2027.csv", index=False)
+    pd.concat(vix1d).to_csv(root / "VIX1D_1m_2027.csv", index=False)
+
+
+def _replay_strategy(name: str = "MyStrategy") -> Strategy:
+    return Strategy.from_dict({
+        "name": name,
+        "direction": "bull_put",
+        "conditions": [
+            {"kind": "short_delta", "params": {"min": 0.10, "max": 0.30}},
+            {"kind": "spread_width", "params": {"min": 10, "max": 20}},
+            {"kind": "credit", "params": {"min": 0.10}},
+            {"kind": "entry_window", "params": {"start": "10:00", "end": "10:30"}},
+        ],
+        "exit_rules": {"stop_loss": {"multiplier": 2.0}},
+        "budget": None,
+    })
+
+
+def _replay_spec(**dataset):
+    ds = {"source": "replay", "from": REPLAY_DAYS[0], "to": REPLAY_DAYS[-1]}
+    ds.update(dataset)
+    return dict(slug="test-replay", strategy="MyStrategy", dataset=ds,
+                stress={},
+                variants=[{"name": "credit_floor", "knobs": {"credit.min": 99.0}},
+                          {"name": "stop_wide", "knobs": {"exit.stop_multiplier": 4.0}}])
+
+
+def test_replay_spec_runs_baseline_first_on_identical_days(tmp_path):
+    root = tmp_path / "history"
+    _write_history(root)
+    results = tune.run_experiment(_replay_spec(), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                                  history_root=root, library_root=tmp_path / "no_library")
+    names = [p["name"] for p in results["variants"]]
+    assert names == ["baseline", "credit_floor", "stop_wide"]
+    assert results["meta"]["source"] == "replay"
+    assert results["meta"]["days"] == list(REPLAY_DAYS)
+    assert results["meta"]["same_days"] is True
+    for p in results["variants"]:
+        assert p["days"] == list(REPLAY_DAYS)            # every variant saw the same days
+    by_name = {p["name"]: p["summary"] for p in results["variants"]}
+    assert by_name["baseline"]["traded"] > 0             # the strategy trades as-is...
+    assert by_name["credit_floor"]["traded"] == 0        # ...and the knob took effect
+
+    with open(tmp_path / "out" / "results.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["variant"] for r in rows] == names
+    assert list(rows[0].keys()) == ["variant", "total", "y2027", "win_rate", "max_dd",
+                                    "worst_day", "stops", "cvar5", "days_traded", "knobs"]
+    assert rows[1]["days_traded"] == "0" and float(rows[1]["y2027"]) == 0.0
+    assert json.loads(rows[2]["knobs"]) == {"exit.stop_multiplier": 4.0}
+    data = json.loads((tmp_path / "out" / "results.json").read_text(encoding="utf-8"))
+    assert data["meta"]["days"] == list(REPLAY_DAYS)
+
+
+def test_replay_rejects_seeds(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("spx_trade_desk.strategy.store.load_strategies",
+                        lambda path=None: {"MyStrategy": _replay_strategy()})
+    root = tmp_path / "history"
+    _write_history(root)
+    with pytest.raises(ValueError, match="seed"):
+        tune.run_experiment(_replay_spec(), str(tmp_path / "out"), seeds=[42, 43],
+                            strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                            history_root=root)
+    assert not os.path.exists(tmp_path / "out")          # refused before any compute
+    spec_path = tmp_path / "variants.json"
+    spec_path.write_text(json.dumps(_replay_spec()), encoding="utf-8")
+    assert tune.main(["--spec", str(spec_path), "--out", str(tmp_path / "cli"),
+                      "--seeds", "42,43"]) == 2
+    assert "no seed" in capsys.readouterr().err
+    assert not os.path.exists(tmp_path / "cli")
+
+
+def test_replay_dataset_keys_validated():
+    assert tune.validate_spec(_replay_spec())["dataset"]["from"] == REPLAY_DAYS[0]
+    with pytest.raises(ValueError, match="ISO date"):
+        tune.validate_spec(_replay_spec(**{"from": "11/15/2027"}))
+    with pytest.raises(ValueError, match="from .* after .*to"):
+        tune.validate_spec(_replay_spec(**{"from": "2027-11-18", "to": "2027-11-15"}))
+    with pytest.raises(ValueError, match="replay"):        # bar-file keys do not apply
+        tune.validate_spec(_replay_spec(csv_path="bars.csv"))
+    with pytest.raises(ValueError, match="run.seed"):      # no seed, no paths
+        tune.validate_spec({**_replay_spec(), "run": {"seed": 42}})
+    with pytest.raises(ValueError, match="stress.atm_iv"):  # path dials have no path here
+        tune.validate_spec({**_replay_spec(), "stress": {"atm_iv": 0.2}})
+    with pytest.raises(ValueError, match="replay"):        # from/to need the replay source
+        tune.validate_spec(_spec(dataset={"source": "csv", "csv_path": FIXTURE,
+                                          "from": "2027-11-15"}))

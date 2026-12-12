@@ -71,7 +71,7 @@ def _regimes() -> List[str]:
 
 
 def _regime(v) -> str:
-    from spx_trade_desk.sim.replay import _regime as regime
+    from spx_trade_desk.sim.replay import vix1d_regime as regime
     return regime(v) or NO_REGIME
 
 

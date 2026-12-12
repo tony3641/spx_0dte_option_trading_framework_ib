@@ -1,7 +1,8 @@
 """Deterministic variant runner for agent-driven strategy tuning.
 
 Executes NAMED KNOB VARIANTS of ONE live strategy (config/strategies.json)
-through the MC stress simulator, without ever writing to the live config.
+through the MC stress simulator, or through the real days of the local history
+store (``dataset.source = "replay"``), without ever writing to the live config.
 
 Design contract (methodology: one knob at a time, judgment-driven, no sweeps):
   - A spec JSON defines GLOBAL dataset / run / stress blocks shared by every
@@ -22,6 +23,13 @@ Usage (from the repo root):
 
 Outputs into --out: results.csv (one row per variant x seed) and results.json
 (full cell payloads + provenance). See .claude/skills/strategy-tuning/.
+
+Replay (``"dataset": {"source": "replay", "from": "YYYY-MM-DD", "to": "YYYY-MM-DD"}``, both
+optional, default the store's first / last day): ``replay.run_replay`` runs the baseline and
+then every variant on the same days of the store, so the days themselves are the paired
+sample. It is deterministic and has no seed: ``--seed`` / ``--seeds`` and ``--n-paths`` are
+refused. results.csv then holds REPLAY_COLUMNS (one ``y<YYYY>`` net column per year traded by
+any run), and results.json each run's summary and replay meta.
 """
 import argparse
 import copy
@@ -31,7 +39,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -58,7 +66,12 @@ KNOB_WHITELIST = (
     "budget",
 )
 
-_DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days")
+_DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days", "from", "to")
+_REPLAY_DATASET_KEYS = ("source", "from", "to")
+# Replay prices from the real day (tables per day by tier "auto"): the path-model and pricer
+# dials have nothing to act on, so a replay spec refuses them rather than ignoring them.
+_REPLAY_STRESS_KEYS = ("stop_extra", "tick_size", "ladder_range_pct")
+_SOURCES = ("csv", "yfinance", "auto", "replay")
 _RUN_KEYS = ("seed", "n_paths", "chunk_size", "equity", "ruin_threshold_pct",
              "bootstrap_seqs", "bootstrap_len")
 # Market/pricing stress dials + fill model, frozen for the whole experiment.
@@ -70,6 +83,9 @@ CSV_COLUMNS = ("variant", "seed", "mean", "median", "std", "win_rate", "cvar5",
                "cvar1", "worst_day", "n", "entered", "never_entered_pct",
                "expired", "stop", "take_profit", "never", "ruin_prob",
                "dd_mean", "dd_p95", "dd_worst", "knobs")
+# Replay results.csv: the y<YYYY> net columns (one per year any run traded) go after "total".
+REPLAY_COLUMNS = ("variant", "total", "win_rate", "max_dd", "worst_day", "stops", "cvar5",
+                  "days_traded", "knobs")
 
 
 def _whitelist_err(kind: str, bad: str, allowed) -> ValueError:
@@ -202,8 +218,17 @@ def validate_spec(spec: dict) -> dict:
     _check_keys(dataset, _DATASET_KEYS, "dataset")
     _check_keys(run, _RUN_KEYS, "run")
     _check_keys(stress, _STRESS_KEYS, "stress")
-    if dataset.get("source") not in (None, "csv", "yfinance", "auto"):
-        raise ValueError("dataset.source must be 'csv', 'yfinance', or 'auto' ('ib' is not implemented)")
+    if dataset.get("source") not in (None,) + _SOURCES:
+        raise ValueError("dataset.source must be 'csv', 'yfinance', 'auto' or 'replay' "
+                         "('ib' is not implemented)")
+    _check_replay_dataset(dataset)
+    if dataset.get("source") == "replay":
+        for k in run:
+            raise ValueError(f"run.{k} does not apply to source 'replay' (no seed, no paths)")
+        for k in stress:
+            if k not in _REPLAY_STRESS_KEYS:
+                raise ValueError(f"stress.{k} does not apply to source 'replay'; allowed: "
+                                 f"{', '.join(_REPLAY_STRESS_KEYS)}")
     variants = spec["variants"]
     if not isinstance(variants, list) or not variants:
         raise ValueError("spec.variants must be a non-empty list")
@@ -220,6 +245,33 @@ def validate_spec(spec: dict) -> dict:
             raise ValueError("'baseline' is reserved for the live-config run the runner adds")
         names.add(v["name"])
     return spec
+
+
+def _iso_date(name: str, v: Any) -> date:
+    try:
+        if not isinstance(v, str):
+            raise ValueError
+        return date.fromisoformat(v)
+    except ValueError:
+        raise ValueError(f"dataset.{name} must be an ISO date 'YYYY-MM-DD', got {v!r}") from None
+
+
+def _check_replay_dataset(dataset: dict) -> None:
+    """``from`` / ``to`` belong to the replay source; the replay source takes nothing else."""
+    if dataset.get("source") != "replay":
+        for k in ("from", "to"):
+            if k in dataset:
+                raise ValueError(f"dataset.{k} applies to source 'replay' only")
+        return
+    for k in dataset:
+        if k not in _REPLAY_DATASET_KEYS:
+            raise ValueError(f"dataset.{k} does not apply to source 'replay' (it replays the "
+                             f"history store's 1-minute days); allowed: "
+                             f"{', '.join(_REPLAY_DATASET_KEYS)}")
+    start = _iso_date("from", dataset["from"]) if dataset.get("from") is not None else None
+    end = _iso_date("to", dataset["to"]) if dataset.get("to") is not None else None
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"dataset.from {start.isoformat()} is after dataset.to {end.isoformat()}")
 
 
 def _build_cfg(spec: dict, seed: int) -> SimRunConfig:
@@ -259,11 +311,12 @@ def run_experiment(spec: dict, out_dir: str,
                    seeds: Optional[List[int]] = None,
                    n_paths: Optional[int] = None,
                    smoke: bool = False,
-                   log=print) -> dict:
+                   log=print, history_root=None, library_root=None) -> dict:
     """Run baseline + spec variants per seed; write results.csv/.json into out_dir.
 
     `strategies` overrides the live store (tests / what-if on unsaved configs);
-    defaults to strategy_store.load_strategies().
+    defaults to strategy_store.load_strategies(). A replay spec runs once on the store's
+    days (``history_root`` / ``library_root`` default to the store and the chain library).
     """
     if strategies is None:
         from spx_trade_desk.strategy.store import load_strategies
@@ -272,6 +325,10 @@ def run_experiment(spec: dict, out_dir: str,
     name = spec["strategy"]
     if name not in strategies:
         raise ValueError(f"unknown strategy: {name!r} (have: {sorted(strategies)})")
+    if (spec.get("dataset") or {}).get("source") == "replay":
+        return _run_replay_experiment(spec, out_dir, strategies, seeds=seeds, n_paths=n_paths,
+                                      smoke=smoke, log=log, history_root=history_root,
+                                      library_root=library_root)
 
     run = dict(spec.get("run") or {})
     run.pop("seed", None)  # seed comes from the seeds loop, never the spec
@@ -358,9 +415,132 @@ def run_experiment(spec: dict, out_dir: str,
     return results
 
 
+# ---------------------------------------------------------------- replay (real days)
+
+def _replay_window(dataset: dict, history_root) -> tuple:
+    """(start, end): the spec's dates, else the store's first / last SPX day."""
+    from spx_trade_desk.sim import history
+    start = date.fromisoformat(dataset["from"]) if dataset.get("from") else None
+    end = date.fromisoformat(dataset["to"]) if dataset.get("to") else None
+    if start is None or end is None:
+        years = history.years_present("SPX", history_root)
+        days = (history.trading_days(date(years[0], 1, 1), date(years[-1], 12, 31),
+                                     history_root) if years else [])
+        if not days:
+            raise ValueError("the history store has no days; import bars with "
+                             "'python -m spx_trade_desk.sim.history import'")
+        start, end = start or days[0], end or days[-1]
+    return start, end
+
+
+def _replay_cfg(spec: dict, name: str) -> SimRunConfig:
+    cfg = SimRunConfig(strategy_name=name, mode="single", strike_mode="engine", bar_size="1m",
+                       **(spec.get("stress") or {}))
+    cfg.validate()
+    return cfg
+
+
+def _replay_row(name: str, summary: dict, knobs: dict, years: List[str]) -> dict:
+    worst = summary["worst_days"]
+    row = {"variant": name, "total": summary["total"]}
+    row.update({f"y{y}": (summary["by_year"][y]["net"] if y in summary["by_year"] else 0.0)
+                for y in years})
+    row.update(win_rate=summary["win_rate"], max_dd=summary["max_dd"],
+               worst_day=worst[0]["net"] if worst else None, stops=summary["stops"],
+               cvar5=summary["cvar5"], days_traded=summary["traded"],
+               knobs=json.dumps(knobs, sort_keys=True))
+    return row
+
+
+def _json_safe(v):
+    if isinstance(v, dict):
+        return {str(k): _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    if isinstance(v, float) and v != v:          # NaN -> null
+        return None
+    return v
+
+
+def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strategy], *,
+                           seeds, n_paths, smoke, log, history_root, library_root) -> dict:
+    """Baseline first, then every variant, each through ``replay.run_replay`` on the same
+    days. Refused before any compute: seeds and n_paths (a replay has neither)."""
+    from spx_trade_desk.sim import replay
+    if seeds is not None:
+        raise ValueError("replay is deterministic and has no seed: drop --seed / --seeds "
+                         "(the store's days are the sample)")
+    if n_paths is not None:
+        raise ValueError("replay has no paths: drop --n-paths")
+    name = spec["strategy"]
+    baseline = copy.deepcopy(strategies[name])
+    if baseline.parent_name:
+        raise ValueError(f"strategy {name!r} is a child of {baseline.parent_name!r}; "
+                         f"tune its parent")
+    _reject_unsupported_strategy(baseline)
+    runs = [("baseline", {}, baseline)]
+    for v in spec["variants"]:
+        s = copy.deepcopy(strategies[name])
+        apply_knobs(s, v.get("knobs") or {})
+        _reject_unsupported_strategy(s)
+        runs.append((v["name"], v.get("knobs") or {}, s))
+    cfg = _replay_cfg(spec, name)
+    start, end = _replay_window(spec.get("dataset") or {}, history_root)
+    if smoke:
+        log("note: --smoke has no effect on replay (it always runs every day in the window)")
+
+    t_start = time.time()
+    log(f"replay {start.isoformat()} .. {end.isoformat()}: {len(runs)} runs")
+    results = []
+    for vname, knobs, strat in runs:
+        t0 = time.time()
+        res = replay.run_replay(strat, cfg, start, end, history_root=history_root,
+                                library_root=library_root)
+        results.append((vname, knobs, res))
+        s = res.summary
+        log(f"  {vname:<24} total={s['total']:+10.2f} traded={s['traded']:4d} "
+            f"stops={s['stops']:3d} max_dd={s['max_dd']:9.2f} ({time.time() - t0:.1f}s)")
+
+    days = list(results[0][2].days["date"])
+    same_days = all(list(r.days["date"]) == days for _, _, r in results)
+    if not same_days:                       # pragma: no cover - one store, one window
+        log("WARNING: the runs saw different days; the comparison is not paired")
+    years = sorted({y for _, _, r in results for y in r.summary["by_year"]})
+    rows = [_replay_row(v, r.summary, k, years) for v, k, r in results]
+    payloads = [dict(name=v, knobs=k, days=list(r.days["date"]), summary=_json_safe(r.summary),
+                     replay_meta=_json_safe({key: val for key, val in r.meta.items()
+                                             if key != "cfg"}))
+                for v, k, r in results]
+
+    os.makedirs(out_dir, exist_ok=True)
+    out = dict(
+        meta=dict(slug=spec.get("slug", ""), strategy=name, source="replay",
+                  dataset=spec.get("dataset") or {}, stress=spec.get("stress") or {},
+                  requested={"from": start.isoformat(), "to": end.isoformat()},
+                  days=days, same_days=same_days, smoke=smoke, cfg=cfg.to_dict(),
+                  knob_whitelist=list(KNOB_WHITELIST),
+                  generated_at=datetime.now().isoformat(timespec="seconds"),
+                  total_elapsed_s=round(time.time() - t_start, 1)),
+        variants=payloads)
+    columns = [REPLAY_COLUMNS[0], REPLAY_COLUMNS[1]] + [f"y{y}" for y in years] \
+        + list(REPLAY_COLUMNS[2:])
+    csv_path = os.path.join(out_dir, "results.csv")
+    json_path = os.path.join(out_dir, "results.json")
+    with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
+        w = csv.DictWriter(f, fieldnames=columns, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    with open(json_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(_json_safe(out), f, indent=2, default=str)
+    log(f"wrote {csv_path}")
+    log(f"wrote {json_path}")
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Run named strategy-knob variants through the MC simulator "
+        description="Run named strategy-knob variants through the MC simulator or, with "
+                    "dataset.source 'replay', through the history store's real days "
                     "(deterministic; never writes config/strategies.json).")
     ap.add_argument("--strategy", help="strategy name (default: spec.strategy)")
     ap.add_argument("--spec", required=True, help="variant spec JSON path")

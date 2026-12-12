@@ -57,6 +57,12 @@ python -m spx_trade_desk.sim.tune --strategy MyStrategy --spec docs/experiments/
 - Unknown keys anywhere in the spec fail loudly — the runner never silently
   ignores a setting.
 
+Replay spec (real days of the history store; see SKILL.md "Replay vs Monte
+Carlo"): `"dataset": {"source": "replay", "from": "YYYY-MM-DD", "to":
+"YYYY-MM-DD"}`, both optional (default: the store's first / last day), ISO
+dates with `from` <= `to`. No other dataset key, no `run` block, and only `stop_extra` / `tick_size` / `ladder_range_pct` in `stress`.
+`--seed`, `--seeds` and `--n-paths` are refused; `--smoke` has no effect.
+
 ## Outputs
 
 `results.csv` — one row per (variant, seed), columns:
@@ -72,6 +78,13 @@ into the JSON when a number surprises you.
 
 stdout prints one line per run (mean / win / cvar5 / ruin / never + seconds) —
 handy as the round's first read.
+
+Replay: `results.csv` has one row per run, baseline first:
+`variant, total, y<YYYY>..., win_rate, max_dd, worst_day, stops, cvar5,
+days_traded, knobs` (one `y<YYYY>` net column per year any run traded).
+`results.json` holds `meta` (with `days`, the replayed dates, and `same_days`)
+and per run its `days`, `summary` and `replay_meta` (skips, price source per
+day, warnings, caveats).
 
 ## Determinism & the CRN check
 

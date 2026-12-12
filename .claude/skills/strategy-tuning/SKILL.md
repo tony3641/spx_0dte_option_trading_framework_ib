@@ -2,7 +2,8 @@
 name: strategy-tuning
 description: >
   Systematic, reproducible workflow for tuning ONE trading strategy's knobs
-  against this repo's Monte Carlo stress simulator using spx_trade_desk.sim.tune. Use this
+  against this repo's Monte Carlo stress simulator or replayed real days using
+  spx_trade_desk.sim.tune. Use this
   skill whenever the user wants to improve, optimize, or tune a strategy from
   config/strategies.json — better win rate, risk profile, stop-loss multiplier,
   delta/width/credit bands, entry window, take profit — or asks why a strategy
@@ -84,6 +85,33 @@ the recommended config as an EXACT before/after JSON fragment of
 `config/strategies.json`, and caveats. Append a dated entry to
 `docs/progress.md` pointing at the experiment folder. Hand the diff to the
 user; do not apply it.
+
+## Replay vs Monte Carlo
+
+`dataset.source = "replay"` runs the same rounds on the real days of the local
+history store (`spx_trade_desk.sim.replay`; README "Replay real days") instead
+of simulated paths. Use both, for different questions:
+
+- **Replay**: what the strategy would have done on the days that happened.
+  The days are the paired sample: baseline and every variant run on identical
+  days, so there is no seed, no `--seeds` gate and no `n_paths` (the runner
+  refuses them, and the path/pricer stress dials too). Read `total`, the
+  `y<YYYY>` columns, `max_dd`, `worst_day`, `stops`, `days_traded`. Year-by-year
+  consistency replaces the multi-seed gate: a win carried by one year is not
+  robust. Schedule fields (`run_days`, `run_on_fomc`, `run_on_nfp`,
+  `short_day_enabled`) DO act in replay.
+- **Monte Carlo**: tails and ruin under stressed paths the history does not
+  contain. Keep it for the robustness gate and the stress dials.
+- **Replay's known bias**: on model-priced days stops are under-detected and
+  late, so replay P&L is optimistic and it flatters looser stops. Do not tune
+  `exit.stop_multiplier` on model-priced replay alone; cross-check on the MC,
+  and say so in the report. Days priced from recorded chains do not carry this
+  bias (the replay meta's `source_days` tells you how many there are).
+
+**Comparability.** Results from before the realism defaults (calibrated
+commissions and stop slippage, stops filled at the mark, the in-bar low
+check, mid entries) are not comparable with later runs, MC or replay: re-run
+the baseline before reusing an old experiment.
 
 ## Reading order
 
