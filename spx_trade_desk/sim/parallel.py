@@ -15,7 +15,7 @@ shipped too, so a worker never reads the fill calibration itself.
 """
 import multiprocessing as mp
 import os
-from typing import List, Optional
+from typing import List
 
 import numpy as np
 
@@ -69,14 +69,13 @@ def resolve_workers(cfg: SimRunConfig, n_tasks: int) -> int:
 def compute_chunk(payload: tuple) -> dict:
     """Evaluate one (cell, chunk) task; the worker entry point.
 
-    Payload is a picklable tuple (see ``chunk_payloads``; a trailing ``costs``
-    element is optional, None resolves them in-process); returns the
+    Payload is the fixed 12-element picklable tuple of ``chunk_payloads`` (its last
+    element is the run's ``engine.resolve_costs`` result); returns the
     trial list plus this chunk's market paths for the first cell (the SPX fan
     is strategy-agnostic, so only one cell needs to ship them back).
     """
     (cfg, model, strategy, children, ladder, source, cell,
-     ci, ch, n_here, spot0, *rest) = payload
-    costs = rest[0] if rest else None
+     ci, ch, n_here, spot0, costs) = payload
     seed_seq = np.random.SeedSequence(entropy=cfg.seed, spawn_key=(ci, ch))
     paths = simulate_chunk(model, cfg, spot0, n_here, seed_seq)
     if cfg.mode == "family" and children:
@@ -99,7 +98,7 @@ def compute_chunk(payload: tuple) -> dict:
 def chunk_payloads(cfg: SimRunConfig, model: CalibratedModel, strategy: Strategy,
                    children: List[Strategy], ladder: np.ndarray,
                    source: PriceSource, cells: List[dict], n_chunks: int,
-                   spot0: float, costs: Optional[tuple] = None) -> List[tuple]:
+                   spot0: float, costs: tuple) -> List[tuple]:
     """Cartesian (cell, chunk) task list in the serial execution order."""
     out = []
     for ci, cell in enumerate(cells):

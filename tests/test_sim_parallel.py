@@ -198,7 +198,17 @@ def test_compute_chunk_is_deterministic():
     source = jobs.ZModelSource(jobs.build_pricing_model(model, cfg), cfg.steps_per_day(),
                                jobs.BAR_SECONDS[cfg.bar_size])
     cell = {"sl_multiplier": None, "k": None}
-    a = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0))
-    b = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0))
+    costs = jobs.resolve_costs(cfg)
+    a = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0, costs))
+    b = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0, costs))
     assert [t.pnl for t in a["trials"]] == [t.pnl for t in b["trials"]]
     assert (a["spots"] == b["spots"]).all()
+
+
+def test_compute_chunk_rejects_a_payload_without_costs():
+    """Costs are resolved once in the parent; a payload without them fails loudly instead
+    of letting a worker read the fill calibration itself."""
+    cfg = _cfg()
+    with pytest.raises(ValueError):
+        parallel.compute_chunk((cfg, None, None, [], None, None,
+                                {"sl_multiplier": None, "k": None}, 0, 0, 20, SPOT0))

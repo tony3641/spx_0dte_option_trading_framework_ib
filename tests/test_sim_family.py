@@ -168,3 +168,25 @@ def test_family_all_logic_raises():
     import pytest
     with pytest.raises(ValueError):
         run_family(_model(), cfg, _parent(), [child], _paths(), ladder)
+
+
+def test_family_chunk_commission_sums_root_and_child_commissions(monkeypatch):
+    """compute_chunk's family trials carry each path's root + children commission."""
+    from spx_trade_desk.sim import parallel
+    paths = _paths()
+    monkeypatch.setattr(parallel, "simulate_chunk", lambda *a, **k: paths)
+    cfg = SimRunConfig(strategy_name="P", bar_size="1m", mode="family",
+                       commission_per_contract=1.00, stop_slippage=1)
+    child = _child(TriggerSpec(kind="parent_exit_reason", params={"reason": "stop_loss"}))
+    ladder = np.arange(5100.0, 6900.0 + 2.5, 5.0)
+    costs = (1.00, 1.00, 0.05, [])
+    out = parallel.compute_chunk((cfg, _model(), _parent(mult=2.0), [child], ladder, None,
+                                  {"sl_multiplier": None, "k": None}, 0, 0, 6, 6000.0, costs))
+    results, total = run_family(_model(), cfg, _parent(mult=2.0), [child], paths, ladder,
+                                costs=costs)
+    expected = [results["P"][p].commission + results["C"][p].commission for p in range(6)]
+    assert [t.commission for t in out["trials"]] == expected
+    assert [t.pnl for t in out["trials"]] == [float(x) for x in total]
+    # paths 0-1: the parent stops (2 legs in + 2 out) and the child re-enters (2 legs in, more on exit)
+    assert results["C"][0].entered and expected[0] >= 4.0 + 2.0
+    assert expected[2] == 2.0                         # quiet path: parent entry legs only

@@ -17,7 +17,8 @@ from spx_trade_desk.sim.paths import SimPaths
 from spx_trade_desk.sim.price_source import PriceSource, Quote
 from spx_trade_desk.strategy.models import Condition, ExitRules, StopLoss, Strategy
 
-LADDER = np.array([5000.0, 5005.0])     # long 5000 / short 5005
+LADDER = np.array([5000.0, 5005.0])     # long 5000 / short 5005 (entry tests, 5 wide)
+WIDE = np.array([4980.0, 5005.0])       # exit tests: 25 wide, so the debit cap never binds
 LONG_I, SHORT_I = 0, 1
 STEPS = 6
 LEGACY = dict(commission_per_contract=0.0, stop_fill="trigger", stop_slippage=None,
@@ -69,17 +70,18 @@ def _paths(lows=None):
     return SimPaths(spots=spots, sigmas=np.full((1, STEPS), 0.0005), lows=lows)
 
 
-def _entry(credit=0.50, qty=1):
+def _entry(credit=0.50, qty=1, width=25.0):
     return EntryState(entered=np.array([True]), entry_minute=np.array([0], dtype=np.int32),
                       short_idx=np.array([SHORT_I], dtype=np.int32),
-                      long_idx=np.array([LONG_I], dtype=np.int32), width=np.array([5.0]),
+                      long_idx=np.array([LONG_I], dtype=np.int32), width=np.array([width]),
                       qty=np.array([qty], dtype=np.int32), fill_credit=np.array([credit]),
                       theo_credit=np.array([credit]))
 
 
-def _exit(cfg, mark_fn, paths=None, qty=1):
-    res = run_exits(None, cfg, _strategy(), paths if paths is not None else _paths(), LADDER,
-                    _entry(qty=qty), source=ScriptedSource(mark_fn))
+def _exit(cfg, mark_fn, paths=None, qty=1, ladder=WIDE):
+    res = run_exits(None, cfg, _strategy(), paths if paths is not None else _paths(), ladder,
+                    _entry(qty=qty, width=float(ladder[SHORT_I] - ladder[LONG_I])),
+                    source=ScriptedSource(mark_fn))
     return res[0]
 
 
@@ -98,6 +100,18 @@ def test_gap_through_stop_fills_at_mark():
     legacy = _exit(_cfg(**LEGACY), _gap)
     assert legacy.exit_reason == "stop" and legacy.exit_minute == 1
     assert legacy.exit_debit == pytest.approx(3.10)    # trigger + stop_extra
+
+
+def test_stop_debit_is_capped_at_the_spread_width():
+    # 5 wide: max(3.00, 4.98) + 1 tick = 5.03 would cost more than the vertical can be worth
+    cfg = _cfg(**dict(LEGACY, stop_fill="mark", stop_slippage=1))
+    r = _exit(cfg, lambda t, s: 1.00 if t == 0 else 4.98, ladder=LADDER)
+    assert r.exit_reason == "stop" and r.exit_debit == pytest.approx(5.00)
+    # the trigger fill is capped the same way: 0.83 x 6 = 4.98 trigger + 0.10 -> 5.00
+    trig = run_exits(None, _cfg(**LEGACY), _strategy(), _paths(), LADDER,
+                     _entry(credit=0.83, width=5.0),
+                     source=ScriptedSource(lambda t, s: 1.00 if t == 0 else 5.00))[0]
+    assert trig.exit_reason == "stop" and trig.exit_debit == pytest.approx(5.00)
 
 
 def test_mark_fill_never_better_than_the_trigger():

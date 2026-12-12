@@ -367,6 +367,7 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
                                    width=0.0, qty=0, fill_credit=0.0, exit_debit=0.0, pnl=0.0))
             continue
         si, li = int(entry.short_idx[p]), int(entry.long_idx[p])
+        spread_width = float(ladder[si] - ladder[li])          # a vertical never costs more to close
         fc = float(entry.fill_credit[p])
         qty = int(entry.qty[p])
         stop_level = fc * mult
@@ -388,8 +389,10 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
                     check = max(mark, float(put_lo[si] - put_lo[li]))   # the bar's worst mark
                 if check >= stop_level:
                     exit_t, exit_reason = t, "stop"
-                    # legacy: trigger + stop_extra, exactly; "mark": a gap fills at the gap
-                    exit_debit = (max(stop_level, check) if fill_at_mark else stop_level) + slip
+                    # legacy: trigger + stop_extra, exactly; "mark": a gap fills at the gap;
+                    # either way capped at the spread width (expiry caps at intrinsic)
+                    exit_debit = min(spread_width,
+                                     (max(stop_level, check) if fill_at_mark else stop_level) + slip)
                     break
             if tp_price is not None and mark <= tp_price:
                 exit_t, exit_reason = t, "take_profit"
