@@ -140,6 +140,22 @@ def _planted_rows(store, day, n, skew=None, beta=0.0, start=time(11, 30), step_s
     return rows
 
 
+def _iv_gaps(store, cal, rows, planted=None, beta=0.0) -> np.ndarray:
+    """(n, 2): log(fitted IV / planted IV) of each row's short and long leg at its entry bar,
+    the fitted IV with the calibration's skew, beta and gamma."""
+    out = []
+    for r in rows:
+        bars = history.load_day(r["entry_ts"].date(), root=store)
+        fit = HistoricalModelSource(bars, _tables(), skew=cal.skew, stress_beta=cal.stress["beta"],
+                                    stress_gamma=cal.stress["gamma"], stress_var="dd_high")
+        true = _src(bars, planted, beta)
+        t = _bar(bars, r["entry_ts"])
+        ks = np.array([r["k_short"], r["k_long"]])
+        out.append(np.log(fit.iv_cal(t, float(bars.close[t]), ks)
+                          / true.iv_cal(t, float(bars.close[t]), ks)))
+    return np.array(out)
+
+
 ZS = tuple(np.linspace(-4.0, -1.0, 7))
 WIDTHS = (5.0, 10.0, 15.0, 25.0)
 
@@ -148,25 +164,30 @@ WIDTHS = (5.0, 10.0, 15.0, 25.0)
 
 def test_per_leg_fit_recovers_planted_skew(store):
     """Entries priced with a planted level 0.1 and slope 0.08 in two tau buckets (at their
-    centres, 345 and 150 minutes) are recovered; buckets nothing touches stay at 0."""
+    centres, 345 and 150 minutes) are recovered where the strikes are: the fitted IV of each
+    leg matches the planted one. (Level is the correction at z = 0, outside the traded
+    strikes; the ridge splits the fitted correction between level and slope toward the
+    smaller pair, so the two are not recovered one by one.) Buckets nothing touches stay 0."""
     planted = _skew(0.1, 0.08)
     rows = []
     for day in (FEB_A, FEB_B):
         for start in (time(10, 14, 0), time(13, 29, 0)):        # bars 10:15 and 13:30
-            rows += _planted_rows(store, day, 40, planted, start=start, step_s=1, zs=ZS,
+            rows += _planted_rows(store, day, 100, planted, start=start, step_s=0.5, zs=ZS,
                                   widths=WIDTHS)
     cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
     sk = cal.skew
+    gaps = _iv_gaps(store, cal, rows, planted)
+    assert np.median(np.abs(gaps[:, 0])) < 0.03                # short legs
+    assert np.median(np.abs(gaps[:, 1])) < 0.03                # long legs
     for b in (B345, B150):
-        assert sk.level[b] == pytest.approx(0.1, abs=0.03)
-        assert sk.slope[b] == pytest.approx(0.08, abs=0.03)
+        assert sk.slope[b] > 0.03                              # the planted tilt's sign
     for b in (1, 3, 4, 5, 6):                                 # weight 0 on every sample
         assert abs(sk.level[b]) < 1e-6 and abs(sk.slope[b]) < 1e-6
     # beta and gamma (lambda 1) may take up a little of the shrunk level on calm-day stress
     assert cal.stress["beta"] < 0.05 and abs(cal.stress["gamma"]) < 0.05
     p = cal.provenance
-    assert p["rows"] == 160
-    assert p["skew_n_entries"][B345] == 80 and p["skew_n_entries"][B150] == 80
+    assert p["rows"] == 400
+    assert p["skew_n_entries"][B345] == 200 and p["skew_n_entries"][B150] == 200
     assert sum(p["skew_n_exits"]) == 0
     assert p["skew_lambda"] == 20.0 and p["beta_lambda"] == 1.0 and p["gamma_lambda"] == 1.0
     assert p["cost_after"] < p["cost_before"]
@@ -189,10 +210,10 @@ def test_shrinkage_keeps_sparse_entries_near_zero(store):
 
 
 def test_ridge_is_constant_per_skew_parameter(store):
-    """lambda = 20 on every level and slope, whatever the bucket's n. Two entries alone in a
-    bucket are shrunk from their planted 0.5 (by a log-price ridge: a spread's log mid moves
-    a few times a log-IV shift, so the shrinkage is weaker than 2 / (2 + 20) in IV units),
-    while 80 entries in another bucket are recovered."""
+    """lambda = 20 on every level and slope, whatever the bucket's n. Residuals are in IV
+    units (log-price residual / its sensitivity to a log-IV shift), so two entries alone in
+    a bucket at 0.5 shrink like the old sum / (n + 20): near 0.5 x 2 / 22. 80 entries in
+    another bucket are recovered."""
     rows = []
     for day in (FEB_A, FEB_B):
         rows += _planted_rows(store, day, 40, _skew(0.1), start=time(13, 29, 0), step_s=1,
@@ -201,8 +222,12 @@ def test_ridge_is_constant_per_skew_parameter(store):
                           zs=(-2.0, -1.0), widths=(10.0, 20.0))
     cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0,
                       stress_gamma=0.0)
-    assert cal.provenance["skew_lambda"] == 20.0
-    assert 0.0 < cal.skew.level[B345] < 0.35                  # planted 0.5, shrunk
+    p = cal.provenance
+    assert p["skew_lambda"] == 20.0
+    assert 0.0 < cal.skew.level[B345] < 0.1                   # planted 0.5, shrunk
+    assert p["resid_units"] == "log IV" and p["sensitivity_floor"] == 0.5
+    sens = p["sensitivity_median"]
+    assert sens["entries"] > 1.0 and sens["exits"] is None    # OTM spreads: > 1x IV
     assert cal.skew.level[B150] + cal.skew.slope[B150] * -2.5 == pytest.approx(0.1, abs=0.03)
 
 
@@ -413,7 +438,7 @@ def test_holdout_excludes_odd_months(store):
     mar = _planted_rows(store, MAR, 30, _skew(0.5), start=time(13, 29, 0), step_s=1, zs=ZS,
                         widths=WIDTHS)
     cal = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), stress_beta=0.0)
-    assert cal.skew.level[B150] == pytest.approx(0.15, abs=0.03)
+    assert np.median(np.abs(_iv_gaps(store, cal, feb, _skew(0.15))[:, 0])) < 0.03
     p = cal.provenance
     assert p["split"] == "odd-months" and p["rows"] == 30
     assert p["train_months"] == ["2024-02"] and p["holdout_months"] == ["2024-03"]
@@ -422,7 +447,8 @@ def test_holdout_excludes_odd_months(store):
     every = fillcal.fit(_frame(feb + mar), history_root=store, tables=_tables(), holdout="none",
                         stress_beta=0.0)
     assert every.provenance["rows"] == 60
-    assert 0.2 < every.skew.level[B150] < 0.45
+    shift = np.median(_iv_gaps(store, every, feb + mar)[:, 0])    # vs no correction
+    assert 0.2 < shift < 0.5                                   # between 0.15 and 0.5
     assert every.provenance["split"] == "none"
     assert every.provenance["holdout_months"] == []
     with pytest.raises(ValueError):

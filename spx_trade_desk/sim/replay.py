@@ -62,8 +62,9 @@ WORST_DAYS = 10
 DAY_COLUMNS = ("date", "traded", "skip_reason", "entry_time", "short", "long", "width", "qty",
                "fill_credit", "exit_reason", "exit_time", "exit_debit", "gross", "commission",
                "net", "source", "vix1d_entry")
-MODEL_CAVEAT = ("model exit pricing understates stop debits after selloffs; stop timing and "
-                "losses are optimistic on model-priced days")
+MODEL_CAVEAT = ("model-priced days: entry credits are fill-calibrated, but stops are "
+                "under-detected and late and stop debits are underpriced after selloffs, so "
+                "stop losses are understated")
 
 
 @dataclass

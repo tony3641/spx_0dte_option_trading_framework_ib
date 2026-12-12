@@ -27,12 +27,16 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
     on the bar containing the exit second.
 
   Each residual prices both legs through ``historical_source.leg_sigma_sim``, the same
-  definition the source marks with, so the fit cannot drift from pricing. A ridge prior
-  adds ``sqrt(lambda) x param`` per parameter: ``SKEW_LAMBDA`` (constant, the unit-weight
-  analogue of the old ``sum / (n + 20)`` shrinkage) for every level and slope,
-  ``BETA_LAMBDA`` for beta (bounded at >= 0) and ``GAMMA_LAMBDA`` for gamma (either sign).
-  Each sample's legs (uncorrected IV, z, BSM inputs)
-  are precomputed once; the optimizer only re-applies the correction.
+  definition the source marks with, so the fit cannot drift from pricing. Residuals are in
+  log-IV units: each log-price residual is divided by its sample's sensitivity
+  ``d log(model mid) / d log IV`` (a uniform shift of both legs, central difference at zero
+  correction, floored at ``SENSITIVITY_FLOOR`` so near-ATM samples cannot blow up), fixed
+  for the whole fit. A ridge prior adds ``sqrt(lambda) x param`` per parameter:
+  ``SKEW_LAMBDA`` for every level and slope (with IV-unit residuals, the same shrinkage as
+  the old ``sum / (n + 20)``), ``BETA_LAMBDA`` for beta (bounded at >= 0) and
+  ``GAMMA_LAMBDA`` for gamma (either sign). Each sample's legs (uncorrected IV, z, BSM
+  inputs) and sensitivity are precomputed once; the optimizer only re-applies the
+  correction.
 - **Exit slippage**: what a replay stop pays over the model mid. ``engine.run_exits`` fills a
   stop at the model mid mark + ``slip``, so the calibration measures exactly that gap: over
   put-spread early closes that are a spread price at their second (``same_second_close``),
@@ -90,6 +94,8 @@ GAMMA_LAMBDA = 1.0                # ridge lambda of the stress skew slope gamma
 LOSS = "soft_l1"                  # least_squares loss: robust to bad prints
 F_SCALE = 0.1                     # its soft margin, in log price
 MID_FLOOR = 1e-4                  # model spread mid floor inside the log residual
+SENSITIVITY_FLOOR = 0.5           # floor of d log(mid) / d log IV, the residual's IV-unit divisor
+SENSITIVITY_STEP = 1e-4           # log-IV step of its central difference
 TICK = 0.05                       # SPX spread tick, per spread
 HOLDOUTS = ("odd-months", "none")
 _SESSION_OPEN = time(9, 30)
@@ -281,6 +287,11 @@ def _robust_cost(r: np.ndarray) -> float:
     return float(0.5 * F_SCALE ** 2 * np.sum(2.0 * (np.sqrt(1.0 + u) - 1.0)))
 
 
+def _median_or_none(x) -> Optional[float]:
+    x = np.asarray(x, dtype=float)
+    return float(np.median(x)) if x.size else None
+
+
 def _med_abs(r) -> Optional[float]:
     r = np.asarray(r, dtype=float)
     return float(np.median(np.abs(r))) if r.size else None
@@ -404,13 +415,26 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         gamma = float(p[i_gamma]) if fit_gamma else float(stress_gamma)
         return p[:N_TAU], p[N_TAU:2 * N_TAU], beta, gamma
 
-    def data_resid(p: np.ndarray) -> np.ndarray:
+    def log_mid(sig) -> np.ndarray:
+        put = bsm_put(spot[:, None], strikes, T[:, None], rate, sig)
+        return np.log(np.maximum(put[:, 0] - put[:, 1], MID_FLOOR))
+
+    # each sample's d log(mid) / d log IV at zero correction: the residual's IV-unit divisor
+    h = SENSITIVITY_STEP
+    sens = np.maximum((log_mid(leg_sigma_sim(base, zs, tau[:, None], stress_log=h))
+                       - log_mid(leg_sigma_sim(base, zs, tau[:, None], stress_log=-h)))
+                      / (2.0 * h), SENSITIVITY_FLOOR)
+    log_target = np.log(target)
+
+    def price_resid(p: np.ndarray) -> np.ndarray:
         level, slope, beta, gamma = unpack(p)
         skew = SkewCorrection(tau_centers=centers, level=level, slope=slope)
         sig = leg_sigma_sim(base, zs, tau[:, None], skew=skew, stress_log=beta * x[:, None],
                             stress_slope=gamma * x[:, None])
-        put = bsm_put(spot[:, None], strikes, T[:, None], rate, sig)
-        return np.log(np.maximum(put[:, 0] - put[:, 1], MID_FLOOR) / target)
+        return log_mid(sig) - log_target
+
+    def data_resid(p: np.ndarray) -> np.ndarray:
+        return price_resid(p) / sens
 
     def resid(p: np.ndarray) -> np.ndarray:
         return np.concatenate([data_resid(p), prior_w * p])
@@ -435,6 +459,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     skew = SkewCorrection(tau_centers=centers, level=np.array(level, dtype=float),
                           slope=np.array(slope, dtype=float))
     d0, d1 = r0[:n], r1[:n]
+    q0, q1 = price_resid(p0), price_resid(p_hat)
 
     # --- commissions per contract per leg
     opens = entries[entries["is_train"] & (entries["open_comm"] > 0) & (entries["qty"] > 0)]
@@ -466,8 +491,14 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "gamma_lambda": GAMMA_LAMBDA,
         "cost_before": _robust_cost(r0),
         "cost_after": _robust_cost(r1),
+        "resid_units": "log IV",
+        "sensitivity_floor": SENSITIVITY_FLOOR,
+        "sensitivity_median": {"entries": _median_or_none(sens[~is_exit]),
+                               "exits": _median_or_none(sens[is_exit])},
         "resid_median_abs": {"entries": [_med_abs(d0[~is_exit]), _med_abs(d1[~is_exit])],
                              "exits": [_med_abs(d0[is_exit]), _med_abs(d1[is_exit])]},
+        "price_resid_median_abs": {"entries": [_med_abs(q0[~is_exit]), _med_abs(q1[~is_exit])],
+                                   "exits": [_med_abs(q0[is_exit]), _med_abs(q1[is_exit])]},
         "optimizer": {"nfev": nfev, "status": status},
         "tick": TICK,
         "stress_fixed": not fit_beta,
@@ -653,7 +684,7 @@ def _summary(cal: FillCalibration, out: Path) -> str:
 
     def fmt(x, nd=2):
         return "n/a" if x is None or not math.isfinite(x) else f"{x:.{nd}f}"
-    ra = p["resid_median_abs"]
+    ra, rq, sn = p["resid_median_abs"], p["price_resid_median_abs"], p["sensitivity_median"]
     lines = [f"fill calibration written to {out}",
              f"  split {p['split']}: train {len(p['train_months'])} months, "
              f"held out {len(p['holdout_months'])}",
@@ -665,9 +696,13 @@ def _summary(cal: FillCalibration, out: Path) -> str:
              f"  stress: {cal.stress['var']} beta {cal.stress['beta']:.4f}"
              f"{' (fixed)' if p['stress_fixed'] else ''}, gamma {cal.stress['gamma']:+.4f}"
              f"{' (fixed)' if p['stress_gamma_fixed'] else ''} on n={cal.stress['n']}",
-             f"  cost {fmt(p['cost_before'], 3)} -> {fmt(p['cost_after'], 3)}; median |log resid| "
-             f"entries {fmt(ra['entries'][0], 3)} -> {fmt(ra['entries'][1], 3)}, "
-             f"exits {fmt(ra['exits'][0], 3)} -> {fmt(ra['exits'][1], 3)}",
+             f"  cost {fmt(p['cost_before'], 3)} -> {fmt(p['cost_after'], 3)} (IV units); "
+             f"median sensitivity entries {fmt(sn['entries'])}, exits {fmt(sn['exits'])}",
+             f"  median |log-IV resid| entries {fmt(ra['entries'][0], 3)} -> "
+             f"{fmt(ra['entries'][1], 3)}, exits {fmt(ra['exits'][0], 3)} -> "
+             f"{fmt(ra['exits'][1], 3)}; |log-price resid| entries {fmt(rq['entries'][0], 3)} -> "
+             f"{fmt(rq['entries'][1], 3)}, exits {fmt(rq['exits'][0], 3)} -> "
+             f"{fmt(rq['exits'][1], 3)}",
              f"  slippage over the model mid: n={s['n']} median {fmt(s['median'])} "
              f"p90 {fmt(s['p90'])} ticks",
              f"  commissions: open rows {p['commission_open_rows']}, "
