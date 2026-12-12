@@ -14,17 +14,23 @@ as the z-model reads it) and c is an optional fill-calibrated skew correction
 (``stress_beta``, default 0 = off, bit-identical to no stress term). BSM runs on the sim clock with sigma_sim = IV * CAL_TO_SIM and
 the sim-clock rate, like ``PricingModel``; the half-spread comes from the tables.
 
+``RecordedChainSource`` replays the day's recorded chain-library snapshots on the same
+clock and falls back to a ``HistoricalModelSource`` per strike and per bar.
+
 Read-only: nothing here touches IB.
 """
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.optimize import brentq
 
 from spx_trade_desk.sim.clock import CAL_TO_SIM, sim_rate, t_cal, t_sim
+from spx_trade_desk.market.hours import ET
 from spx_trade_desk.sim.history import DayBars
+from spx_trade_desk.sim.library import fresh
 from spx_trade_desk.sim.price_source import Quote
 from spx_trade_desk.sim.pricing import RISK_FREE_RATE, bsm_put, bsm_put_delta
 from spx_trade_desk.sim.pricing_model import (SIGMA_MAX, SIGMA_MIN, half_spread_at, ratio_at,
@@ -175,3 +181,197 @@ class HistoricalModelSource:
         T = float(self.t_sim[t])
         iv = self._iv_sim(np.log(ladder / float(spot)), t)          # (M,)
         return bsm_put(float(spot), ladder, T, self.rate, iv)
+
+
+# ---------------------------------------------------------------- recorded chains
+
+HALF_TICK = 0.025               # half of the 0.05 SPXW tick: the half-spread floor
+IV_BRACKET = (1e-3, 8.0)        # calendar-unit IV bracket of the per-strike inversion
+_SQRT2 = math.sqrt(2.0)
+
+
+def _put_scalar(S: float, K: float, T: float, r: float, sig: float) -> float:
+    """Scalar ``bsm_put`` (same formula, math.erfc) for the root finder's inner loop."""
+    st = sig * math.sqrt(T)
+    d1 = (math.log(S / K) + (r + 0.5 * sig * sig) * T) / st
+    d2 = d1 - st
+    return K * math.exp(-r * T) * 0.5 * math.erfc(d2 / _SQRT2) - S * 0.5 * math.erfc(d1 / _SQRT2)
+
+
+@dataclass
+class _Snapshot:
+    ts: np.datetime64                    # ET-naive, seconds
+    spot: float
+    T: float                             # sim-clock years to the close at the snapshot
+    puts: Dict[float, Tuple[float, float]]   # strike -> (mid, half-spread), usable rows only
+
+
+def _snapshot_ts(rec: dict) -> Optional[datetime]:
+    try:
+        ts = datetime.fromisoformat(rec["ts"])
+    except (KeyError, ValueError, TypeError):
+        return None
+    return ts.astimezone(ET).replace(tzinfo=None) if ts.tzinfo else ts
+
+
+def _usable_snapshots(records: Sequence[dict], day: DayBars) -> List[_Snapshot]:
+    """The day's usable snapshots, oldest first: the day's own 0DTE expiry, a positive spot,
+    before the session close, and at least one put row with bid > 0, ask >= bid and a fresh
+    quote (``library.fresh``)."""
+    expiry = f"{day.day:%Y%m%d}"
+    close = datetime.combine(day.day, day.session_close)
+    out = []
+    for rec in records:
+        if rec.get("expiry") != expiry:
+            continue
+        ts = _snapshot_ts(rec)
+        spot = rec.get("spot")
+        if ts is None or ts.date() != day.day or not spot or not (spot > 0):
+            continue
+        tau = (close - ts).total_seconds() / 60.0
+        if not tau > 0.0:
+            continue
+        puts: Dict[float, Tuple[float, float]] = {}
+        for r in rec.get("rows") or []:
+            k, bid, ask = r.get("k"), r.get("bid"), r.get("ask")
+            if (r.get("r") != "P" or k is None or bid is None or ask is None
+                    or not (bid > 0) or not (ask >= bid) or not fresh(r)):
+                continue
+            puts.setdefault(round(float(k), 4), ((bid + ask) / 2.0, (ask - bid) / 2.0))
+        if puts:
+            out.append(_Snapshot(ts=np.datetime64(ts, "s"), spot=float(spot),
+                                 T=float(t_sim(tau)), puts=puts))
+    out.sort(key=lambda s: s.ts)
+    return out
+
+
+def _snapshot_of_bar(snaps: Sequence[_Snapshot], day: DayBars, max_age_min: float) -> np.ndarray:
+    """Per bar, the index of the latest usable snapshot at or before the bar's close label
+    and at most ``max_age_min`` older than it; -1 when there is none."""
+    bars = np.asarray(day.ts, dtype="datetime64[m]").astype("datetime64[s]")
+    if not snaps:
+        return np.full(len(bars), -1, dtype=int)
+    st = np.array([s.ts for s in snaps], dtype="datetime64[s]")
+    idx = np.searchsorted(st, bars, side="right") - 1
+    ok = idx >= 0
+    age = (bars - st[np.maximum(idx, 0)]).astype("timedelta64[s]").astype(float) / 60.0
+    return np.where(ok & (age <= float(max_age_min)), idx, -1)
+
+
+def recorded_coverage(records: Sequence[dict], day: DayBars, max_age_min: float = 5.0) -> float:
+    """Share of the day's bars that would choose a usable snapshot."""
+    n = len(day.ts)
+    if n == 0:
+        return 0.0
+    sel = _snapshot_of_bar(_usable_snapshots(records, day), day, max_age_min)
+    return float(np.count_nonzero(sel >= 0)) / n
+
+
+class RecordedChainSource:
+    """Replay of one day's recorded SPXW chain snapshots, model fallback per strike/bar.
+
+    Bar t uses the latest usable snapshot at or before its close label, at most
+    ``max_age_min`` old. Sticky strike: each put's calendar IV is implied from the
+    snapshot's bid/ask mid at the snapshot's own spot and time to the close (``brentq`` on
+    ``IV_BRACKET``), then re-priced with BSM at the bar's spot and tau on the fallback's sim
+    clock and rate; delta uses the same IV. Half-spread = the snapshot's half-width,
+    floored at half a tick. The expiry bar prices at intrinsic, like the fallback.
+
+    A strike the snapshot lacks, an unusable row (no bid, crossed, stale) or a failed
+    inversion takes the fallback's values for that strike; a bar with no usable snapshot
+    takes the full fallback. ``bars_recorded`` / ``bars_model`` count distinct bars quoted
+    or marked so far: recorded when at least one strike came from a snapshot.
+    """
+
+    def __init__(self, day: DayBars, records: list, fallback: HistoricalModelSource,
+                 max_age_min: float = 5.0):
+        self.day = day
+        self.fallback = fallback
+        self.max_age_min = float(max_age_min)
+        self.steps = fallback.steps
+        self.rate = fallback.rate
+        self.bar_seconds = fallback.bar_seconds
+        self.tau_min = fallback.tau_min
+        self.t_sim = fallback.t_sim
+        self.snapshots = _usable_snapshots(records, day)
+        self.snap_of_bar = _snapshot_of_bar(self.snapshots, day, self.max_age_min)
+        self._iv: Dict[Tuple[int, float], float] = {}          # (snapshot, strike) -> sigma_sim
+        self._ladder: Dict[Tuple[int, bytes], tuple] = {}      # (snapshot, ladder) -> columns
+        self._rec_bars: set = set()
+        self._model_bars: set = set()
+
+    @property
+    def bars_recorded(self) -> int:
+        return len(self._rec_bars)
+
+    @property
+    def bars_model(self) -> int:
+        return len(self._model_bars - self._rec_bars)
+
+    def _sigma(self, i: int, k: float) -> float:
+        """Sim-clock sigma implied by snapshot i's put mid at strike k (nan: unusable)."""
+        key = (i, k)
+        if key not in self._iv:
+            snap = self.snapshots[i]
+            got = snap.puts.get(k)
+            sig = math.nan
+            if got is not None:
+                mid = got[0]
+                f = lambda iv: _put_scalar(snap.spot, k, snap.T, self.rate, iv * CAL_TO_SIM) - mid
+                lo, hi = IV_BRACKET
+                try:
+                    if f(lo) * f(hi) < 0.0:
+                        sig = float(brentq(f, lo, hi, xtol=1e-12)) * CAL_TO_SIM
+                except (ValueError, ZeroDivisionError, OverflowError):
+                    sig = math.nan
+            self._iv[key] = sig
+        return self._iv[key]
+
+    def _columns(self, t: int, ladder: np.ndarray):
+        """(snapshot index, usable mask, sigma_sim, half-spread) for the ladder at bar t,
+        or None when bar t has no snapshot or no usable ladder strike."""
+        i = int(self.snap_of_bar[t])
+        if i < 0:
+            return None
+        key = (i, ladder.tobytes())
+        if key not in self._ladder:
+            snap = self.snapshots[i]
+            ks = [round(float(k), 4) for k in ladder]
+            sig = np.array([self._sigma(i, k) for k in ks], dtype=float)
+            use = np.isfinite(sig)
+            half = np.array([max(snap.puts[k][1], HALF_TICK) if u else math.nan
+                             for k, u in zip(ks, use)], dtype=float)
+            self._ladder[key] = (use, sig, half) if use.any() else None
+        return self._ladder[key]
+
+    def _count(self, t: int, recorded: bool) -> None:
+        (self._rec_bars if recorded else self._model_bars).add(int(t))
+
+    def quote(self, t: int, spot: np.ndarray, ladder: np.ndarray, sigma=None) -> Quote:
+        ladder = np.asarray(ladder, dtype=float)
+        ref = self.fallback.quote(t, spot, ladder, sigma)
+        cols = self._columns(t, ladder)
+        self._count(t, cols is not None)
+        if cols is None:
+            return ref
+        use, sig, half = cols
+        spot = np.asarray(spot, dtype=float)
+        T = float(self.t_sim[t])
+        s = np.where(use, sig, 1.0)[None, :]
+        put = bsm_put(spot, ladder[None, :], T, self.rate, s)
+        delta = bsm_put_delta(spot, ladder[None, :], T, self.rate, s)
+        return Quote(mid=np.where(use, put, ref.mid),
+                     half_spread=np.where(use, half, ref.half_spread),
+                     delta=np.where(use, delta, ref.delta))
+
+    def mark(self, t: int, spot: float, ladder: np.ndarray, sigma=None) -> np.ndarray:
+        ladder = np.asarray(ladder, dtype=float)
+        ref = self.fallback.mark(t, spot, ladder, sigma)
+        cols = self._columns(t, ladder)
+        self._count(t, cols is not None)
+        if cols is None:
+            return ref
+        use, sig, _ = cols
+        put = bsm_put(float(spot), ladder, float(self.t_sim[t]), self.rate,
+                      np.where(use, sig, 1.0))
+        return np.where(use, put, ref)

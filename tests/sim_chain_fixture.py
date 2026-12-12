@@ -93,6 +93,33 @@ def write_day(root, day: str = "20300304", *, seed: int = 0, spot0: float = 6000
     return path
 
 
+def put_record(ts: datetime, spot: float, strikes, iv, half=0.10, *, expiry: str = None,
+               stale=(), close: datetime = None) -> dict:
+    """One record whose puts are BSM-priced (calendar clock, rate R) at the given calendar
+    IV, a scalar or one per strike; bid/ask = mid -/+ ``half`` (scalar or per strike).
+    ``ts`` is ET-aware; ``close`` defaults to 16:00 ET that day. Calls by parity."""
+    close = close or ts.replace(hour=16, minute=0, second=0, microsecond=0)
+    tau = (close - ts).total_seconds() / 60.0
+    T = float(t_cal(tau))
+    k = np.asarray(strikes, dtype=float)
+    ivs = np.broadcast_to(np.asarray(iv, dtype=float), k.shape)
+    halves = np.broadcast_to(np.asarray(half, dtype=float), k.shape)
+    put = bsm_put(spot, k, T, R, ivs)
+    dput = bsm_put_delta(spot, k, T, R, ivs)
+    rows = []
+    for i, kk in enumerate(k):
+        call = float(put[i]) + spot - float(kk) * math.exp(-R * T)
+        for right, mid, delta in (("P", float(put[i]), float(dput[i])),
+                                  ("C", call, float(dput[i]) + 1.0)):
+            rows.append({"k": float(kk), "r": right, "bid": mid - float(halves[i]),
+                         "ask": mid + float(halves[i]), "last": None, "iv": float(ivs[i]),
+                         "delta": delta, "gamma": None, "oi": 100, "vol": 10,
+                         "age_s": 999.0 if float(kk) in stale else 0.0, "src": "poll"})
+    return {"v": 1, "ts": ts.isoformat(timespec="seconds"),
+            "expiry": expiry or f"{ts:%Y%m%d}", "spot": float(spot), "vix": 15.0,
+            "vix1d": VIX1D_PREV, "source": "standalone", "rows": rows}
+
+
 TRUTH_MIDS = (0.25, 0.75, 1.5, 2.5, 4.0, 7.5, 15.0, 30.0)   # one representative mid per MID bucket
 
 
