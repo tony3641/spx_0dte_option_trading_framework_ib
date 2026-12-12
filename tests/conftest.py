@@ -667,8 +667,9 @@ def _isolate_fill_calibration(tmp_path_factory, monkeypatch):
     """Tests and tracked baselines never read the developer's history store or fill
     calibration: both point at paths that don't exist, so "calibrated" falls back."""
     from spx_trade_desk import resources
-    from spx_trade_desk.sim import fillcal
+    from spx_trade_desk.sim import fillcal, history
     missing = tmp_path_factory.getbasetemp() / "no_history"
     monkeypatch.setattr(resources, "HISTORY_DIR", missing)
+    monkeypatch.setattr(history, "HISTORY_DIR", missing)
     monkeypatch.setattr(resources, "FILL_CALIBRATION_PATH", missing / "fill_calibration.json")
     monkeypatch.setattr(fillcal, "FILL_CALIBRATION_PATH", missing / "fill_calibration.json")
