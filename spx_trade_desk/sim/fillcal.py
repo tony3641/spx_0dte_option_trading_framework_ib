@@ -32,10 +32,13 @@ writes ``FILL_CALIBRATION_PATH`` = ``data/history/fill_calibration.json`` under 
   log-IV units: each log-price residual is divided by its sample's sensitivity
   ``d log(model mid) / d log IV`` (a uniform shift of both legs, central difference at zero
   correction, floored at ``SENSITIVITY_FLOOR`` so near-ATM samples cannot blow up), fixed
-  for the whole fit. A ridge prior adds ``sqrt(lambda) x param`` per parameter:
-  ``SKEW_LAMBDA`` for every level and slope (with IV-unit residuals, the same shrinkage as
-  the old ``sum / (n + 20)``), ``BETA_LAMBDA`` for beta (bounded at >= 0) and
-  ``GAMMA_LAMBDA`` for gamma (either sign). Each sample's legs (uncorrected IV, z, BSM
+  for the whole fit. Each bucket's level is a time-of-day curve plus a deviation,
+  ``level_b = a + b x log(tau_centre_b / 60) + d_b``, so the curve learns the common level
+  and the late-day rise from every entry. A ridge prior adds ``sqrt(lambda) x param`` per
+  parameter: ``CURVE_LAMBDA`` for a and b, ``SKEW_LAMBDA`` for every deviation d_b and
+  slope (with IV-unit residuals, the same shrinkage as the old ``sum / (n + 20)``, now
+  toward the curve), ``BETA_LAMBDA`` for beta (bounded at >= 0) and ``GAMMA_LAMBDA`` for
+  gamma (either sign). The stored per-bucket level is the curve plus its deviation. Each sample's legs (uncorrected IV, z, BSM
   inputs) and sensitivity are precomputed once; the optimizer only re-applies the
   correction.
 - **Exit slippage**: what a replay stop pays over the model mid. ``engine.run_exits`` fills a
@@ -89,7 +92,9 @@ logger = logging.getLogger(__name__)
 
 VERSION = 3                       # 2: the stress term; 3: the joint per-leg skew fit
 STRESS_VAR = "dd_high"            # historical_source.STRESS_VARS; chosen on the user's fills
-SKEW_LAMBDA = 20.0                # ridge lambda of every tau bucket's level and slope
+SKEW_LAMBDA = 20.0                # ridge lambda of every tau bucket's level deviation and slope
+CURVE_LAMBDA = 1.0                # ridge lambda of the level curve's a and b
+CURVE_TAU = 60.0                  # minutes at which the curve's log term is 0
 BETA_LAMBDA = 1.0                 # ridge lambda of the stress beta
 GAMMA_LAMBDA = 1.0                # ridge lambda of the stress skew slope gamma
 LOSS = "soft_l1"                  # robust loss of the data rows (the ridge rows stay quadratic)
@@ -429,16 +434,18 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     n_e = np.bincount(bucket[~is_exit], minlength=N_TAU)
     n_x = np.bincount(bucket[is_exit], minlength=N_TAU)
     fit_beta, fit_gamma = stress_beta is None, stress_gamma is None
-    i_beta = 2 * N_TAU                            # parameter order: level, slope, beta, gamma
+    log_tau = np.log(centers / CURVE_TAU)
+    i_beta = 2 + 2 * N_TAU                # parameter order: a, b, deviation, slope, beta, gamma
     i_gamma = i_beta + int(fit_beta)
-    prior_w = np.sqrt(np.concatenate([np.full(2 * N_TAU, SKEW_LAMBDA)]
+    prior_w = np.sqrt(np.concatenate([np.full(2, CURVE_LAMBDA), np.full(2 * N_TAU, SKEW_LAMBDA)]
                                      + ([[BETA_LAMBDA]] if fit_beta else [])
                                      + ([[GAMMA_LAMBDA]] if fit_gamma else [])))
 
     def unpack(p: np.ndarray):
         beta = float(p[i_beta]) if fit_beta else float(stress_beta)
         gamma = float(p[i_gamma]) if fit_gamma else float(stress_gamma)
-        return p[:N_TAU], p[N_TAU:2 * N_TAU], beta, gamma
+        level = p[0] + p[1] * log_tau + p[2:2 + N_TAU]
+        return level, p[2 + N_TAU:2 + 2 * N_TAU], beta, gamma
 
     def log_mid(sig) -> np.ndarray:
         put = bsm_put(spot[:, None], strikes, T[:, None], rate, sig)
@@ -464,7 +471,7 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
     def resid(p: np.ndarray) -> np.ndarray:
         return np.concatenate([_soft_l1_rows(data_resid(p)), prior_w * p])
 
-    p0 = np.zeros(2 * N_TAU + int(fit_beta) + int(fit_gamma))
+    p0 = np.zeros(2 + 2 * N_TAU + int(fit_beta) + int(fit_gamma))
     r0 = resid(p0)
     if n:
         lo = np.full(p0.shape, -np.inf)
@@ -504,11 +511,15 @@ def fit(fills, holdout: str = "odd-months", history_root=None,
         "skipped": int(sum(skipped.values())),
         "skipped_by_reason": dict(sorted(skipped.items())),
         "fit_days": len(set(used_days)),
-        "fit": "joint per-leg skew (level + slope x clip(z) per tau bucket), stress beta and "
+        "fit": "joint per-leg skew (level = time-of-day curve + deviation, + slope x clip(z) "
+               "per tau bucket), stress beta and "
                "stress skew slope gamma: least_squares on entries and stop exits, log-IV "
                f"residuals, {LOSS} (f_scale {F_SCALE}) on the data rows, quadratic ridge",
         "skew_level": _plain(list(skew.level)),
         "skew_slope": _plain(list(skew.slope)),
+        "level_curve": {"a": float(p_hat[0]), "b": float(p_hat[1]), "tau_ref": CURVE_TAU,
+                        "dev": _plain(list(p_hat[2:2 + N_TAU])), "lambda": CURVE_LAMBDA,
+                        "dev_lambda": SKEW_LAMBDA},
         "skew_z_clip": [skew.z_lo, skew.z_hi],
         "skew_n_entries": [int(v) for v in n_e],
         "skew_n_exits": [int(v) for v in n_x],
@@ -719,6 +730,9 @@ def _summary(cal: FillCalibration, out: Path) -> str:
              "  per tau bucket (level, slope, n entries + exits): " + "; ".join(
                  f"{lv:+.3f} {sl:+.3f} ({ne}+{nx})" for lv, sl, ne, nx in
                  zip(cal.skew.level, cal.skew.slope, p["skew_n_entries"], p["skew_n_exits"])),
+             "  level curve: " + (
+                 f"a {p['level_curve']['a']:+.3f}, b {p['level_curve']['b']:+.3f} x "
+                 f"log(tau / {p['level_curve']['tau_ref']:g})" if "level_curve" in p else "n/a"),
              f"  stress: {cal.stress['var']} beta {cal.stress['beta']:.4f}"
              f"{' (fixed)' if p['stress_fixed'] else ''}, gamma {cal.stress['gamma']:+.4f}"
              f"{' (fixed)' if p['stress_gamma_fixed'] else ''} on n={cal.stress['n']}",

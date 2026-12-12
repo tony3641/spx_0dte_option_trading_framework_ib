@@ -167,7 +167,8 @@ def test_per_leg_fit_recovers_planted_skew(store):
     centres, 345 and 150 minutes) are recovered where the strikes are: the fitted IV of each
     leg matches the planted one. (Level is the correction at z = 0, outside the traded
     strikes; the ridge splits the fitted correction between level and slope toward the
-    smaller pair, so the two are not recovered one by one.) Buckets nothing touches stay 0."""
+    smaller pair, so the two are not recovered one by one.) Buckets nothing touches sit on
+    the level curve with no slope."""
     planted = _skew(0.1, 0.08)
     rows = []
     for day in (FEB_A, FEB_B):
@@ -181,11 +182,17 @@ def test_per_leg_fit_recovers_planted_skew(store):
     assert np.median(np.abs(gaps[:, 1])) < 0.03                # long legs
     for b in (B345, B150):
         assert sk.slope[b] > 0.03                              # the planted tilt's sign
-    for b in (1, 3, 4, 5, 6):                                 # weight 0 on every sample
-        assert abs(sk.level[b]) < 1e-6 and abs(sk.slope[b]) < 1e-6
-    # beta and gamma (lambda 1 against 20) stand in for part of the level on calm-day
-    # stress; the leg IVs above (which include them) are what the data identify
-    assert cal.stress["beta"] < 0.15 and abs(cal.stress["gamma"]) < 0.1
+    curve = cal.provenance["level_curve"]
+    on_curve = curve["a"] + curve["b"] * np.log(np.asarray(TAU_CENTERS) / 60.0)
+    for b in (1, 3, 4, 5, 6):            # no sample weighs on them: the curve, no wiggle
+        assert sk.level[b] == pytest.approx(on_curve[b], abs=1e-6)
+        assert abs(sk.slope[b]) < 1e-6 and abs(curve["dev"][b]) < 1e-6
+    # the level curve (lambda 1) carries the common level, so beta no longer stands in for
+    # it; gamma (lambda 1 against a slope's 20) still stands in for part of the planted tilt
+    # on calm-day stress. The leg IVs above (which include both) are what the data identify
+    assert cal.stress["beta"] < 0.03 and abs(cal.stress["gamma"]) < 0.15
+    for b in (B345, B150):
+        assert sk.level[b] > 0.07                              # planted 0.1, near it
     p = cal.provenance
     assert p["rows"] == 800                                    # n large: ridge shrink ~5%
     assert p["skew_n_entries"][B345] == 400 and p["skew_n_entries"][B150] == 400
@@ -210,26 +217,53 @@ def test_shrinkage_keeps_sparse_entries_near_zero(store):
     assert abs(cal.skew.slope[B150]) < 0.05
 
 
-def test_ridge_is_constant_per_skew_parameter(store):
-    """lambda = 20 on every level and slope, whatever the bucket's n. Residuals are in IV
-    units (log-price residual / its sensitivity to a log-IV shift), so two entries alone in
-    a bucket at 0.5 shrink like the old sum / (n + 20): near 0.5 x 2 / 22. 80 entries in
-    another bucket are recovered."""
+# the bars whose tau is (nearly) each bucket centre: 345, 240, 150, 90, 45, 23, 8 minutes
+CENTRE_STARTS = (time(10, 14), time(11, 59), time(13, 29), time(14, 29), time(15, 14),
+                 time(15, 36), time(15, 51))
+NEAR = (-2.5, -2.0, -1.5, -1.0, -0.5)                  # strikes the last hour still prices
+
+
+def test_level_curve_absorbs_common_offset(store):
+    """Entries at a flat +0.2 with next to no drawdown in every bucket: the time-of-day curve
+    (lambda 1) carries the common level, so every bucket fits near 0.2 and beta (which could
+    stand in for a level only through the drawdown) stays near 0."""
     rows = []
-    for day in (FEB_A, FEB_B):
-        rows += _planted_rows(store, day, 40, _skew(0.1), start=time(13, 29, 0), step_s=1,
-                              zs=ZS, widths=WIDTHS)
+    for start in CENTRE_STARTS:
+        rows += _planted_rows(store, RISE, 30, _skew(0.2), start=start, step_s=1, zs=NEAR,
+                              widths=WIDTHS)
+    cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables())
+    assert cal.provenance["skew_n_entries"] == [30] * N_TAU
+    assert np.allclose(cal.skew.level, 0.2, atol=0.03)
+    assert cal.stress["beta"] < 0.03
+    curve = cal.provenance["level_curve"]
+    assert curve["a"] == pytest.approx(0.2, abs=0.03) and abs(curve["b"]) < 0.03
+    assert curve["lambda"] == 1.0 and curve["dev_lambda"] == 20.0
+
+
+def test_sparse_bucket_is_shrunk_toward_the_curve(store):
+    """lambda = 20 on each bucket's deviation from the curve and on each slope. Two entries
+    alone in a bucket at 0.5, among three well-sampled buckets at 0.1, fit near the curve
+    (about 0.1), not near their own 0.5. Residuals are in IV units."""
+    rows = []
+    for start in CENTRE_STARTS[2:5]:                                # 150, 90, 45 minutes
+        for day in (FEB_A, FEB_B):
+            rows += _planted_rows(store, day, 30, _skew(0.1), start=start, step_s=1, zs=NEAR,
+                                  widths=WIDTHS)
     rows += _planted_rows(store, FEB_A, 2, _skew(0.5), start=time(10, 14, 0), step_s=1,
                           zs=(-2.0, -1.0), widths=(10.0, 20.0))
     cal = fillcal.fit(_frame(rows), history_root=store, tables=_tables(), stress_beta=0.0,
                       stress_gamma=0.0)
     p = cal.provenance
     assert p["skew_lambda"] == 20.0
-    assert 0.0 < cal.skew.level[B345] < 0.1                   # planted 0.5, shrunk
+    curve = p["level_curve"]
+    on_curve = curve["a"] + curve["b"] * math.log(TAU_CENTERS[B345] / 60.0)
+    assert cal.skew.level[B345] < 0.2                          # planted 0.5: near the curve
+    assert abs(cal.skew.level[B345] - on_curve) < 0.1          # the deviation is shrunk
+    for b in (2, 3, 4):
+        assert cal.skew.level[b] == pytest.approx(0.1, abs=0.03)
     assert p["resid_units"] == "log IV" and p["sensitivity_floor"] == 0.5
     sens = p["sensitivity_median"]
     assert sens["entries"] > 1.0 and sens["exits"] is None    # OTM spreads: > 1x IV
-    assert cal.skew.level[B150] + cal.skew.slope[B150] * -2.5 == pytest.approx(0.1, abs=0.03)
 
 
 def test_ridge_stays_quadratic_under_the_robust_loss(store):
