@@ -243,6 +243,50 @@ def test_load_run_rejects_unsafe_ids():
             lab_jobs.load_run(bad)
 
 
+def test_finished_jobs_pruned_to_the_recent_ten_in_memory():
+    lab_jobs.register("quick", lambda params, ctx: {})
+    ids = []
+    for _ in range(12):
+        out = lab_jobs.start_job("quick", {})
+        ids.append(out["job_id"])
+        assert _wait_terminal(out["job_id"])["state"] == "done"
+        _wait_slot_free()                        # released in the runner's finally
+    assert ids[-1] in lab_jobs._registry
+    assert ids[0] not in lab_jobs._registry      # the oldest finished job was dropped
+    assert ids[1] in lab_jobs._registry
+    assert len(lab_jobs._registry) <= 11         # 10 kept + the newest before the next prune
+
+
+def test_runner_cannot_change_the_persisted_params():
+    def mutate(params, ctx):
+        params["strategy"]["name"] = "Changed"
+        params["children"].append({"name": "Kid", "direction": "bull_put", "conditions": []})
+        params["added"] = True
+        return {}
+
+    lab_jobs.register("mutate", mutate)
+    out = lab_jobs.start_job("mutate", {"strategy": _strategy_dict(), "children": []})
+    assert _wait_terminal(out["job_id"])["state"] == "done"
+    stored = lab_jobs.load_run(out["job_id"])["params"]
+    assert stored["strategy"]["name"] == "MyStrategy"
+    assert stored["children"] == [] and "added" not in stored
+
+
+def test_get_result_is_scrubbed():
+    def numpy_result(params, ctx):
+        return {"count": np.int64(3), "flag": np.bool_(True), "nan": float("nan"),
+                "when": np.datetime64("2026-01-02")}
+
+    lab_jobs.register("numpy", numpy_result)
+    out = lab_jobs.start_job("numpy", {})
+    assert _wait_terminal(out["job_id"])["state"] == "done"
+    result = lab_jobs.get_result(out["job_id"])
+    assert result["count"] == 3 and isinstance(result["count"], int)
+    assert result["flag"] is True and isinstance(result["flag"], bool)
+    assert result["nan"] is None
+    assert isinstance(result["when"], str)
+
+
 def test_progress_pushes_lab_progress_through_the_loop():
     sent, scheduled = [], []
 

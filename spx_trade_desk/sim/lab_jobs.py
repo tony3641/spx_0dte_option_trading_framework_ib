@@ -27,6 +27,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -60,6 +61,7 @@ class JobContext:
 _RUNNERS: Dict[str, Callable[[dict, JobContext], dict]] = {}
 _registry: Dict[str, dict] = {}
 _lock = threading.Lock()
+_seq = count()                   # insertion order for the in-memory registry (clock-free)
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +91,8 @@ def _prune_registry(max_keep: int = _REGISTRY_MAX_KEPT) -> None:
     if max_keep < 1:
         return
     with _lock:
-        finished = sorted((job["created"], job_id) for job_id, job in _registry.items()
+        finished = sorted((job.get("seq", 0), job_id)
+                          for job_id, job in _registry.items()
                           if job["state"] in _TERMINAL_STATES)
         for _, job_id in finished[:-max_keep]:
             _registry.pop(job_id, None)
@@ -103,9 +106,9 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
     another heavy job (a lab job or the Monte Carlo) holds the shared slot. ``loop`` and
     ``broadcast`` are the browser bridge; without them (scripts) progress stays internal.
     """
-    runner = _RUNNERS.get(kind)
-    if runner is None:
+    if not isinstance(kind, str) or kind not in _RUNNERS:
         raise ValueError(f"unknown job kind '{kind}'")
+    runner = _RUNNERS[kind]
     if not isinstance(params, dict):
         raise ValueError("job params must be an object")
     params = copy.deepcopy(params)
@@ -123,7 +126,8 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
         job = dict(job_id=job_id, kind=kind, state="queued", progress=0.0, message="",
                    result=None, cancelled=False, params=params, tmpdir=tmpdir,
                    loop=loop, broadcast=broadcast,
-                   created=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                   created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   seq=next(_seq))              # insertion order for the in-memory prune
         _prune_registry()
         with _lock:
             _registry[job_id] = job
@@ -134,8 +138,9 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
         raise
 
     try:
-        threading.Thread(target=_execute, args=(job_id, runner, state, ib),
-                         daemon=True).start()
+        # The job dict is the thread's own reference: a reset() that clears the registry
+        # must not kill the worker before its finally can remove the tmpdir and the slot.
+        threading.Thread(target=_execute, args=(job, runner, state, ib), daemon=True).start()
     except Exception as e:
         # A failed start would strand the slot and a queued job that never runs.
         jobs.release_slot(job_id)
@@ -144,9 +149,9 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
     return {"job_id": job_id}
 
 
-def _execute(job_id: str, runner: Callable[[dict, JobContext], dict], state, ib) -> None:
+def _execute(job: dict, runner: Callable[[dict, JobContext], dict], state, ib) -> None:
     """Worker-thread body: run the kind, persist a done run, always clean up."""
-    job = _registry[job_id]
+    job_id = job["job_id"]
 
     def progress(value, message):
         job["progress"], job["message"] = float(value), str(message)
@@ -158,16 +163,16 @@ def _execute(job_id: str, runner: Callable[[dict, JobContext], dict], state, ib)
         job["state"] = "running"
         # The runner gets its own copy: a kind that consumes params must not change the
         # persisted snapshot.
-        job["result"] = runner(copy.deepcopy(job["params"]), ctx)
+        result = runner(copy.deepcopy(job["params"]), ctx)
         if job["cancelled"]:
-            job["state"] = "cancelled"
+            job["result"], job["state"] = result, "cancelled"
         else:
             try:
-                _persist(job)            # before the state flips: done implies persisted
+                _persist(job, result)    # before the result/state flip: done implies persisted
             except Exception:
                 # The run itself succeeded; a disk problem must not turn it into an error.
                 logger.exception("lab job %s finished but could not be saved", job_id)
-            job["state"] = "done"
+            job["result"], job["state"] = result, "done"
     except Exception as e:
         logger.exception("lab job %s failed", job_id)
         job["state"], job["message"] = "error", str(e)
@@ -203,7 +208,12 @@ def get_status(job_id: str) -> dict:
 
 
 def get_result(job_id: str):
-    return _registry[job_id]["result"]    # None while the job runs
+    job = _registry[job_id]
+    if job["state"] not in _TERMINAL_STATES:
+        return None                       # running: /result is 409, never a half-built payload
+    # Scrubbed like the persisted copy: a kind may hand back numpy/pandas values, and the
+    # result route must not depend on which one ran.
+    return _scrub(job["result"])
 
 
 def cancel(job_id: str) -> bool:
@@ -217,7 +227,7 @@ def cancel(job_id: str) -> bool:
 def active_job() -> Optional[dict]:
     """The queued or running job (the page-reload recovery path), or None."""
     with _lock:
-        active = [(job["created"], job_id, job) for job_id, job in _registry.items()
+        active = [(job.get("seq", 0), job_id, job) for job_id, job in _registry.items()
                   if job["state"] in _ACTIVE_STATES]
     if not active:
         return None
@@ -307,8 +317,7 @@ def _scrub(value):
     return str(value)
 
 
-def _persist(job: dict) -> None:
-    result = job.get("result")
+def _persist(job: dict, result) -> None:
     params = job.get("params") if isinstance(job.get("params"), dict) else {}
     holdout = result.get("holdout") if isinstance(result, dict) else None
     record = {
@@ -329,8 +338,8 @@ def _persist(job: dict) -> None:
     _prune_runs()
 
 
-def _prune_runs(keep: int = _RUNS_KEPT) -> None:
-    """Keep the newest ``keep`` run files, ordered by their stored ``created`` field."""
+def _scan_runs() -> List[tuple]:
+    """Readable run files as ``(created, mtime, data, path)`` tuples (unreadable skipped)."""
     entries = []
     for path in _runs_dir().glob("*.json"):
         try:
@@ -338,9 +347,17 @@ def _prune_runs(keep: int = _RUNS_KEPT) -> None:
             mtime = path.stat().st_mtime
         except (OSError, ValueError):
             continue
-        created = data.get("created") if isinstance(data, dict) else None
-        entries.append((str(created or ""), mtime, path))
-    for _, _, path in sorted(entries)[:max(0, len(entries) - keep)]:
+        if not isinstance(data, dict):
+            continue
+        entries.append((str(data.get("created") or ""), mtime, data, path))
+    return entries
+
+
+def _prune_runs(keep: int = _RUNS_KEPT) -> None:
+    """Keep the newest ``keep`` run files, ordered by their stored ``created`` field."""
+    entries = _scan_runs()
+    oldest_first = sorted(entries, key=lambda entry: (entry[0], entry[1]))
+    for _, _, _, path in oldest_first[:max(0, len(entries) - keep)]:
         try:
             path.unlink()
         except OSError:
@@ -362,21 +379,10 @@ def load_run(run_id: str) -> dict:
 
 def recent_runs(limit: int = 20) -> List[dict]:
     """Summaries of the stored runs, newest first (no uploads or statement data)."""
-    entries = []
-    for path in _runs_dir().glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            mtime = path.stat().st_mtime
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict):
-            continue
-        entries.append((str(data.get("created") or ""), mtime, {
-            "run_id": data.get("run_id", path.stem),
-            "kind": data.get("kind"),
-            "created": data.get("created"),
-            "strategy_name": _strategy_name(data.get("params")),
-            "holdout_active": bool(data.get("holdout_active")),
-        }))
-    entries.sort(key=lambda entry: (entry[0], entry[1]), reverse=True)
-    return [entry[2] for entry in entries[:max(0, limit)]]
+    entries = sorted(_scan_runs(), key=lambda entry: (entry[0], entry[1]), reverse=True)
+    return [{"run_id": data.get("run_id", path.stem),
+             "kind": data.get("kind"),
+             "created": data.get("created"),
+             "strategy_name": _strategy_name(data.get("params")),
+             "holdout_active": bool(data.get("holdout_active"))}
+            for _, _, data, path in entries[:max(0, limit)]]

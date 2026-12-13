@@ -115,7 +115,10 @@ GJR-GARCH + Student-t paths. There is no strategy picker on the page: the draft 
 of the Lab chooses what runs, and the data source, path count, seed and dials sit under
 "Run settings". When you edit the draft after a run, a banner says the numbers are from the earlier
 version; they stay visible until you run again. It only **reads** `Strategy` objects: it never
-places orders or touches live trading state.
+places orders or touches live trading state. Heavy Lab jobs run one at a time through a shared
+runner: a second request is refused with a message naming the job already running, and every
+finished run is saved to `reports/output/lab/` (local and gitignored), so its inputs and result
+survive a page reload and a server restart.
 
 Here's what the report it produces looks like:
 

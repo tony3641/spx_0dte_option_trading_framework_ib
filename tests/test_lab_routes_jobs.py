@@ -72,6 +72,8 @@ def test_unknown_kind_and_bad_params_400(client):
     assert r.status_code == 400 and "nope" in r.json()["detail"]
     r = client.post("/api/lab/jobs", json={"kind": "echo", "params": [1, 2]})
     assert r.status_code == 400 and "params" in r.json()["detail"]
+    r = client.post("/api/lab/jobs", json={"kind": ["replay"], "params": {}})
+    assert r.status_code == 400 and "unknown job kind" in r.json()["detail"]
     assert client.post("/api/lab/jobs", json={"params": {}}).status_code == 400
     assert client.get("/api/lab/jobs/unknown").status_code == 404
     assert client.get("/api/lab/jobs/unknown/result").status_code == 404
@@ -153,6 +155,9 @@ def test_active_job_recoverable_after_reload(client):
     assert active["kind"] == "slowkind"
     assert active["state"] in ("queued", "running")
     assert active["progress"] == pytest.approx(0.1)
+    # A running job has no result yet: /result is 409, not 200 with a half-built payload.
+    rr = client.get(f"/api/lab/jobs/{job_id}/result")
+    assert rr.status_code == 409 and rr.json()["detail"] == "job not finished"
 
     release.set()
     assert _poll(client, job_id)["state"] == "done"
@@ -171,6 +176,7 @@ def test_runs_routes_list_and_reload(client):
     listing = client.get("/api/lab/runs").json()["runs"]
     assert listing[0]["run_id"] == job_id
     assert listing[0]["strategy_name"] == "MyStrategy"
+    assert listing[0]["holdout_active"] is False
     stored = client.get(f"/api/lab/runs/{job_id}").json()
     assert stored["run_id"] == job_id and stored["result"]["n"] == 1
     assert client.get("/api/lab/runs/bad.id").status_code == 404
