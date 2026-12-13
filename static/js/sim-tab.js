@@ -28,11 +28,13 @@
         }).filter(v => v !== null);
     }
 
-    function buildConfig() {
+    function buildConfig(draft) {
         const spot = num('simSpot');
         return {
-            strategy_name: $('simStrategy').value,
-            mode: $('simMode').value,
+            strategy_name: draft.strategy.name,
+            strategy: draft.strategy,
+            children: draft.children,
+            mode: ($('simWithChildren').checked && draft.children.length) ? 'family' : 'single',
             source: $('simSource').value,
             csv_path: $('simCsvPath').value.trim(),
             bar_size: $('simBarSize').value,
@@ -55,7 +57,13 @@
     }
 
     async function run() {
-        const cfg = buildConfig();
+        const draft = StrategyLab.getDraft();
+        if (!draft.strategy) {
+            $('simStatus').className = 'sim-status error';
+            $('simStatus').textContent = 'Select or create a draft first (picker above).';
+            return;
+        }
+        const cfg = buildConfig(draft);
         clearReport();          // every run starts from a blank report — no stale charts
         currentConfig = cfg;
         $('simStatus').className = 'sim-status';
@@ -73,6 +81,8 @@
             }
             const { job_id } = await r.json();
             activeJobId = job_id;
+            StrategyLab.markRun('mc', draft.hash);
+            refreshStale();
             poll(job_id);
         } catch (err) {
             $('simStatus').className = 'sim-status error';
@@ -163,6 +173,20 @@
         $('simExport').disabled = true;
         $('simRun').disabled = false;
         $('simCancel').disabled = true;
+        StrategyLab.markRun('mc', null);
+        refreshStale();
+    }
+
+    // Stale banner: the numbers stay visible, the banner says they predate the current draft.
+    function refreshStale() {
+        $('simStale').style.display = StrategyLab.isStale('mc') ? '' : 'none';
+    }
+
+    // Called by the Lab page when the selected draft or its rules change.
+    function draftChanged(draft) {
+        $('simChildrenRow').style.display = draft && draft.children.length ? '' : 'none';
+        if (!(draft && draft.children.length)) $('simWithChildren').checked = false;
+        refreshStale();
     }
 
     // -------- rendering --------
@@ -425,15 +449,6 @@
         URL.revokeObjectURL(a.href);
     }
 
-    function refreshStrategies() {
-        const sel = $('simStrategy');
-        if (!sel || !Array.isArray(state.strategies)) return;
-        const prev = sel.value;
-        sel.innerHTML = state.strategies.map(s =>
-            `<option value="${s.name}">${s.name}${s.parent_name ? ' (child)' : ''}</option>`).join('');
-        if (prev && state.strategies.some(s => s.name === prev)) sel.value = prev;
-    }
-
     function pricingText(r) {
         const days = r.library
             ? `${r.library.days} days, last ${r.library.last_capture || 'none'}` : 'no library';
@@ -449,7 +464,6 @@
 
     async function onShow() {
         if (_simNeedsRetheme) { _simNeedsRetheme = false; render(); }
-        refreshStrategies();
         if (!$('simPricingInfo').textContent) {
             try {
                 const resp = await fetch('/api/sim/pricing');
@@ -492,5 +506,5 @@
         if (state.activeTab === 'lab') render(); else _simNeedsRetheme = true;
     });
 
-    window.SimTab = { init, onShow };
+    window.SimTab = { init, onShow, draftChanged };
 })();

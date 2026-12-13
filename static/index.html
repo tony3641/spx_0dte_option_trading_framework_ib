@@ -515,16 +515,16 @@
             <div id="labSimPage">
       <div class="sim-layout">
         <div class="sim-panel">
-          <h3>Simulation run</h3>
-          <label>Strategy root
-            <select id="simStrategy"></select>
-          </label>
-          <label>Mode
-            <select id="simMode">
-              <option value="single">Single strategy</option>
-              <option value="family">Family (parent + children)</option>
-            </select>
-          </label>
+          <h3>Monte Carlo run</h3>
+          <label class="sim-check" id="simChildrenRow" style="display:none;"><input id="simWithChildren" type="checkbox"> With children
+            <span class="help" tabindex="0" aria-label="With children explanation">?
+              <span class="tooltip" role="tooltip">Simulate the draft together with the child drafts that depend on it (parent plus follow-up entries), instead of the parent alone. Shown only when the selected draft has children.</span>
+            </span></label>
+          <details class="lab-run-settings" id="simRunSettings">
+          <summary>Run settings
+            <span class="help" tabindex="0" aria-label="Run settings explanation">?
+              <span class="tooltip" role="tooltip">Data source, path count, seed, pricing dials and the stop and strike sweeps. The strategy itself always comes from the selected draft above; nothing here changes it.</span>
+            </span></summary>
           <label>Data source
             <select id="simSource">
               <option value="auto">Auto (CSV → yfinance → IB)</option>
@@ -625,6 +625,7 @@
               <span class="tooltip" role="tooltip">Short-strike distance in standard deviations of the simulated day. One sweep row per value. The same k maps to very different deltas depending on the data's volatility &mdash; compare rows, not absolutes.</span>
             </span>
             <input id="simKList" placeholder="0.4, 0.6, 0.8"></label>
+          </details>
           <div class="sim-actions">
             <button id="simRun" class="sim-run-btn">Run</button>
             <button id="simCancel" disabled>Cancel</button>
@@ -638,6 +639,7 @@
           <div id="simDataInfo" class="sim-datainfo"></div>
         </div>
         <div class="sim-results">
+          <div id="simStale" class="lab-stale" style="display:none;" role="status">Draft changed since this run; numbers below are from the earlier version.</div>
           <div class="sim-report-head">
             <h3>Simulation report</h3>
             <p class="sim-report-note">Each row in the sweep table is one (SL&nbsp;&times;,&nbsp;k) configuration; the SPX fan at the top shows the simulated market for the whole run, and the charts below show the selected row's outcome distribution. Hover the “?” circles — next to every control and chart — for plain-language explanations.</p>
@@ -910,6 +912,7 @@
     <script src="/static/js/log-console.js"></script>
     <script src="/static/js/sim-tab.js"></script>
     <script src="/static/js/lab.js"></script>
+    <script src="/static/js/lab-mc.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

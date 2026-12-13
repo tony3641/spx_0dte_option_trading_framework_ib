@@ -4,6 +4,7 @@
 //   StrategyLab.getDraft()        -> { strategy, children, hash } for the selected draft (copies)
 //   StrategyLab.onDraftChange(cb) -> cb(draft) after the selection or the draft's rules change
 //   StrategyLab.openDraft(name)   -> select a draft and show the Lab
+//   StrategyLab.markRun(pageId, hash) / isStale(pageId) -> remember the draft hash a page's run used
 //   StrategyLab.editCopyOf(live)  -> Promise: copy a live strategy to a draft, then open it
 //
 // Drafts live on the server (/api/lab/drafts). Nothing here places an order; a promoted strategy
@@ -289,7 +290,7 @@ const StrategyLab = (function () {
             host.dataset.pageHost = id;
             $('labPages').appendChild(host);
             mounted[id] = host;
-            p.mount(host, { getDraft, onDraftChange, openDraft, editCopyOf });
+            p.mount(host, { getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale });
             if (p.onDraftChanged) p.onDraftChanged(getDraft());
         }
         renderSeg();
@@ -300,6 +301,16 @@ const StrategyLab = (function () {
         pages.push(page);
         if (!activePage) activePage = page.id;
         if (activePage === page.id) showPage(page.id); else renderSeg();
+    }
+
+    // Stale tracking: a page records the draft hash its last run used; isStale is true while a run
+    // exists for that page and the draft's current hash differs.
+    const runs = {};
+    function markRun(pageId, hash) {
+        if (hash == null) delete runs[pageId]; else runs[pageId] = hash;
+    }
+    function isStale(pageId) {
+        return Object.prototype.hasOwnProperty.call(runs, pageId) && runs[pageId] !== getDraft().hash;
     }
 
     function onDraftChange(cb) { if (typeof cb === 'function') listeners.push(cb); }
@@ -342,5 +353,5 @@ const StrategyLab = (function () {
 
     document.addEventListener('DOMContentLoaded', init);
 
-    return { registerPage, getDraft, onDraftChange, openDraft, editCopyOf, onShow };
+    return { registerPage, getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale, onShow };
 })();

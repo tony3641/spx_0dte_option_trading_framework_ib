@@ -2,6 +2,11 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 12, 2026 - Monte Carlo page runs the draft
+
+- **What changed:** the simulator moved into the Lab as the `mc` page (`static/js/lab-mc.js`, registered through `StrategyLab.registerPage`; the report renderer stays in `static/js/sim-tab.js`, one copy). The strategy and mode selectors are gone: Run posts `/api/sim/run` with the selected draft's `strategy` and `children` (`mode: "family"` only when the new "With children" toggle is on and the draft has children). The old form fields sit in a collapsible "Run settings" block, unchanged. `StrategyLab.markRun(pageId, hash)` and `isStale(pageId)` record the draft hash a run used; when the draft changes afterward a banner says the numbers are from the earlier version and the old numbers stay visible until the next run.
+- **Tests:** `tests/e2e/test_sim_ui_playwright.py` (opens the Lab and Run settings; `test_run_uses_draft_not_live` asserts the POST body carries the draft's stop, `test_edit_marks_results_stale`).
+
 ## Session: December 12, 2026 - Strategy Lab shell
 
 - **What changed:** the Simulation tab is now the **Strategy Lab** tab (`data-tab="lab"`, panel `labTab`; a stored or bookmarked `sim` opens it, and `set_tab:sim` stays a server alias of `set_tab:lab`). The shell (`static/js/lab.js`, `static/css/lab.css`) has a draft picker (children nested under their parent), New, Copy from live, Delete (in-page confirmation), Promote to live (modal with overwrite or rename on a name clash; promoted strategies always arrive disarmed), neutral placeholder Data and Costs chips, and a rules column with a compact read-only summary (`RuleEditor.summaryHtml`) plus "Edit all rules..." which mounts the shared `RuleEditor` on the draft and saves every edit to `/api/lab/drafts`. Below about 1100px the column becomes a drawer. The global `StrategyLab` exposes `registerPage`, `getDraft`, `onDraftChange`, `openDraft` and `editCopyOf` for the pages added in later steps; the existing Monte Carlo controls stay inside the tab until then.

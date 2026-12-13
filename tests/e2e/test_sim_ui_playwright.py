@@ -51,7 +51,7 @@ def _ensure_hermetic_strategies() -> bool:
     """Write a minimal strategies.json so the server loads >=1 strategy.
 
     config/strategies.json is git-ignored and absent in a clean checkout; without it the
-    #simStrategy dropdown is empty and select_option(index=0) fails. This is the ONLY thing
+    live strategy list is empty and the Lab cannot copy a draft from it. This is the ONLY thing
     that makes the run possible (the run config is otherwise strategy-agnostic). Returns True
     if we wrote it (so the caller removes it in teardown).
     """
@@ -142,6 +142,52 @@ def server_url():
         # so a stray config/strategies.json never leaks into later runs.
         shutil.rmtree(_CFG_DIR, ignore_errors=True)
 
+def _api(url, path, method="GET", body=None):
+    import urllib.request
+    req = urllib.request.Request(
+        url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _fresh_draft_of_main(url, multiplier=None):
+    """Replace all drafts with one copy of the live ``Main`` (optionally with its own stop)."""
+    import urllib.parse
+    for d in _api(url, "/api/lab/drafts")["drafts"]:
+        _api(url, "/api/lab/drafts/" + urllib.parse.quote(d["name"]), "DELETE")
+    name = _api(url, "/api/lab/drafts/copy", "POST", {"live_name": "Main"})["names"][0]
+    if multiplier is not None:
+        d = {x["name"]: x for x in _api(url, "/api/lab/drafts")["drafts"]}[name]["strategy"]
+        d["exit_rules"]["stop_loss"] = {"multiplier": multiplier}
+        _api(url, "/api/lab/drafts/" + urllib.parse.quote(name), "PUT", d)
+    return name
+
+
+def _open_mc(page, url, multiplier=None):
+    """Make one draft of the live ``Main`` (the live list loads over the websocket), open the Lab
+    on its Monte Carlo page and expand the run settings."""
+    page.goto(f"{url}/#lab")
+    page.wait_for_function("() => (state.strategies || []).some(s => s.name === 'Main')",
+                           timeout=30_000)
+    name = _fresh_draft_of_main(url, multiplier)
+    page.click('button[data-tab="lab"]')
+    page.wait_for_function(
+        "document.querySelectorAll('#labPicker option').length > 0", timeout=30_000)
+    page.click("#simRunSettings > summary")
+    page.wait_for_selector("#simSource", state="visible")
+    return name
+
+
+def _small_run_settings(page):
+    page.select_option("#simSource", "csv")
+    page.fill("#simCsvPath", FIXTURE)
+    page.select_option("#simBarSize", "1m")
+    page.fill("#simLookback", "10")
+    page.fill("#simPaths", "40")
+    page.fill("#simSeed", "7")
+    page.fill("#simEquity", "100000")
+
 
 def test_simulation_tab_runs_and_renders(server_url):
     # Earlier modules in the suite import server.py, which switches the asyncio
@@ -159,19 +205,8 @@ def test_simulation_tab_runs_and_renders(server_url):
             browser = p.chromium.launch()
             context = browser.new_context(accept_downloads=True)
             page = context.new_page()
-            page.goto(f"{server_url}/#lab")
-            page.click('button[data-tab="lab"]')
-            # strategy_list is pushed on WS connect; wait for it to populate the dropdown
-            # (otherwise select_option(index=0) raises on an empty list)
-            page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0", timeout=30_000)
-            page.select_option("#simStrategy", label=None, index=0)
-            page.select_option("#simSource", "csv")
-            page.fill("#simCsvPath", FIXTURE)
-            page.select_option("#simBarSize", "1m")
-            page.fill("#simLookback", "10")
-            page.fill("#simPaths", "40")
-            page.fill("#simSeed", "7")
-            page.fill("#simEquity", "100000")
+            _open_mc(page, server_url)
+            _small_run_settings(page)
             page.click("#simRun")
             page.wait_for_selector(".sim-tile", timeout=180_000)
             tiles = page.locator(".sim-tile").count()
@@ -296,10 +331,7 @@ def test_sim_tab_posts_its_stop_slippage_as_stop_extra(server_url):
                               body=json.dumps({"detail": "intercepted"}))
 
             page.route("**/api/sim/run", handle)
-            page.goto(f"{server_url}/#lab")
-            page.click('button[data-tab="lab"]')
-            page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0",
-                                   timeout=30_000)
+            _open_mc(page, server_url)
             page.fill("#simStopExtra", "0.35")
             page.click("#simRun")
             page.wait_for_function(
@@ -314,3 +346,81 @@ def test_sim_tab_posts_its_stop_slippage_as_stop_extra(server_url):
     finally:
         if prev_policy is not None:
             asyncio.set_event_loop_policy(prev_policy)
+
+
+def _proactor():
+    import asyncio
+    prev = None
+    if os.name == "nt":
+        prev = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    return prev
+
+
+def _restore(prev):
+    import asyncio
+    if prev is not None:
+        asyncio.set_event_loop_policy(prev)
+
+
+def test_run_uses_draft_not_live(server_url):
+    """A live strategy and a same-named draft with a different stop: the run posts the draft's
+    rules (strategy + children), not the live ones. Observable chosen: the POST /api/sim/run body
+    (cells report sl_multiplier null when the sweep is blank, so the result cannot show the stop);
+    the real run is let through and must complete."""
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            posted = {}
+
+            def handle(route):
+                posted.update(json.loads(route.request.post_data))
+                route.continue_()
+
+            page.route("**/api/sim/run", handle)
+            assert _open_mc(page, server_url, multiplier=2.5) == "Main"
+            assert page.locator("#simStrategy").count() == 0      # the strategy picker is gone
+            assert page.locator("#simMode").count() == 0
+            assert not page.is_visible("#simWithChildren")        # draft has no children
+            _small_run_settings(page)
+            page.click("#simRun")
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert posted["strategy_name"] == "Main"
+            assert posted["strategy"]["exit_rules"]["stop_loss"] == {"multiplier": 2.5}
+            assert posted["children"] == [] and posted["mode"] == "single"
+            browser.close()
+    finally:
+        _restore(prev)
+
+
+def test_edit_marks_results_stale(server_url):
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            _open_mc(page, server_url, multiplier=3.0)
+            _small_run_settings(page)
+            assert not page.is_visible("#simStale")
+            page.click("#simRun")
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert not page.is_visible("#simStale")
+            tiles = page.locator(".sim-tile").count()
+            # Edit the draft's stop through the Lab's rule editor.
+            page.click("#labEditRules")
+            page.wait_for_selector("#labRulePanel #slMultiplier", state="visible")
+            page.fill("#labRulePanel #slMultiplier", "4")
+            page.press("#labRulePanel #slMultiplier", "Tab")
+            page.wait_for_selector("#simStale", state="visible", timeout=10_000)
+            assert "earlier version" in page.inner_text("#simStale")
+            assert page.locator(".sim-tile").count() == tiles      # old numbers stay visible
+            page.click("#simRun")
+            page.wait_for_function(
+                "() => !document.querySelector('#simStale').offsetParent", timeout=10_000)
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert not page.is_visible("#simStale")
+            browser.close()
+    finally:
+        _restore(prev)

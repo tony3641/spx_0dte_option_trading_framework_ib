@@ -109,9 +109,13 @@ The exact URLs are printed to the console when the server starts. You can overri
 
 ## Simulation
 
-The Simulation tab runs an intraday Monte Carlo stress test of a saved strategy (or a
-parent + children family) against synthetic GJR-GARCH + Student-t paths. It only **reads**
-`Strategy` objects — it never places orders or touches live trading state.
+The Strategy Lab's **Monte Carlo** page runs an intraday stress test of the **selected draft**
+(or the draft plus its child drafts, with the "With children" toggle) against synthetic
+GJR-GARCH + Student-t paths. There is no strategy picker on the page: the draft picker at the top
+of the Lab chooses what runs, and the data source, path count, seed and dials sit under
+"Run settings". When you edit the draft after a run, a banner says the numbers are from the earlier
+version; they stay visible until you run again. It only **reads** `Strategy` objects: it never
+places orders or touches live trading state.
 
 Here's what the report it produces looks like:
 
