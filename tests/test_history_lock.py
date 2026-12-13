@@ -238,6 +238,25 @@ def test_import_frame_writes_when_the_lock_is_free(tmp_path):
     assert res["added"] == 1 and not (root / ".history.lock").exists()
 
 
+def test_import_frame_locked_merges_without_taking_the_lock(tmp_path):
+    """The entry point for a caller that already holds the store lock (history_fetch merges in
+    a worker thread on behalf of the task that does): same checks and merge as import_frame,
+    but it neither takes nor looks at the lock file."""
+    root, plain = tmp_path / "store", tmp_path / "plain"
+    _foreign_lock(root)                                   # someone else holds it: not our concern
+
+    res = history.import_frame_locked(_frame(), "SPX", root=root)
+
+    assert res == history.import_frame(_frame(), "SPX", root=plain)
+    assert res["added"] == 1 and (root / ".history.lock").exists()     # their lock is left alone
+    assert (root / "SPX_1m_2026.csv").read_bytes() == (plain / "SPX_1m_2026.csv").read_bytes()
+    assert history.import_frame_locked(_frame(), "SPX", root=root)["dupes"] == 1
+    with pytest.raises(ValueError, match="series"):
+        history.import_frame_locked(_frame(), "VIX9", root=root)
+    with pytest.raises(ValueError, match="label"):
+        history.import_frame_locked(_frame(), "SPX", root=root, label="middle")
+
+
 def test_import_csvs_refuses_when_locked(tmp_path):
     root = tmp_path / "store"
     _foreign_lock(root)
@@ -250,8 +269,9 @@ def test_import_csvs_refuses_when_locked(tmp_path):
 
 @pytest.mark.asyncio
 async def test_refresh_reenters_a_lock_held_by_the_same_task(tmp_path, mock_ib, monkeypatch):
-    """refresh -> import_frame nests inside the caller's lock on the same task (the real
-    after-close shape), so re-entrancy must let it through and write the store."""
+    """refresh nests inside the caller's lock on the same task (the real after-close shape: the
+    capture step holds the lock and awaits the refresh), so re-entrancy must let it through
+    and write the store; its worker-thread merges then run under that hold."""
     async def no_sleep(s):
         pass
 

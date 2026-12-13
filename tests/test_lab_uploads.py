@@ -97,6 +97,14 @@ def test_save_upload_sanitizes_hostile_names(tmp_path):
         ("my report (final) \u00e9\u00fc \u4e2d\u6587.csv", "my_report__final_______.csv"),
         ("EVIL\x00.csv", "EVIL_.csv"),
         ("UPPER.CSV", "UPPER.CSV"),
+        # Windows device names would open the console, the null device or a port when used as
+        # a file name; the random prefix in front makes them ordinary files.
+        ("CON.csv", "CON.csv"),
+        ("nul.csv", "nul.csv"),
+        ("Aux.CSV", "Aux.CSV"),
+        # A leading dot is kept as a visible character and never makes a hidden or dot-dir name.
+        (".hidden.csv", ".hidden.csv"),
+        ("../.ssh/.config.csv", ".config.csv"),
     ]
     saved = []
     for raw, want in cases:
@@ -175,6 +183,24 @@ def test_binary_content_is_refused(tmp_path):
     assert list((tmp_path / "dest").iterdir()) == []
 
 
+def test_a_prefix_collision_never_overwrites_a_stored_file(tmp_path, monkeypatch):
+    """The stored name is created exclusively: the 1-in-4-billion case of two files getting
+    the same random prefix draws a new prefix instead of silently replacing the first."""
+    prefixes = iter(["deadbeef", "deadbeef", "cafef00d"])
+    monkeypatch.setattr(uploads, "_new_prefix", lambda: next(prefixes))
+    dest = tmp_path / "dest"
+    one = uploads.save_upload(_file("a.csv", b"ts,1\n"), dest)
+    two = uploads.save_upload(_file("a.csv", b"ts,2\n"), dest)
+    assert (one.name, two.name) == ("deadbeef_a.csv", "cafef00d_a.csv")
+    assert (one.read_bytes(), two.read_bytes()) == (b"ts,1\n", b"ts,2\n")
+
+    monkeypatch.setattr(uploads, "_new_prefix", lambda: "deadbeef")      # a stuck generator
+    with pytest.raises(uploads.UploadError, match="try again"):
+        uploads.save_upload(_file("a.csv", b"ts,3\n"), dest)
+    assert one.read_bytes() == b"ts,1\n"                                  # never overwritten
+    assert sorted(p.name for p in dest.iterdir()) == ["cafef00d_a.csv", "deadbeef_a.csv"]
+
+
 # ---- the store ---------------------------------------------------------------------------
 
 def test_store_keeps_uploads_for_thirty_minutes(monkeypatch, tmp_path):
@@ -242,7 +268,9 @@ def test_take_checks_the_purpose_and_the_id(tmp_path):
     assert (uploads.store_dir() / upload_id).is_dir()           # still there for its own purpose
     sentinel = uploads.store_dir().parent / "sentinel"
     sentinel.mkdir()
-    for bad in ("../sentinel", "sentinel", "z" * 32, "", None, 7, upload_id.upper() + "0"):
+    # (a trailing newline matches a "$"-anchored pattern: the id must match as a whole)
+    for bad in ("../sentinel", "sentinel", "z" * 32, "", None, 7, upload_id.upper() + "0",
+                upload_id + "\n"):
         with pytest.raises(ValueError):
             uploads.take(bad, "statements", tmp_path / "into2")
     assert sentinel.is_dir()
@@ -256,6 +284,117 @@ def test_a_failed_batch_removes_the_whole_upload():
     with pytest.raises(ValueError, match="purpose"):
         uploads.store([_file("ok.csv")], "elsewhere")
     assert list(uploads.store_dir().iterdir()) == []
+
+
+# ---- the purge timer ---------------------------------------------------------------------
+
+def test_an_upload_nobody_asks_about_again_is_removed_by_its_own_timer(monkeypatch):
+    """Expiry does not wait for the next request: a daemon timer removes the upload when it
+    runs out, so an abandoned one (statements included) is not on disk until the process
+    exits. Nothing here calls the store again: only the timer can remove the directory."""
+    monkeypatch.setattr(uploads, "UPLOAD_TTL_S", 0.1)
+    monkeypatch.setattr(uploads, "_PURGE_SLACK_S", 0.05)
+    upload_id, _ = uploads.store([_file("a.csv")], "statements")
+    path = uploads.store_dir() / upload_id
+    assert path.is_dir() and uploads._timer is not None and uploads._timer.daemon
+    deadline = time.time() + 5
+    while (path.exists() or uploads._timer is not None) and time.time() < deadline:
+        time.sleep(0.02)
+    assert not path.exists()
+    assert uploads._timer is None                         # and nothing is left to wait for
+    with pytest.raises(ValueError, match="no longer available"):
+        uploads.take(upload_id, "statements", path.parent / "into")
+
+
+def test_one_purge_timer_serves_every_upload(monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(uploads, "_now", lambda: clock["t"])
+    first, _ = uploads.store([_file("a.csv")], "history")
+    timer = uploads._timer
+    assert timer is not None and timer.daemon and timer.is_alive()
+    clock["t"] += 1200
+    second, _ = uploads.store([_file("b.csv")], "history")
+    uploads.store([_file("c.csv")], "history")
+    assert uploads._timer is timer                        # re-used: timers never pile up
+
+    # The timer fires for the oldest upload, which has expired by then, and waits again for
+    # the next one's expiry (the second, stored at t=2200).
+    timer.cancel()
+    clock["t"] += 700
+    uploads._timed_purge()
+    assert not (uploads.store_dir() / first).exists() and (uploads.store_dir() / second).is_dir()
+    assert uploads._timer is not None and uploads._timer is not timer
+    due = 2200 + uploads.UPLOAD_TTL_S + uploads._PURGE_SLACK_S
+    assert uploads._timer.interval == pytest.approx(due - clock["t"])
+
+    pending = uploads._timer
+    uploads.reset()                                       # a reset takes the pending timer down
+    assert uploads._timer is None
+    pending.join(2)
+    assert not pending.is_alive()                         # cancelled, not merely forgotten
+
+
+def test_a_used_upload_leaves_no_timer_behind(tmp_path, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(uploads, "_now", lambda: clock["t"])
+    upload_id, _ = uploads.store([_file("a.csv")], "history")
+    timer = uploads._timer
+    uploads.take(upload_id, "history", tmp_path / "into")
+    timer.cancel()
+    uploads._timed_purge()                                # as the timer would fire, uselessly
+    assert uploads._timer is None
+
+
+# ---- the caps ----------------------------------------------------------------------------
+
+def test_an_upload_request_is_capped_in_files(monkeypatch):
+    assert uploads.MAX_FILES_PER_UPLOAD == 20
+    monkeypatch.setattr(uploads, "MAX_FILES_PER_UPLOAD", 3)
+    uploads.store([_file(f"f{i}.csv") for i in range(3)], "history")
+    with pytest.raises(uploads.UploadError, match="at most 3 files") as caught:
+        uploads.store([_file(f"g{i}.csv") for i in range(4)], "history")
+    assert not isinstance(caught.value, uploads.UploadTooLarge)
+    assert len(list(uploads.store_dir().iterdir())) == 1  # only the first request was kept
+
+
+def test_pending_uploads_are_capped_in_total_bytes(monkeypatch, tmp_path):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(uploads, "_now", lambda: clock["t"])
+    assert uploads.MAX_PENDING_BYTES == 200 * 1024 * 1024
+    monkeypatch.setattr(uploads, "MAX_PENDING_BYTES", 100)
+    first, _ = uploads.store([_file("a.csv", b"x" * 60)], "history")
+    with pytest.raises(uploads.UploadTooLarge, match="waiting"):
+        uploads.store([_file("b.csv", b"x" * 60)], "history")
+    # A request whose files do not fit together is refused whole, however far it got.
+    three = [_file(f"{n}.csv", b"x" * 30) for n in "cde"]
+    with pytest.raises(uploads.UploadTooLarge, match="waiting"):
+        uploads.store(three, "history")
+    assert [p.name for p in uploads.store_dir().iterdir()] == [first]
+    # Room comes back when an upload is used or expires.
+    uploads.take(first, "history", tmp_path / "used")
+    second, _ = uploads.store([_file("b.csv", b"x" * 60)], "history")
+    clock["t"] += uploads.UPLOAD_TTL_S + 1
+    third, _ = uploads.store([_file("b2.csv", b"x" * 60)], "history")
+    assert [p.name for p in uploads.store_dir().iterdir()] == [third] != [second]
+
+
+def test_with_no_room_left_every_request_gets_the_cap_message(monkeypatch):
+    """Once the unconsumed uploads fill the cap, a request is refused up front with the
+    cap's message, whatever it holds, and nothing of it is created."""
+    monkeypatch.setattr(uploads, "MAX_PENDING_BYTES", 60)
+    first, _ = uploads.store([_file("a.csv", b"x" * 60)], "history")
+    for name, data in (("notes.txt", b"x"), ("empty.csv", b""), ("b.csv", b"x")):
+        with pytest.raises(uploads.UploadTooLarge, match="waiting"):
+            uploads.store([_file(name, data)], "history")
+    assert [p.name for p in uploads.store_dir().iterdir()] == [first]
+
+
+def test_the_total_cap_does_not_hide_the_per_file_limit(monkeypatch):
+    monkeypatch.setattr(uploads, "MAX_PENDING_BYTES", 1000)
+    monkeypatch.setattr(uploads, "MAX_UPLOAD_BYTES", 10)
+    with pytest.raises(uploads.UploadTooLarge, match="split it") as caught:
+        uploads.store([_file("big.csv", b"x" * 11)], "history")
+    assert "waiting" not in str(caught.value)
 
 
 # ---- the route ---------------------------------------------------------------------------
@@ -292,6 +431,22 @@ def test_upload_route_refusals_leave_nothing_behind(api, monkeypatch):
     assert r.status_code == 413 and "limit" in r.json()["detail"]
     assert api.post("/api/lab/uploads", data={"purpose": "history"}).status_code == 422
     assert list(uploads.store_dir().iterdir()) == []         # not even the good file was kept
+
+
+def test_upload_route_reports_the_caps_plainly(api, monkeypatch):
+    def post(*sizes):
+        files = [("files", (f"f{i}.csv", b"x" * n, "text/csv")) for i, n in enumerate(sizes)]
+        return api.post("/api/lab/uploads", data={"purpose": "history"}, files=files)
+
+    monkeypatch.setattr(uploads, "MAX_FILES_PER_UPLOAD", 2)
+    r = post(5, 5, 5)
+    assert r.status_code == 400 and "at most 2 files" in r.json()["detail"]
+    assert list(uploads.store_dir().iterdir()) == []
+    monkeypatch.setattr(uploads, "MAX_PENDING_BYTES", 12)
+    assert post(8).status_code == 200
+    r = post(8)
+    assert r.status_code == 413 and "waiting" in r.json()["detail"]
+    assert len(list(uploads.store_dir().iterdir())) == 1      # the refused one left nothing
 
 
 # ---- cleanup after a job -----------------------------------------------------------------
@@ -361,7 +516,10 @@ def test_an_unexpected_error_on_an_upload_logs_its_type_and_frames_only(api, cap
     assert r.status_code == 200
     status = _poll(api, r.json()["job_id"])
     assert status["state"] == "error"
-    assert secret_name in status["message"]                 # the local UI still gets the reason
+    # The client gets fixed text and the exception's type: an unexpected error's message can
+    # hold the server's temp path (here, one carrying the file's name), so it is never sent.
+    assert status["message"] == "history import failed (PermissionError)"
+    assert secret_name not in status["message"] and "Permission denied" not in status["message"]
     logged = caplog.text
     assert secret_name not in logged and upload_id not in logged and "Permission denied" not in logged
     assert "PermissionError" in logged and "history_import" in logged

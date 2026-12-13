@@ -5,6 +5,7 @@ Every bar is made up and lives in ``tmp_path``; the IB client is the repo's Mock
 tiny fake, so nothing here talks to TWS or reads the developer's history store.
 """
 import asyncio
+import logging
 import tempfile
 import threading
 import time
@@ -177,24 +178,90 @@ def test_history_import_names_the_file_whose_values_cannot_be_read():
 
 
 def test_history_import_bad_parameters_end_the_job_plainly():
+    """Parameters are checked before the upload is touched, so the files wait for a retry."""
     cases = [({"series": "VIX"}, "SPX or VIX1D"), ({"series": None}, "SPX or VIX1D"),
              ({"label": "middle"}, "open or close")]
+    upload_id, _ = uploads.store([_file("a.csv", _csv_text(DAY1).encode())], "history")
     for override, message in cases:
-        job_id = _import_job([_file("a.csv", _csv_text(DAY1).encode())], **override)
+        params = {"upload_id": upload_id, "series": "SPX", "label": "close", **override}
+        job_id = lab_jobs.start_job("history_import", params)["job_id"]
         status = _wait_terminal(job_id)
         assert status["state"] == "error" and message in status["message"], override
-        assert list(uploads.store_dir().iterdir()) == []    # the upload is consumed anyway
+        assert [p.name for p in uploads.store_dir().iterdir()] == [upload_id]   # still there
     assert history.trading_days(DAY1, DAY1) == []
+    # Corrected parameters use the same upload.
+    job_id = lab_jobs.start_job("history_import", {
+        "upload_id": upload_id, "series": "SPX", "label": "close"})["job_id"]
+    assert _wait_terminal(job_id)["state"] == "done"
+    assert history.trading_days(DAY1, DAY1) == [DAY1]
+    assert list(uploads.store_dir().iterdir()) == []
 
 
 def test_history_import_is_refused_while_another_writer_holds_the_store():
-    upload_files = [_file("a.csv", _csv_text(DAY1).encode())]
+    """A busy store is refused before the first file, and before the upload is used up, so
+    "try again in a minute" works with the files already uploaded."""
+    day1 = _csv_text(DAY1).encode()
+    upload_id, _ = uploads.store([_file("a.csv", day1)], "history")
+    params = {"upload_id": upload_id, "series": "SPX", "label": "close"}
     with history_lock.history_lock(history.HISTORY_DIR, owner="someone else"):
-        job_id = _import_job(upload_files)
+        job_id = lab_jobs.start_job("history_import", params)["job_id"]
         status = _wait_terminal(job_id)
     assert status["state"] == "error"
     assert status["message"] == history_lock.MESSAGE
+    assert [p.name for p in uploads.store_dir().iterdir()] == [upload_id]
+    assert history.trading_days(DAY1, DAY1) == []
+
+    job_id = lab_jobs.start_job("history_import", params)["job_id"]       # a minute later
+    assert _wait_terminal(job_id)["state"] == "done"
+    assert lab_jobs.get_result(job_id) == {"added": 390, "dupes": 0, "dropped": 0}
     assert list(uploads.store_dir().iterdir()) == []
+
+
+def test_history_import_holds_the_store_for_all_of_its_files(monkeypatch):
+    """One hold across the whole upload: between its files no other writer gets in."""
+    real = history.import_frame
+    others = []
+
+    def import_then_probe(df, series, root=None, label="open", overwrite=False):
+        out = real(df, series, root=root, label=label, overwrite=overwrite)
+
+        def another_writer():
+            try:
+                with history_lock.history_lock(history.HISTORY_DIR, owner="another writer"):
+                    others.append("got in")
+            except history_lock.HistoryLocked:
+                others.append("refused")
+
+        probe = threading.Thread(target=another_writer)
+        probe.start()
+        probe.join(5)
+        return out
+
+    monkeypatch.setattr(history, "import_frame", import_then_probe)
+    job_id = _import_job([_file("a.csv", _csv_text(DAY1).encode()),
+                          _file("b.csv", _csv_text(DAY2).encode())])
+    assert _wait_terminal(job_id)["state"] == "done"
+    assert others == ["refused", "refused"]                  # after file 1 and after file 2
+    assert not (history.HISTORY_DIR / history_lock.LOCK_NAME).exists()    # released at the end
+
+
+def test_history_import_reports_how_many_files_went_in_when_the_store_is_lost(monkeypatch):
+    real = history.import_frame
+    calls = []
+
+    def lose_the_store_on_the_second_file(df, series, root=None, label="open", overwrite=False):
+        calls.append(series)
+        if len(calls) == 2:
+            raise history_lock.HistoryLocked()
+        return real(df, series, root=root, label=label, overwrite=overwrite)
+
+    monkeypatch.setattr(history, "import_frame", lose_the_store_on_the_second_file)
+    job_id = _import_job([_file("a.csv", _csv_text(DAY1).encode()),
+                          _file("b.csv", _csv_text(DAY2).encode())])
+    status = _wait_terminal(job_id)
+    assert status["state"] == "error"
+    assert status["message"] == f"{history_lock.MESSAGE} (1 earlier file was already imported)"
+    assert history.trading_days(DAY1, DAY2) == [DAY1]
 
 
 def test_history_import_cancel_stops_between_files(monkeypatch):
@@ -210,10 +277,13 @@ def test_history_import_cancel_stops_between_files(monkeypatch):
     monkeypatch.setattr(history, "import_frame", cancel_after_first)
     job_id = _import_job([_file("a.csv", _csv_text(DAY1).encode()),
                           _file("b.csv", _csv_text(DAY2).encode())])
-    assert _wait_terminal(job_id)["state"] == "cancelled"
+    status = _wait_terminal(job_id)
+    assert status["state"] == "cancelled"
+    assert status["message"] == "Cancelled after 1 of 2 files; what was imported stays in the store"
     assert calls == ["SPX"]                                  # the second file never ran
     assert history.trading_days(DAY1, DAY2) == [DAY1]        # what was written stays
     assert list(uploads.store_dir().iterdir()) == []
+    assert not (history.HISTORY_DIR / history_lock.LOCK_NAME).exists()
 
 
 def test_upload_then_import_over_http(api):
@@ -346,6 +416,43 @@ def test_history_fetch_requests_wait_on_the_data_lane_pacer(bg_loop, mock_ib, no
     assert requests and mock_ib.pacer.acquired == len(requests)
 
 
+def test_history_fetch_does_not_stall_the_app_loop(bg_loop, mock_ib, no_sleep, monkeypatch):
+    """The Lab fetch runs on the app's event loop, the one that acks orders. Each merge reads
+    and rewrites a whole year file, so it must run in a worker thread: a ticker on the same
+    loop keeps ticking while a deliberately slow merge is under way."""
+    mock_ib.historical_bars_responder = _responder()
+    out = lab_jobs.start_job("history_fetch", {"since": "2026-07-01", "until": "2026-07-01"},
+                             ib=mock_ib, loop=bg_loop)                 # a warm-up day, unmeasured
+    assert _wait_terminal(out["job_id"])["state"] == "done"
+    real = history._merge
+
+    def slow(*args, **kwargs):
+        time.sleep(0.25)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(history, "_merge", slow)
+    gaps, stop = [], threading.Event()
+
+    async def ticker():
+        last = time.perf_counter()
+        while not stop.is_set():
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    watcher = asyncio.run_coroutine_threadsafe(ticker(), bg_loop)
+    time.sleep(0.05)
+    out = lab_jobs.start_job("history_fetch", {"since": "2026-07-02", "until": "2026-07-02"},
+                             ib=mock_ib, loop=bg_loop)
+    status = _wait_terminal(out["job_id"])
+    stop.set()
+    watcher.result(5)
+    assert status["state"] == "done"
+    assert lab_jobs.get_result(out["job_id"]) == {"SPX": 1, "VIX1D": 1, "VIX": 1}
+    assert max(gaps) < 0.1, f"the app loop stalled for {max(gaps):.2f} s during the fetch"
+
+
 def test_history_fetch_ib_refusal_is_the_job_error(bg_loop, mock_ib, no_sleep):
     mock_ib.historical_bars_responder = _responder({"VIX1D": (10197, "invented: competing session")})
     out = lab_jobs.start_job("history_fetch", {"since": "2026-07-01", "until": "2026-07-02"},
@@ -365,6 +472,26 @@ def test_history_fetch_is_refused_while_another_writer_holds_the_store(bg_loop, 
         status = _wait_terminal(out["job_id"])
     assert status["state"] == "error" and status["message"] == history_lock.MESSAGE
     assert [c for c in mock_ib.call_log if c["method"] == "req_historical_bars"] == []
+
+
+def test_expected_refusals_are_logged_without_a_traceback(bg_loop, mock_ib, mock_ib_disconnected,
+                                                          caplog):
+    """IB down, a bad date and a busy store are ordinary refusals, not crashes: each leaves
+    one WARNING line and no traceback, and nothing at ERROR."""
+    caplog.set_level(logging.DEBUG)
+    out = lab_jobs.start_job("history_fetch", {}, ib=mock_ib_disconnected, loop=bg_loop)
+    assert _wait_terminal(out["job_id"])["message"] == IB_DOWN
+    out = lab_jobs.start_job("history_fetch", {"since": "tomorrow"}, ib=mock_ib, loop=bg_loop)
+    assert "since" in _wait_terminal(out["job_id"])["message"]
+    with history_lock.history_lock(history.HISTORY_DIR, owner="someone else"):
+        out = lab_jobs.start_job("history_fetch", {"since": "2026-07-01", "until": "2026-07-01"},
+                                 ib=mock_ib, loop=bg_loop)
+        assert _wait_terminal(out["job_id"])["message"] == history_lock.MESSAGE
+        job_id = _import_job([_file("a.csv", _csv_text(DAY1).encode())])
+        assert _wait_terminal(job_id)["message"] == history_lock.MESSAGE
+    records = [r for r in caplog.records if r.name == "spx_trade_desk.sim.lab_jobs"]
+    assert len(records) == 4, [r.getMessage() for r in records]
+    assert all(r.levelno == logging.WARNING and not r.exc_info for r in records)
 
 
 def test_history_fetch_cancel(bg_loop, mock_ib, monkeypatch):
@@ -387,6 +514,51 @@ def test_history_fetch_cancel(bg_loop, mock_ib, monkeypatch):
         lab_jobs.load_run(out["job_id"])
     jobs.claim_slot("next")                   # and the heavy-job slot is free the moment it ends
     jobs.release_slot("next")
+
+
+def test_history_fetch_cancelled_before_its_coroutine_starts_ends_at_once(bg_loop, mock_ib,
+                                                                          no_sleep):
+    """A cancel waits for the fetch to unwind and release the store lock. If the app loop is
+    too busy to even start the fetch there is nothing to unwind, and waiting out the unwind
+    time for a coroutine that never ran would only stall the job."""
+    mock_ib.historical_bars_responder = _responder()
+    bg_loop.call_soon_threadsafe(time.sleep, 1.5)            # the loop is occupied for a while
+    out = lab_jobs.start_job("history_fetch", {"since": "2026-07-01", "until": "2026-07-01"},
+                             ib=mock_ib, loop=bg_loop)
+    time.sleep(0.4)                                          # the job is polling by now
+    began = time.time()
+    assert lab_jobs.cancel(out["job_id"]) is True
+    assert _wait_terminal(out["job_id"])["state"] == "cancelled"
+    assert time.time() - began < 1.0, "the cancel waited for a fetch that had not started"
+
+    asyncio.run_coroutine_threadsafe(asyncio.sleep(0), bg_loop).result(10)   # the loop catches up
+    assert [c for c in mock_ib.call_log if c["method"] == "req_historical_bars"] == []
+    assert not (history.HISTORY_DIR / history_lock.LOCK_NAME).exists()
+
+
+def test_history_fetch_reports_elapsed_time_while_it_runs(bg_loop, mock_ib, monkeypatch):
+    """A long fetch must not look stuck: the bar creeps forward and the message counts up."""
+    monkeypatch.setattr(lab_jobs, "_PROGRESS_EVERY_S", 0.05)
+
+    async def slow(ib, since, root=None, *, until=None):
+        await asyncio.sleep(0.8)
+        return {"SPX": 0, "VIX1D": 0, "VIX": 0}
+
+    monkeypatch.setattr(history_fetch, "refresh", slow)
+    out = lab_jobs.start_job("history_fetch", {"since": "2026-07-01"}, ib=mock_ib, loop=bg_loop)
+    seen = []
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        status = lab_jobs.get_status(out["job_id"])
+        if status["state"] in TERMINAL:
+            break
+        seen.append((status["progress"], status["message"]))
+        time.sleep(0.01)
+    assert status["state"] == "done" and status["progress"] == 1.0
+    running = sorted({progress for progress, message in seen if "so far" in message})
+    assert len(running) >= 3, seen                          # it moved while the fetch was running
+    assert 0.0 < running[0] and running[-1] < 0.5          # ... but never claims to be nearly done
+    assert all("so far" in message for progress, message in seen if 0.0 < progress < 1.0)
 
 
 def test_history_fetch_cancel_releases_the_store_lock(bg_loop, mock_ib, no_sleep):

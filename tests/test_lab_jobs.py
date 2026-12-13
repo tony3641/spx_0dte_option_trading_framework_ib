@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -41,7 +42,9 @@ def _wait_terminal(job_id, timeout=10.0):
 
 
 def _wait_slot_free(timeout=5.0):
-    """The slot is released in the runner's finally, a hair after the terminal state."""
+    """Wait until the shared slot can be claimed. The runner releases it BEFORE the terminal
+    state is set (pinned by test_a_terminal_state_means_the_slot_is_free_and_the_tmpdir_is_gone),
+    so after a terminal state this returns on the first try; the poll is only a safety net."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -250,7 +253,7 @@ def test_finished_jobs_pruned_to_the_recent_ten_in_memory():
         out = lab_jobs.start_job("quick", {})
         ids.append(out["job_id"])
         assert _wait_terminal(out["job_id"])["state"] == "done"
-        _wait_slot_free()                        # released in the runner's finally
+        _wait_slot_free()                        # already free: it is released before the flip
     assert ids[-1] in lab_jobs._registry
     assert ids[0] not in lab_jobs._registry      # the oldest finished job was dropped
     assert ids[1] in lab_jobs._registry
@@ -369,6 +372,53 @@ def test_base_exception_does_not_leave_the_job_running():
     assert not seen["tmp"].exists()
     assert lab_jobs.active_job() is None
     _wait_slot_free()
+
+
+def test_a_failed_thread_start_cleans_up_before_it_reports_the_error(monkeypatch):
+    """When the worker thread cannot start, the job ends in error like any other: its temp
+    directory is removed, then the slot is released, then the message is set and only then
+    the state, so a poller that sees ``error`` finds the reason and a free slot."""
+    events = []
+
+    class Recording(dict):
+        def __setitem__(self, key, value):
+            if key in ("state", "message"):
+                events.append(f"set {key}")
+            super().__setitem__(key, value)
+
+    class NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    real_rmtree, real_release = lab_jobs.shutil.rmtree, jobs.release_slot
+
+    def rmtree(path, *args, **kwargs):
+        events.append("remove tmpdir")
+        return real_rmtree(path, *args, **kwargs)
+
+    def release(job_id):
+        events.append("release slot")
+        return real_release(job_id)
+
+    monkeypatch.setattr(lab_jobs, "dict", Recording, raising=False)    # the job record's type
+    monkeypatch.setattr(lab_jobs, "threading", SimpleNamespace(Thread=NoThread))
+    monkeypatch.setattr(lab_jobs.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(jobs, "release_slot", release)
+    lab_jobs.register("never_starts", lambda params, ctx: {})
+
+    out = lab_jobs.start_job("never_starts", Recording())   # (the module's dict is Recording now)
+
+    assert events == ["remove tmpdir", "release slot", "set message", "set state"]
+    status = lab_jobs.get_status(out["job_id"])
+    assert status["state"] == "error"
+    assert status["message"] == "failed to start lab job thread: can't start new thread"
+    assert not lab_jobs._registry[out["job_id"]]["tmpdir"].exists()
+    assert lab_jobs.active_job() is None
+    jobs.claim_slot("next")                       # the slot is free
+    jobs.release_slot("next")
 
 
 @pytest.mark.parametrize("how", ["done", "error", "cancelled"])

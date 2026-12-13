@@ -218,6 +218,21 @@ def import_frame(df: pd.DataFrame, series: str, root=None, label: str = "open",
         return _merge(frame, series, root, label, overwrite)
 
 
+def import_frame_locked(df: pd.DataFrame, series: str, root=None, label: str = "open",
+                        overwrite: bool = False) -> dict:
+    """``import_frame`` without taking the lock: the caller already holds ``history_lock``.
+
+    The same checks, filtering and merge as ``import_frame``. The lock is keyed by
+    thread and asyncio task, so a worker thread cannot re-enter its caller's hold and would be
+    refused; ``history_fetch.refresh`` holds the lock for its whole run and merges here through
+    ``asyncio.to_thread``, which keeps the year-file rewrite off the event loop. Anything that
+    does not already hold the lock calls ``import_frame`` instead.
+    """
+    _check_series(series)
+    _check_label(label)
+    return _merge(_normalize(df, "frame"), series, root, label, overwrite)
+
+
 def _check_label(label: str) -> None:
     if label not in LABELS:
         raise ValueError(f"label must be one of {LABELS}, got {label!r}")

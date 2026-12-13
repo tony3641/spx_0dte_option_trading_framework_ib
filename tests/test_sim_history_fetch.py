@@ -3,8 +3,11 @@
 Every bar is invented and served by ``MockIBClient.historical_bars_responder``; nothing here
 talks to TWS or reads the developer's history store.
 """
+import asyncio
 import inspect
 import re
+import threading
+import time as wall_time
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +18,7 @@ import pytest
 from spx_trade_desk.core import config
 from spx_trade_desk.ib import client as ib_client
 from spx_trade_desk.sim import history, history_fetch
+from spx_trade_desk.sim.history_lock import HistoryLocked, history_lock
 from tests.conftest import MockHistoricalReply
 
 ET = ZoneInfo("America/New_York")
@@ -155,6 +159,143 @@ async def test_every_history_request_waits_on_the_data_lane_pacer(tmp_path, mock
     await history_fetch.refresh(mock_ib, JUL1, root=tmp_path / "store", until=JUL2)
     requests = _calls(mock_ib)
     assert len(requests) == 6 and mock_ib.pacer.acquired == len(requests)
+
+
+# ---- the merges run off the event loop ---------------------------------------------------
+
+@pytest.fixture
+def slow_merge(monkeypatch):
+    """Every store merge takes ``delay`` seconds, like a rewrite of a big year file; it notes
+    the thread it ran on and, while ``gate`` is clear, waits there until the test lets it go."""
+    real = history._merge
+    st = SimpleNamespace(delay=0.25, threads=[], entered=threading.Event(), gate=threading.Event())
+    st.gate.set()
+
+    def merge(*args, **kwargs):
+        st.threads.append(threading.get_ident())
+        st.entered.set()
+        st.gate.wait(2)
+        wall_time.sleep(st.delay)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(history, "_merge", merge)
+    return st
+
+
+async def _until(predicate, timeout=5.0):
+    deadline = wall_time.monotonic() + timeout
+    while not predicate():
+        assert wall_time.monotonic() < deadline, "timed out waiting for the merge to start"
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_merge_does_not_stall_the_event_loop(tmp_path, mock_ib, no_sleep, slow_merge):
+    """A merge reads and rewrites a whole year file, a fraction of a second on a big store. On
+    the event loop that holds up order acks, so refresh runs every merge in a worker thread."""
+    mock_ib.historical_bars_responder = _responder()
+    slow_merge.delay = 0.0                                       # warm every code path first
+    await history_fetch.refresh(mock_ib, JUL1, root=tmp_path / "warm", until=JUL1)
+    slow_merge.delay = 0.25
+    slow_merge.threads.clear()
+    gaps, stop = [], asyncio.Event()
+
+    async def ticker():
+        last = wall_time.perf_counter()
+        while not stop.is_set():
+            await asyncio.sleep(0.005)
+            now = wall_time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    watcher = asyncio.create_task(ticker())
+    await asyncio.sleep(0.05)
+    res = await history_fetch.refresh(mock_ib, JUL1, root=tmp_path / "store", until=JUL1)
+    stop.set()
+    await watcher
+
+    assert res == {"SPX": 1, "VIX1D": 1, "VIX": 1}
+    assert len(slow_merge.threads) == 3                          # one merge per series
+    assert threading.get_ident() not in slow_merge.threads       # none of them on the loop thread
+    assert max(gaps) < 0.1, f"the event loop stalled for {max(gaps):.2f} s during the refresh"
+
+
+@pytest.mark.asyncio
+async def test_refresh_reads_the_store_off_the_loop_too(tmp_path, mock_ib, no_sleep, monkeypatch):
+    """After each write a read of a year file parses the whole file again, so the reads
+    (the coverage checks and the default start day) leave the loop as well as the merges."""
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder()
+    await history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL1)       # something stored
+    loop_thread, seen = threading.get_ident(), []
+
+    def watched(real):
+        def read(*args, **kwargs):
+            seen.append((real.__name__, threading.get_ident()))
+            return real(*args, **kwargs)
+        read.__name__ = real.__name__
+        return read
+
+    monkeypatch.setattr(history, "series_days", watched(history.series_days))
+    monkeypatch.setattr(history, "last_day", watched(history.last_day))
+    await history_fetch.refresh(mock_ib, None, root=root, until=JUL2)       # since: the next day
+
+    names = {name for name, _ in seen}
+    assert names == {"series_days", "last_day"}, seen          # both kinds were exercised
+    assert all(thread != loop_thread for _, thread in seen), seen
+
+
+@pytest.mark.asyncio
+async def test_the_store_stays_locked_while_a_merge_runs_in_its_thread(tmp_path, mock_ib, no_sleep,
+                                                                      slow_merge):
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder()
+    slow_merge.gate.clear()                                      # hold the first merge in its thread
+    task = asyncio.create_task(history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL1))
+    await _until(slow_merge.entered.is_set)
+
+    # The merge is running off the loop, and the refresh still owns the store: any other
+    # writer (here, another task on the same loop) is refused, whichever way it asks.
+    assert (root / ".history.lock").exists() and not task.done()
+    with pytest.raises(HistoryLocked):
+        with history_lock(root, owner="a second writer"):
+            pass
+    other = history_fetch._bars_frame(_session_bars(JUL1, BASES["SPX"]))
+    with pytest.raises(HistoryLocked):
+        history.import_frame(other, "SPX", root=root, label="open")
+
+    slow_merge.gate.set()
+    assert await task == {"SPX": 1, "VIX1D": 1, "VIX": 1}
+    assert not (root / ".history.lock").exists()                 # released when the refresh ends
+    with history_lock(root, owner="the next writer"):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_refresh_waits_for_the_merge_in_flight(tmp_path, mock_ib, no_sleep,
+                                                                  slow_merge):
+    """asyncio cannot stop a running thread. A cancelled refresh must not give the store lock
+    back while its worker is still rewriting the year file, or a second writer could start
+    on the same file: it waits for the merge, then ends cancelled."""
+    root = tmp_path / "store"
+    mock_ib.historical_bars_responder = _responder()
+    slow_merge.gate.clear()
+    task = asyncio.create_task(history_fetch.refresh(mock_ib, JUL1, root=root, until=JUL1))
+    await _until(slow_merge.entered.is_set)
+
+    task.cancel()
+    await asyncio.sleep(0.1)
+    task.cancel()                                                # a second cancel changes nothing
+    await asyncio.sleep(0.1)
+    assert not task.done()                                       # still waiting for the merge
+    assert (root / ".history.lock").exists()                     # and still holding the store
+
+    slow_merge.gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not (root / ".history.lock").exists()
+    assert history.series_days("SPX", JUL1, JUL1, root) == [JUL1]    # the merge in flight finished
+    assert len(slow_merge.threads) == 1                          # and nothing new started after
 
 
 def test_missing_days_uses_nyse_sessions():

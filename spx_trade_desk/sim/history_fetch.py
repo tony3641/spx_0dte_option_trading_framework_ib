@@ -7,7 +7,12 @@ that the store lacks are requested as 1-minute RTH ``TRADES`` bars through the c
 data-lane ``req_historical_bars_paced``. A month with ``MONTH_MIN_MISSING`` or more missing
 sessions gets one ``'1 M'`` request; every session still missing after it (TWS's ``'1 M'``
 misses the first trading day after a 31-day month) and every session of a sparser month gets
-a ``'1 D'`` request. Bars are imported with ``history.import_frame(..., label="open")``.
+a ``'1 D'`` request. Bars are merged with ``history.import_frame_locked(..., label="open")``.
+
+Every read and merge of a year file runs in a worker thread (``_off_loop``): a merge rewrites
+the whole year file, which takes a fraction of a second on a big store and would hold up the
+event loop that also acks orders. The refresh holds the store lock for the whole run, and a
+cancel waits for the merge in flight, so the lock is never released under a running writer.
 
 TWS conventions this module pins:
 - ``formatDate=2`` (epoch seconds) always: without it TWS returns session-local (Central)
@@ -185,9 +190,32 @@ class _Spacer:
         self._first = False
 
 
-def _store(df: pd.DataFrame, series: str, root) -> None:
+async def _off_loop(fn, *args, **kwargs):
+    """Run blocking ``fn`` in a worker thread and wait for it without holding the event loop.
+
+    A thread cannot be interrupted, and the caller holds the history-store lock: if a cancel
+    ended this await at once, the lock would be released while the worker was still rewriting
+    a year file and a second writer could start on the same file. So a cancel waits for ``fn``
+    to finish and is raised afterwards (a second cancel changes nothing)."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kwargs))
+    cancelled = False
+    while not work.done():
+        try:
+            await asyncio.wait({work})          # unlike awaiting it, a cancel leaves it running
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        if not work.cancelled():
+            work.exception()                    # the cancel wins; a worker error counts as seen
+        raise asyncio.CancelledError
+    return work.result()
+
+
+async def _store(df: pd.DataFrame, series: str, root) -> None:
+    """Merge fetched bars into the store from a worker thread. The caller (``refresh``) holds
+    the store lock, so this uses the entry point that does not take it."""
     if len(df):
-        history.import_frame(df, series, root=root, label="open")
+        await _off_loop(history.import_frame_locked, df, series, root=root, label="open")
 
 
 async def _fill_series(ib, series: str, todo: list[date], root, spacer: _Spacer) -> None:
@@ -196,18 +224,18 @@ async def _fill_series(ib, series: str, todo: list[date], root, spacer: _Spacer)
         if len(days) >= MONTH_MIN_MISSING:
             await spacer.wait()
             df = await fetch_month(ib, series, utc_end(days[-1]))
-            _store(df, series, root)
+            await _store(df, series, root)
             if not (df["ts"].dt.date.isin(days)).any():
                 # nothing at all for the month (before the index existed, say): per-day
                 # requests would only repeat the answer, so leave the days missing
                 logger.warning("%s: no bars for %d-%02d; not backfilling it day by day",
                                series, days[0].year, days[0].month)
                 continue
-            have = set(history.series_days(series, days[0], days[-1], root))
+            have = set(await _off_loop(history.series_days, series, days[0], days[-1], root))
             days = [d for d in days if d not in have]
         for d in days:
             await spacer.wait()
-            _store(await fetch_day(ib, series, d), series, root)
+            await _store(await fetch_day(ib, series, d), series, root)
 
 
 async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date] = None) -> dict:
@@ -224,7 +252,7 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
     ``HistoryLocked`` instead of interleaving year-file merges.
     """
     root = history._root(root)
-    since = since or _default_since(root)
+    since = since or await _off_loop(_default_since, root)
     until = until or last_complete_session()
     result: dict = {}
     if until is None or since > until:
@@ -233,15 +261,16 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
         spacer = _Spacer()
         still: dict = {}
         for series in history.SERIES:
-            before = set(history.series_days(series, since, until, root))
+            before = set(await _off_loop(history.series_days, series, since, until, root))
             try:
                 await _fill_series(ib, series, missing_days(before, since, until), root, spacer)
             except HistoryAccessError as e:
-                result[series] = len(set(history.series_days(series, since, until, root)) - before)
+                now = set(await _off_loop(history.series_days, series, since, until, root))
+                result[series] = len(now - before)
                 result["error"] = (f"{e}: refresh stopped (another session may hold the "
                                    f"market-data entitlement); rerun it later")
                 break
-            after = set(history.series_days(series, since, until, root))
+            after = set(await _off_loop(history.series_days, series, since, until, root))
             result[series] = len(after - before)
             left = missing_days(after, since, until)
             if left:

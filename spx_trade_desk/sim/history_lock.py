@@ -4,7 +4,10 @@ The history store is gitignored local data that several processes write: the aft
 capture step, a manual ``python -m spx_trade_desk.sim.history import`` or ``refresh``, and
 (later) the Lab's history jobs. Two writers landing on the same year file would race on the
 read-merge-replace in ``history._merge``, so every merge (``import_frame``, ``import_csvs``
-and ``history_fetch.refresh``) takes this lock.
+and ``history_fetch.refresh``) happens under this lock. ``history_fetch.refresh`` holds it
+for its whole run and merges from worker threads through ``history.import_frame_locked``,
+which does not take it again; a cancel waits for the merge in flight, so the lock is never
+released under a running writer.
 
     with history_lock(root=None, owner="refresh"):
         ...
@@ -15,11 +18,14 @@ The lock file is ``{root}/.history.lock``, created with ``O_EXCL`` and holding
 temporary root or monkeypatch the module constant.
 
 - **Re-entrant for the same owner.** Re-entry is keyed by thread, resolved root and the
-  running asyncio task: ``history_fetch.refresh`` runs on the event loop and calls
-  ``history.import_frame`` synchronously in the same task, so the nested acquisition is a
-  no-op. A second task on the same event loop, or a nested call for a different root, gets a
-  separate key and must take its own lock file, so it is refused while another writer holds
-  it. A thread with no running task uses ``None`` as the task part of the key.
+  running asyncio task: the after-close capture step holds the lock and then awaits
+  ``history_fetch.refresh`` in the same task, and a job that imports several files holds it
+  across its ``import_frame`` calls, so those nested acquisitions are no-ops. A second task
+  on the same event loop, a worker thread (it has a different thread id) or a nested call
+  for a different root gets a separate key and must take its own lock file, so it is refused
+  while another writer holds it; code that merges in a worker thread for a task that holds
+  the lock therefore calls ``history.import_frame_locked``, which takes no lock. A thread
+  with no running task uses ``None`` as the task part of the key.
 - **Stale locks are taken over.** A lock older than ``stale_after_s`` (the holder crashed, say)
   is removed and recreated with ``O_EXCL``. A lock file that is unparsable or lacks ``ts``
   counts as fresh until its own mtime is older than ``stale_after_s``. A fresh lock is never
@@ -73,9 +79,10 @@ def _lock_key(path: Path) -> tuple:
     """This caller's held-lock key: thread, resolved root and running asyncio task.
 
     ``asyncio.current_task()`` returns the task from a coroutine and from synchronous code it
-    calls, so ``refresh`` -> ``import_frame`` re-enters; a second task on the same event loop
-    gets a different key and must try the lock file. The task object is part of the key, which
-    keeps it alive (and its id from being recycled) while the lock is held."""
+    calls, so a nested ``history_lock`` in the same task re-enters; a second task on the same
+    event loop, or a worker thread, gets a different key and must try the lock file. The task
+    object is part of the key, which keeps it alive (and its id from being recycled) while the
+    lock is held."""
     try:
         task = asyncio.current_task()
     except Exception:              # no running loop, or no task in this context

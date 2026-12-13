@@ -19,6 +19,14 @@ the next job can start at once (and that the run file exists).
 
 The history kinds live here too: ``history_import`` (uploaded 1-minute CSVs into the store) and
 ``history_fetch`` (``history_fetch.refresh`` on the app's event loop, read-only, paced).
+
+How a failure reaches the client and the log: a ``JobRefused``, an ``UploadError`` or a
+``HistoryLocked`` is an ordinary refusal (IB down, a bad date, a busy store, a bad file): its
+plain message is the job's error and the log gets one WARNING line without a traceback.
+Anything else is a bug or a disk error: a job that carries an ``upload_id`` reports only fixed
+text and the exception type (``history import failed (OSError)``) and logs the type and call
+frames, since the message can hold the server's temp path or the user's file name; other kinds
+keep their message and log the traceback.
 """
 import asyncio
 import concurrent.futures
@@ -31,6 +39,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from contextlib import contextmanager
@@ -44,7 +53,7 @@ import numpy as np
 import pandas as pd
 
 from spx_trade_desk import resources
-from spx_trade_desk.sim import history, history_fetch, jobs
+from spx_trade_desk.sim import history, history_fetch, history_lock, jobs
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.web import uploads
@@ -59,7 +68,15 @@ _ACTIVE_STATES = ("queued", "running")
 _DROP = object()                 # marker for values scrubbed out of persisted params
 _FETCH_POLL_S = 0.2              # how often a running fetch looks at the cancel flag
 _FETCH_UNWIND_S = 5.0            # most a cancel waits for the fetch to release the store lock
+_PROGRESS_EVERY_S = 1.0          # how often a running fetch reports its elapsed time
+_FETCH_PROGRESS_SCALE_S = 180.0  # age at which the elapsed-time bar is half of its 0.9 ceiling
 _IMPORT_SERIES = ("SPX", "VIX1D")
+
+
+class JobRefused(ValueError):
+    """A job cannot run as asked, for a reason the user can fix or wait out (IB not
+    connected, a bad date or parameter, IB refusing the data). The message is plain text for
+    the user; the log gets one WARNING line and no traceback."""
 
 
 @dataclass
@@ -156,10 +173,12 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
         # must not kill the worker before its finally can remove the tmpdir and the slot.
         threading.Thread(target=_execute, args=(job, runner, state, ib), daemon=True).start()
     except Exception as e:
-        # A failed start would strand the slot and a queued job that never runs.
-        jobs.release_slot(job_id)
-        job["state"], job["message"] = "error", f"failed to start lab job thread: {e}"
+        # A failed start would strand the slot and a queued job that never runs. End it the
+        # way _execute does: clean up first, then the message, and the state LAST.
         shutil.rmtree(tmpdir, ignore_errors=True)
+        jobs.release_slot(job_id)
+        job["message"] = f"failed to start lab job thread: {e}"
+        job["state"] = "error"
     return {"job_id": job_id}
 
 
@@ -200,24 +219,37 @@ def _execute(job: dict, runner: Callable[[dict, JobContext], dict], state, ib) -
             # the cancel, not a failure.
             end = ("cancelled", None, None)
         else:
-            if isinstance(e, uploads.UploadError):
-                # The message names the user's file: it goes to the job status, not the log.
-                logger.warning("lab job %s (%s) refused an uploaded file", job_id, job["kind"])
-            elif "upload_id" in job["params"]:
-                # The job read someone's file: an unexpected error's message can carry its path
-                # or a cell, so the log gets the exception type and the call frames only.
-                frames = "".join(traceback.format_tb(e.__traceback__)).rstrip()
-                logger.error("lab job %s (%s) failed on an uploaded file: %s\n%s",
-                             job_id, job["kind"], type(e).__name__, frames)
-            else:
-                logger.exception("lab job %s failed", job_id)
-            end = ("error", str(e) or type(e).__name__, None)
+            end = ("error", _failure_message(job, e), None)
     finally:
         try:
             shutil.rmtree(job["tmpdir"], ignore_errors=True)
             jobs.release_slot(job_id)
         finally:
             _finish(job, end)
+
+
+def _failure_message(job: dict, e: Exception) -> str:
+    """The job's error text for the client; logs the failure once, as the module docstring
+    describes: a plain refusal is one WARNING line, and for a job that read an uploaded file
+    anything unexpected keeps its message away from the client and the log."""
+    job_id, kind = job["job_id"], job["kind"]
+    if isinstance(e, uploads.UploadError):
+        # The message names the user's file: it goes to the job status, not the log.
+        logger.warning("lab job %s (%s) refused an uploaded file", job_id, kind)
+        return str(e)
+    if isinstance(e, (JobRefused, history_lock.HistoryLocked)):
+        logger.warning("lab job %s (%s) refused: %s", job_id, kind, e)
+        return str(e)
+    if "upload_id" in job["params"]:
+        # The job read someone's file: an unexpected error's message can carry the server's
+        # temp path or a cell, so the client gets the type only, and the log the type and the
+        # call frames.
+        frames = "".join(traceback.format_tb(e.__traceback__)).rstrip()
+        logger.error("lab job %s (%s) failed on an uploaded file: %s\n%s",
+                     job_id, kind, type(e).__name__, frames)
+        return f"{kind.replace('_', ' ')} failed ({type(e).__name__})"
+    logger.exception("lab job %s failed", job_id)
+    return str(e) or type(e).__name__
 
 
 def _finish(job: dict, end: Optional[tuple]) -> None:
@@ -483,42 +515,61 @@ def _check_history_headers(files: List[Path]) -> None:
                 f"{name}: missing column(s) {missing}; need {history.COLUMNS}.")
 
 
+def _earlier_note(imported: int) -> str:
+    """" (2 earlier files were already imported)": what a failure part-way through leaves."""
+    if not imported:
+        return ""
+    return f" ({imported} earlier file{' was' if imported == 1 else 's were'} already imported)"
+
+
 def _file_problem(name: str, error: Exception, imported: int) -> uploads.UploadError:
     text = str(error)
     if text.startswith("frame: "):
         text = text[len("frame: "):]
-    note = ""
-    if imported:
-        note = (f" ({imported} earlier file{' was' if imported == 1 else 's were'} "
-                f"already imported)")
-    return uploads.UploadError(f"{name}: {text}{note}")
+    return uploads.UploadError(f"{name}: {text}{_earlier_note(imported)}")
 
 
 def _run_history_import(params: dict, ctx: JobContext) -> dict:
     """``{upload_id, series: SPX|VIX1D, label: open|close}``: merge each uploaded 1-minute CSV
-    into the history store with ``history.import_frame`` and return the summed counts."""
-    with consumed_upload(params, ctx, "history") as files:
-        series = params.get("series")
-        if series not in _IMPORT_SERIES:
-            raise ValueError("series must be SPX or VIX1D")
-        label = params.get("label") or "open"
-        if label not in history.LABELS:
-            raise ValueError("label must be open or close")
-        _check_history_headers(files)
-        totals = {"added": 0, "dupes": 0, "dropped": 0}
-        for index, path in enumerate(files):
-            if ctx.cancelled():
-                break                              # what was imported stays
-            name = uploads.display_name(path)
-            ctx.progress(index / len(files), f"Importing {name} ({index + 1} of {len(files)})")
-            try:
-                counts = history.import_frame(
-                    pd.read_csv(path, encoding="utf-8-sig"), series, label=label)
-            except ValueError as e:                # bad stamps or prices, label mismatch
-                raise _file_problem(name, e, index) from None
-            for key in totals:
-                totals[key] += counts[key]
-        ctx.progress(1.0, "Import finished")
+    into the history store with ``history.import_frame`` and return the summed counts.
+
+    The parameters are checked first and the store lock is taken before the upload is used up,
+    so a bad parameter or a busy store leaves the files waiting for a retry. One hold covers
+    every file: no other writer gets in between two of them, and a busy store is refused
+    before the first. This worker thread holds the lock and runs ``import_frame``, whose own
+    acquisition nests inside it (``history_fetch``, which merges from worker threads on
+    behalf of an event-loop task, uses ``import_frame_locked`` instead)."""
+    series = params.get("series")
+    if series not in _IMPORT_SERIES:
+        raise JobRefused("series must be SPX or VIX1D")
+    label = params.get("label") or "open"
+    if label not in history.LABELS:
+        raise JobRefused("label must be open or close")
+    with history_lock.history_lock(owner=f"lab import {series}"):
+        with consumed_upload(params, ctx, "history") as files:
+            _check_history_headers(files)
+            totals = {"added": 0, "dupes": 0, "dropped": 0}
+            for index, path in enumerate(files):
+                if ctx.cancelled():                # what was imported stays
+                    plural = "" if len(files) == 1 else "s"
+                    ctx.progress(index / len(files),
+                                 f"Cancelled after {index} of {len(files)} file{plural}; "
+                                 f"what was imported stays in the store")
+                    break
+                name = uploads.display_name(path)
+                ctx.progress(index / len(files),
+                             f"Importing {name} ({index + 1} of {len(files)})")
+                try:
+                    counts = history.import_frame(
+                        pd.read_csv(path, encoding="utf-8-sig"), series, label=label)
+                except history_lock.HistoryLocked as e:
+                    raise JobRefused(f"{e}{_earlier_note(index)}") from None
+                except ValueError as e:            # bad stamps or prices, label mismatch
+                    raise _file_problem(name, e, index) from None
+                for key in totals:
+                    totals[key] += counts[key]
+            else:
+                ctx.progress(1.0, "Import finished")
     return totals
 
 
@@ -528,52 +579,81 @@ def _parse_day(value, field: str) -> Optional[date]:
     try:
         return date.fromisoformat(str(value))
     except ValueError:
-        raise ValueError(f"{field} must be a date like 2026-07-01") from None
+        raise JobRefused(f"{field} must be a date like 2026-07-01") from None
+
+
+def _elapsed_text(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    return f"{minutes} min {secs} s" if minutes else f"{secs} s"
 
 
 def _run_history_fetch(params: dict, ctx: JobContext) -> dict:
     """``{since?, until?}``: run ``history_fetch.refresh`` on the app's event loop (read-only,
-    on the paced data lane), polling the cancel flag and cancelling the future when set."""
+    on the paced data lane), polling the cancel flag and cancelling the future when set.
+
+    While it runs the job reports its elapsed time about once a second, with a bar that
+    creeps toward (and never past) 0.9: the elapsed time is all this runner can see of the
+    work, so the bar says "alive", not "how much is done"."""
     if not ib_connected(ctx.ib):
-        raise ValueError("IB is not connected, so history cannot be fetched")
+        raise JobRefused("IB is not connected, so history cannot be fetched")
     if ctx.loop is None:
-        raise ValueError("The server's event loop is not available, so history cannot be "
+        raise JobRefused("The server's event loop is not available, so history cannot be "
                          "fetched")
     since = _parse_day(params.get("since"), "since")
     until = _parse_day(params.get("until"), "until")
     if since is not None and until is not None and since > until:
-        raise ValueError("since must not be after until")
+        raise JobRefused("since must not be after until")
     if since is None and all(history.last_day(series) is None for series in history.SERIES):
-        raise ValueError("The history store is empty, so choose the first day to fetch")
+        raise JobRefused("The history store is empty, so choose the first day to fetch")
     if ctx.cancelled():
         return {}
     ctx.progress(0.0, "Fetching history from IB; this can take several minutes")
     unwound = threading.Event()
+    gate = threading.Lock()                        # decides who wins: the start or the cancel
+    began = {"started": False, "abandoned": False}
 
     async def fetch() -> dict:
+        with gate:
+            if began["abandoned"]:
+                return {}                          # cancelled before it began: nothing to run
+            began["started"] = True
         try:
             return await history_fetch.refresh(ctx.ib, since, until=until)
         finally:
             unwound.set()                          # the store lock is released by now
 
     future = asyncio.run_coroutine_threadsafe(fetch(), ctx.loop)
+    started_at = time.monotonic()
+    next_report = started_at + _PROGRESS_EVERY_S
     while True:
-        done, _ = concurrent.futures.wait([future], timeout=_FETCH_POLL_S)
+        done, _ = concurrent.futures.wait([future], timeout=min(_FETCH_POLL_S, _PROGRESS_EVERY_S))
         if done:
             break
         if ctx.cancelled():
+            with gate:
+                started = began["started"]
+                began["abandoned"] = not started
             future.cancel()
-            # Let the coroutine unwind first so its store lock is free when the job reports
-            # cancelled (an import started right after must not be refused).
-            unwound.wait(_FETCH_UNWIND_S)
+            if started:
+                # Let the coroutine unwind first so its store lock is free when the job
+                # reports cancelled (an import started right after must not be refused). A
+                # coroutine the busy loop never got to start has nothing to unwind.
+                unwound.wait(_FETCH_UNWIND_S)
             break
         if ctx.loop.is_closed():
             raise RuntimeError("The server stopped while the fetch was running")
+        now = time.monotonic()
+        if now >= next_report:
+            next_report = now + _PROGRESS_EVERY_S
+            elapsed = now - started_at
+            ctx.progress(0.9 * elapsed / (elapsed + _FETCH_PROGRESS_SCALE_S),
+                         f"Fetching history from IB: {_elapsed_text(elapsed)} so far; "
+                         f"this can take several minutes")
     result = future.result()                       # CancelledError after a cancel: see _execute
     if "error" in result:
         added = ", ".join(f"{series} {result[series]}" for series in history.SERIES
                           if series in result)
-        raise RuntimeError(f"{result['error']}. Added before it stopped: {added}.")
+        raise JobRefused(f"{result['error']}. Added before it stopped: {added}.")
     ctx.progress(1.0, "Fetch finished")
     return result
 

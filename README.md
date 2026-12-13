@@ -383,13 +383,18 @@ It is read-only: nothing here touches IB orders.
     history request waits for a token of the request pacer (`IB_REQUEST_RATE`) first, so a
     long refresh never queues ahead of an order on a shared connection.
   - The Strategy Lab runs both as job kinds on its shared runner: `history_import` merges
-    uploaded CSVs (`{upload_id, series: SPX|VIX1D, label: open|close}`) and `history_fetch`
-    (`{since?, until?}`) runs the refresh on the dashboard's own IB connection, refused plainly
-    when IB is not connected and cancellable. Files arrive through `POST /api/lab/uploads`
+    uploaded CSVs (`{upload_id, series: SPX|VIX1D, label: open|close}`) under one hold of the
+    store lock (a busy store is refused before the first file and the upload stays for a
+    retry) and `history_fetch` (`{since?, until?}`) runs the refresh on the dashboard's own IB
+    connection, refused plainly when IB is not connected and cancellable. The refresh reads
+    and rewrites the year files in worker threads, so a long fetch never holds up the event
+    loop that also acks orders. Files arrive through `POST /api/lab/uploads`
     (multipart `files` plus `purpose` = `history` or `statements`): `.csv` only, 25 MB per
-    file, names reduced to `[A-Za-z0-9._-]`, kept in a temp directory for 30 minutes or until
-    a job uses them (a job's files and its temp directory are removed however it ends, and
-    nothing from an upload is logged). `GET /api/lab/data` reports the store's days, usable
+    file, at most 20 files per request and 200 MB across the uploads no job has used yet,
+    names reduced to `[A-Za-z0-9._-]`, kept in a temp directory for 30 minutes (a timer
+    removes an abandoned upload then) or until a job uses it (a job's files and its temp
+    directory are removed however it ends, and nothing from an upload is logged).
+    `GET /api/lab/data` reports the store's days, usable
     and missing sessions, first and last day and each excluded day with its reason, plus
     whether IB is connected. No Lab page uses these yet.
   - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
@@ -787,7 +792,7 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/web/ws.py` | WebSocket message routing (tabs, GEX mode, strategies, orders, viewport sync) |
 | `spx_trade_desk/web/push.py` | Per-browser send channels: `broadcast` enqueues and returns, one writer task per socket coalesces and sends |
 | `spx_trade_desk/web/lab_routes.py` | Strategy Lab API (`/api/lab`): drafts, uploads, data status, heavy jobs and persisted runs |
-| `spx_trade_desk/web/uploads.py` | Safe Lab uploads: sanitized names, type and size limits, a 30-minute temp store, use-once consumption by a job |
+| `spx_trade_desk/web/uploads.py` | Safe Lab uploads: sanitized names, type, size and count limits, a 30-minute temp store with its own purge timer, use-once consumption by a job |
 | `spx_trade_desk/ib/client.py` / `ib/connection.py` | Native `ibapi` wrapper: contract resolution, streaming quotes, connection lifecycle |
 | `spx_trade_desk/market/chain_fetcher.py` | Batched SPXW option chain fetcher (streaming mode, ±8σ strike filter) |
 | `spx_trade_desk/ib/line_budget.py` | Market-data line accounting: splits the account allowance into fixed/order/poll/stream shares and refuses over-cap requests locally |
