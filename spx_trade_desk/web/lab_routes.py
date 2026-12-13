@@ -1,10 +1,14 @@
 """Strategy Lab draft API. Drafts live in their own file and never enter ``state.strategies``.
 
 Only ``promote`` touches the live set, and it always writes disarmed. Nothing here places an order.
+The job routes run a registered sim kind on a daemon thread and share the Monte Carlo's slot.
 """
+import asyncio
+
 from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
 
+from spx_trade_desk.sim import lab_jobs
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.strategy.store import save_strategy
@@ -98,5 +102,54 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
         if fn is not None:
             await fn(_strategy_list_payload(state))
         return {"promoted": [s.name for s in strategies]}
+
+    # -- Jobs (heavy work runs on a daemon thread; one at a time, shared with the MC) -----
+
+    @router.post("/jobs")
+    async def start_lab_job(body: dict = Body(...)):
+        try:
+            return lab_jobs.start_job(
+                body.get("kind"), body.get("params"), state=get_state(), ib=get_ib(),
+                loop=asyncio.get_running_loop(), broadcast=get_broadcast())
+        except ValueError as e:
+            return _err(400, str(e))
+        except RuntimeError as e:
+            return _err(409, str(e))
+
+    @router.get("/jobs/active")
+    def active_job():
+        return lab_jobs.active_job()          # JSON null when nothing is running
+
+    @router.get("/jobs/{job_id}")
+    def job_status(job_id: str):
+        try:
+            return lab_jobs.get_status(job_id)
+        except KeyError:
+            return _err(404, "unknown job")
+
+    @router.get("/jobs/{job_id}/result")
+    def job_result(job_id: str):
+        try:
+            result = lab_jobs.get_result(job_id)
+        except KeyError:
+            return _err(404, "unknown job")
+        if result is None:
+            return _err(409, "job not finished")
+        return result
+
+    @router.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str):
+        return {"cancelled": lab_jobs.cancel(job_id)}
+
+    @router.get("/runs")
+    def recent_runs():
+        return {"runs": lab_jobs.recent_runs()}
+
+    @router.get("/runs/{run_id}")
+    def get_run(run_id: str):
+        try:
+            return lab_jobs.load_run(run_id)
+        except KeyError:
+            return _err(404, "unknown run")
 
     return router

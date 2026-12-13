@@ -31,16 +31,18 @@ _CALIB_CACHE: Dict[tuple, CalibratedModel] = {}
 
 _registry: Dict[str, dict] = {}
 _busy: Optional[str] = None
+_busy_label = "simulation"       # kind name of the slot holder; default keeps the old message
 _lock = threading.Lock()
 _REGISTRY_MAX_KEPT = 10          # spec §7: keep the last ~10 finished results in memory
 _TERMINAL_STATES = ("done", "error", "cancelled")
 
 
 def reset_registry() -> None:
-    global _busy
+    global _busy, _busy_label
     with _lock:
         _registry.clear()
         _busy = None
+        _busy_label = "simulation"
 
 
 def _prune_registry(max_keep: int = _REGISTRY_MAX_KEPT) -> None:
@@ -76,17 +78,20 @@ def cancel(job_id: str) -> bool:
     return True
 
 
-def claim_slot(job_id: str) -> None:
+def claim_slot(job_id: str, label: str = "simulation") -> None:
     """Take the single heavy-job slot for ``job_id``; raises when another job holds it.
 
     A held slot whose registry entry is not there yet counts as busy (the claimer is about
-    to register it)."""
-    global _busy
+    to register it). ``label`` names the kind for the busy message; the default keeps the
+    original "a simulation job is already running" text so existing callers are unchanged.
+    """
+    global _busy, _busy_label
     with _lock:
         if _busy is not None and _registry.get(_busy, {"state": "queued"}).get("state") in (
                 "queued", "loading", "calibrating", "simulating"):
-            raise RuntimeError("a simulation job is already running")
+            raise RuntimeError(f"a {_busy_label} job is already running")
         _busy = job_id
+        _busy_label = label
 
 
 def release_slot(job_id: str) -> None:

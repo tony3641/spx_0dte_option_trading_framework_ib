@@ -25,6 +25,10 @@ REPORTS_DIR = REPO_ROOT / "reports"
 REPORT_DATA_DIR = REPORTS_DIR / "data"
 REPORT_OUTPUT_DIR = REPORTS_DIR / "output"
 
+# Strategy Lab run files (gitignored with the rest of reports/output/). Resolved at call
+# time by sim/lab_jobs.py so tests and the hermetic e2e server can redirect it.
+LAB_RUNS_DIR = Path(os.getenv("LAB_RUNS_DIR", REPORT_OUTPUT_DIR / "lab"))
+
 # An explicit DOTENV_PATH override keeps working, matching the behaviour of the
 # former config.py. If it is set to a relative path it stays cwd-relative.
 ENV_PATH = Path(os.getenv("DOTENV_PATH", REPO_ROOT / ".env"))
