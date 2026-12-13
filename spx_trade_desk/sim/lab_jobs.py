@@ -20,6 +20,14 @@ the next job can start at once (and that the run file exists).
 The history kinds live here too: ``history_import`` (uploaded 1-minute CSVs into the store) and
 ``history_fetch`` (``history_fetch.refresh`` on the app's event loop, read-only, paced).
 
+So does ``replay``: a strategy (and, on request, its children) replayed through the store's real
+days with ``replay.run_replay``, whose days are split by ``sim.holdout`` into the tuned span and
+the held-out span. ``run_replay`` has no cancel hook, so the runner's progress callback raises a
+private exception once Cancel was requested (it unwinds the replay and ends the job
+``cancelled``). The result is ``{summary_all, summary_tuned, summary_held_out, holdout: {active,
+fraction, tuned_dates, held_out_dates, notice}, days, warnings, caveats, price_sources}``; the
+warnings and caveats are the engine's own, and always present.
+
 How a failure reaches the client and the log: a ``JobRefused``, an ``UploadError`` or a
 ``HistoryLocked`` is an ordinary refusal (IB down, a bad date, a busy store, a bad file): its
 plain message is the job's error and the log gets one WARNING line without a traceback.
@@ -53,7 +61,8 @@ import numpy as np
 import pandas as pd
 
 from spx_trade_desk import resources
-from spx_trade_desk.sim import history, history_fetch, history_lock, jobs
+from spx_trade_desk.sim import history, history_fetch, history_lock, holdout, jobs, replay
+from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.web import uploads
@@ -658,5 +667,145 @@ def _run_history_fetch(params: dict, ctx: JobContext) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Replay kind: a strategy over the store's real days, with the hold-out split
+# ---------------------------------------------------------------------------
+
+_PRICE_SOURCES = ("auto", "model", "recorded")
+_NO_HISTORY = ("No price history for that range. Open Data & costs (top right) and fetch or "
+               "import SPX and VIX1D history first.")
+
+
+class _ReplayCancelled(Exception):
+    """Raised from the replay's progress callback once Cancel was requested. ``run_replay``
+    has no cancel hook, but an exception out of its callback unwinds it (a process pool is
+    terminated in its ``finally``), and ``_execute`` ends a job that raises after Cancel as
+    ``cancelled``."""
+
+
+def _option(params: dict, name: str, default):
+    """``params[name]``; an absent or null option means ``default``."""
+    value = params.get(name)
+    return default if value is None else value
+
+
+def _flag(params: dict, name: str, default: bool) -> bool:
+    value = _option(params, name, default)
+    if not isinstance(value, bool):
+        raise JobRefused(f"{name} must be true or false")
+    return value
+
+
+def _load_strategy(value, what: str) -> Strategy:
+    if not isinstance(value, dict):
+        raise JobRefused(f"{what} must be an object with the strategy's rules")
+    try:
+        return Strategy.from_dict(value)
+    except KeyError as e:
+        raise JobRefused(f"{what} is missing the field {e}") from None
+    except (TypeError, ValueError, AttributeError) as e:
+        raise JobRefused(f"{what} is not valid: {e}") from None
+
+
+def _replay_window(start: Optional[date], end: Optional[date]) -> tuple:
+    """``(start, end)``, the store's first and last SPX day standing in for a missing end (as
+    the command line does). A store with no day in that range is a plain refusal that points
+    at the Data & costs drawer."""
+    years = history.years_present("SPX")
+    stored = (history.trading_days(date(years[0], 1, 1), date(years[-1], 12, 31))
+              if years else [])
+    if not stored:
+        raise JobRefused(_NO_HISTORY)
+    start, end = start or stored[0], end or stored[-1]
+    if not any(start <= day <= end for day in stored):
+        raise JobRefused(
+            f"No price history for that range: the store has days from {stored[0]} to "
+            f"{stored[-1]}. Choose dates inside that span, or open Data & costs (top right) "
+            f"to fetch or import more history.")
+    return start, end
+
+
+def _replay_payload(res, use_holdout: bool) -> dict:
+    """The replay as the page reads it. The spans split the days the replay ran
+    (``holdout.replayed_dates``); the day table keeps every day, a skipped one with its reason.
+    With the guard off, or too few days to split, ``summary_tuned`` is the whole run and
+    ``summary_held_out`` the empty summary. The engine's warnings and caveat are always
+    included: the page shows them above the numbers and cannot dismiss them."""
+    days, by_strategy = res.days, res.days_by_strategy
+    replayed = holdout.replayed_dates(days)
+    if use_holdout:
+        tuned, held_out, notice = holdout.split_days(replayed, holdout.HOLDOUT_FRACTION,
+                                                      holdout.MIN_DAYS)
+    else:
+        tuned, held_out, notice = replayed, [], None
+    active = bool(held_out)
+    summary_tuned = (holdout.summarize_span(days, tuned, by_strategy) if active
+                     else copy.deepcopy(res.summary))
+    return _scrub({
+        "summary_all": res.summary,
+        "summary_tuned": summary_tuned,
+        "summary_held_out": holdout.summarize_span(days, held_out, by_strategy),
+        "holdout": {"active": active,
+                    "fraction": holdout.HOLDOUT_FRACTION if use_holdout else 0.0,
+                    "tuned_dates": [d.isoformat() for d in tuned],
+                    "held_out_dates": [d.isoformat() for d in held_out],
+                    "notice": notice},
+        "days": days.to_dict("records"),
+        "warnings": list(res.meta["warnings"]),
+        "caveats": list(res.meta["caveats"]),
+        "price_sources": {"days": dict(res.meta["source_days"]),
+                          "bars": dict(res.meta["source_bars"])},
+    })
+
+
+def _run_replay(params: dict, ctx: JobContext) -> dict:
+    """``{strategy, children, from?, to?, price_source, with_children, holdout}``: replay the
+    strategy through the store's real days with ``replay.run_replay`` and split the replayed
+    days into the tuned and the held-out span (``sim.holdout``).
+
+    ``from`` / ``to`` default to the store's first and last day, ``price_source`` to ``auto``
+    (recorded chains where a day has enough of them, the model elsewhere: ``run_replay``'s own
+    rule), ``with_children`` and ``holdout`` to true; a null option is the default. With
+    ``with_children`` false the ``children`` are not even read. A bad parameter, a strategy the
+    simulator refuses and a store with no day in range are plain refusals (``JobRefused``) before
+    any compute. It reads the history store and the chain library and touches nothing else:
+    no IB, no live strategy."""
+    with_children = _flag(params, "with_children", True)
+    use_holdout = _flag(params, "holdout", True)
+    price_source = _option(params, "price_source", "auto")
+    if price_source not in _PRICE_SOURCES:
+        raise JobRefused("price_source must be auto, model or recorded")
+    strategy = _load_strategy(params.get("strategy"), "strategy")
+    children: List[Strategy] = []
+    if with_children:
+        raw = _option(params, "children", [])
+        if not isinstance(raw, list):
+            raise JobRefused("children must be a list of strategies")
+        children = [_load_strategy(child, f"child {i}") for i, child in enumerate(raw, 1)]
+    start, end = _parse_day(params.get("from"), "from"), _parse_day(params.get("to"), "to")
+    if start is not None and end is not None and start > end:
+        raise JobRefused("from must not be after to")
+    start, end = _replay_window(start, end)
+    cfg = SimRunConfig(strategy_name=strategy.name, mode="family" if children else "single",
+                       price_source=price_source)
+    try:
+        replay._check(strategy, children, cfg)    # what run_replay refuses first, as a refusal
+    except ValueError as e:
+        raise JobRefused(str(e)) from None
+    if ctx.cancelled():
+        return {}
+
+    def on_progress(fraction: float, message: str) -> None:
+        if ctx.cancelled():
+            raise _ReplayCancelled()
+        ctx.progress(fraction, f"Replaying days: {message}")
+
+    ctx.progress(0.0, "Loading days from the history store")
+    res = replay.run_replay(strategy, cfg, start, end, children=children,
+                            progress_cb=on_progress)
+    return _replay_payload(res, use_holdout)
+
+
 register("history_import", _run_history_import)
 register("history_fetch", _run_history_fetch)
+register("replay", _run_replay)

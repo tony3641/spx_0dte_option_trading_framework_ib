@@ -434,6 +434,19 @@ It is read-only: nothing here touches IB orders.
     excluded for their data.
   - Days run in chunks on the simulator's process pool; a parallel run equals the serial
     one.
+- **In the Strategy Lab** (job kind `replay`, `sim/lab_jobs.py`; no Lab page uses it yet): the
+  same replay as a cancellable job, `{strategy, children, from?, to?, price_source,
+  with_children, holdout}`. Besides the whole run it reports the same days split in time:
+  the first 75% of the replayed days are the **tuned span** and the last 25% the
+  **held-out span** (`sim/holdout.py`), so a rule that only fits the days it was tuned on
+  shows up as a gap between the two. The guard reduces over-fitting and does not remove
+  it, and replay stop results are optimistic in either span. A day the strategy's schedule
+  skips or the data excludes stays in the day table with its reason but is in neither span
+  and does not count toward the 40-day minimum (a Monday-only strategy holds out its last
+  Mondays); below 40 replayed days nothing is held out and the result says so. `holdout:
+  false` turns the split off, and `with_children: false` ignores the children. The
+  engine's warnings and caveats always come with the result. A missing store or an
+  unreplayable strategy is a plain refusal that names the fix.
 - **Realism fields** (shared with the Monte Carlo, in the run config):
   - `commission_per_contract`: dollars per contract per leg, each way; `null` (default) =
     the calibrated open and close medians. Expiry pays none.
@@ -846,7 +859,8 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/sim/engine.py` | Entry/exit scans, single + family simulation, experiment modes |
 | `spx_trade_desk/sim/risk.py` | CVaR/exit breakdown/max-DD/bootstrap ruin metrics, SPX path fan |
 | `spx_trade_desk/sim/jobs.py` | Background job registry, progress, cancel, memoized calibration |
-| `spx_trade_desk/sim/lab_jobs.py` | Strategy Lab job runner (one shared slot, progress, cancel, persisted runs) and the `history_import` / `history_fetch` kinds |
+| `spx_trade_desk/sim/lab_jobs.py` | Strategy Lab job runner (one shared slot, progress, cancel, persisted runs) and the `history_import` / `history_fetch` / `replay` kinds |
+| `spx_trade_desk/sim/holdout.py` | Hold-out guard: the chronological 75/25 split of the replayed days and `replay.summarize` over one span |
 | `spx_trade_desk/sim/tune.py` | Offline knob-tuning runner (`python -m spx_trade_desk.sim.tune`), on Monte Carlo paths or replay days |
 | `spx_trade_desk/sim/history.py` / `sim/history_fetch.py` | Local 1-minute SPX / VIX1D / VIX history store: import, coverage, day flags (`python -m spx_trade_desk.sim.history`), and its read-only refresh from TWS |
 | `spx_trade_desk/sim/historical_source.py` | Replay price sources: the VIX1D-anchored model with the fill-calibrated skew, and recorded chain snapshots with the model as fallback |

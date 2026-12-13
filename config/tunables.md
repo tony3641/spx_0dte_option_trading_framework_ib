@@ -249,6 +249,13 @@ Source: spx_trade_desk/core/config.py
 - replay_report pass bars: CREDIT_PASS_EARLY = 0.25 (median |credit error| before 15:00), CREDIT_PASS_LATE = 0.40 (at or after 15:00, LATE_TAU_MIN = 60), STOP_PASS = 0.25
 - replay_report ATM anchors compared for stop timing: raw VIX1D, causal EMA 15 and 30 minutes
 
+### spx_trade_desk/sim/holdout.py, lab_jobs.py (Strategy Lab hold-out guard and replay job)
+- holdout.HOLDOUT_FRACTION = 0.25 (the last ceil(n * fraction) replayed days are held out; must be strictly between 0 and 1; read when the job runs)
+- holdout.MIN_DAYS = 40 (fewer replayed days than this are not split: every day is tuned and the result carries a notice; the effective floor is 2, since a split needs a tuned and a held-out day; read when the job runs)
+- the split counts replayed days only: a day the strategy's schedule skips (run_days, half_day, fomc, nfp) or the data excludes has a row in the day table but is in neither span and not in the minimum
+- replay job defaults: price_source = "auto", with_children = true, holdout = true, from / to = the store's first and last day (a null option means its default)
+- replay job progress and Cancel follow replay.CHUNK_DAYS: a cancel takes effect between day chunks, and loading the day bars before the first chunk cannot be interrupted
+
 ### spx_trade_desk/sim/config.py: realism fields (Monte Carlo and replay)
 - commission_per_contract = None ($ per contract per leg each way; None = the calibrated open / close medians, else 0 with a warning)
 - stop_slippage = "auto" ("calibrated" on a replay, stop_extra on the Monte Carlo: the calibrated median is measured against the replay model's mid; "calibrated" or ticks opt the Monte Carlo in; None = the legacy stop_extra dollars; "calibrated" without a calibration = stop_extra with a warning)
