@@ -10,7 +10,7 @@ import pytest
 
 pytest.importorskip("playwright.sync_api")
 
-from tests.e2e.hermetic_server import hermetic_server            # noqa: E402
+from tests.e2e.hermetic_server import LAB_DRAWER_SEEN_JS, hermetic_server   # noqa: E402
 from tests.e2e.render_bench import _proactor_policy              # noqa: E402
 
 LIVE = {
@@ -53,6 +53,7 @@ def _open(p, url, width=1600, init_script=None):
         _api(url, "/api/lab/drafts/" + urllib.parse.quote(name), "DELETE")
     browser = p.chromium.launch()
     ctx = browser.new_context(viewport={"width": width, "height": 1000})
+    ctx.add_init_script(LAB_DRAWER_SEEN_JS)          # an empty history store would pop the Data drawer open
     if init_script:
         ctx.add_init_script(init_script)
     page = ctx.new_page()

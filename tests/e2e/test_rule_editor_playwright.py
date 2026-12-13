@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("playwright.sync_api")
 
-from tests.e2e.hermetic_server import hermetic_server            # noqa: E402
+from tests.e2e.hermetic_server import LAB_DRAWER_SEEN_JS, hermetic_server   # noqa: E402
 from tests.e2e.render_bench import _proactor_policy              # noqa: E402
 
 
@@ -25,7 +25,9 @@ def browser_env():
 
 def _open(p, url, tab="lab"):
     browser = p.chromium.launch()
-    page = browser.new_context(viewport={"width": 1600, "height": 1000}).new_page()
+    ctx = browser.new_context(viewport={"width": 1600, "height": 1000})
+    ctx.add_init_script(LAB_DRAWER_SEEN_JS)          # an empty history store would pop the Data drawer open
+    page = ctx.new_page()
     page.goto(url)
     page.wait_for_function("() => typeof state !== 'undefined' && state.wsConnected === true", timeout=30000)
     page.click(f"button.tab-btn[data-tab='{tab}']")

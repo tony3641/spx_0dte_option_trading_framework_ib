@@ -14,6 +14,8 @@ import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
 
+from tests.e2e.hermetic_server import LAB_DRAWER_SEEN_JS   # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "SPX_1min_10d.csv")
 _CFG_DIR = tempfile.mkdtemp(prefix="spx-e2e-sim-config-")   # never the real config/
@@ -167,6 +169,7 @@ def _fresh_draft_of_main(url, multiplier=None):
 def _open_mc(page, url, multiplier=None):
     """Make one draft of the live ``Main`` (the live list loads over the websocket), open the Lab
     on its Monte Carlo page and expand the run settings."""
+    page.add_init_script(LAB_DRAWER_SEEN_JS)         # no price history here: keep the Data drawer shut
     page.goto(f"{url}/#lab")
     page.wait_for_function("() => (state.strategies || []).some(s => s.name === 'Main')",
                            timeout=30_000)

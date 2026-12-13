@@ -319,6 +319,7 @@ const StrategyLab = (function () {
     function onShow() {
         fillCopySelect();
         refresh().catch(e => toast(e.message, 'err'));
+        if (typeof LabData !== 'undefined') LabData.onShow();      // the Data chip, a running job, the first-run drawer
     }
 
     function init() {

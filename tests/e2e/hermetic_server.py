@@ -17,6 +17,11 @@ from contextlib import contextmanager
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# An init script for a browser context that opens the Strategy Lab without the Data & costs drawer
+# popping up on its own (it does that the first time the Lab opens with no usable price history,
+# and these servers start with an empty store). It sets the flag static/js/lab-data.js reads.
+LAB_DRAWER_SEEN_JS = "try { sessionStorage.setItem('spx0dte.labDataSeen', '1'); } catch (e) {}"
+
 
 def _free_port() -> int:
     with socket.socket() as s:
@@ -25,9 +30,15 @@ def _free_port() -> int:
 
 
 @contextmanager
-def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = None):
+def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = None, *,
+                    history_dir: str | None = None, module: str = "spx_trade_desk.server"):
     """``seed_strategies`` ({name: strategy dict}) is written to the child's strategies file before
-    boot. Strategy saves and Lab drafts go to a temp dir, never to the repo's config/."""
+    boot. Strategy saves and Lab drafts go to a temp dir, never to the repo's config/.
+
+    ``history_dir`` is the 1-minute history store the Lab reads and imports into (``HISTORY_DIR``);
+    None gives an empty temp dir, so a developer's real store never reaches a test. Saved Lab runs
+    (``LAB_RUNS_DIR``) always go to a temp dir. ``module`` is the ``python -m`` entry point, for a
+    launcher that adds test-only pieces before it runs the server (``tests/e2e/lab_test_server.py``)."""
     port = _free_port()
     cfg_dir = tempfile.mkdtemp(prefix="spx-e2e-config-")
     strategies_path = os.path.join(cfg_dir, "strategies.json")
@@ -45,10 +56,14 @@ def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = Non
     env["DOTENV_PATH"] = dotenv
     env["STRATEGIES_PATH"] = strategies_path
     env["LAB_DRAFTS_PATH"] = os.path.join(cfg_dir, "lab_drafts.json")
+    env["LAB_RUNS_DIR"] = os.path.join(cfg_dir, "lab_runs")
+    history = history_dir if history_dir is not None else os.path.join(cfg_dir, "history")
+    os.makedirs(history, exist_ok=True)
+    env["HISTORY_DIR"] = str(history)
     env["IB_HOST"] = "127.0.0.1"
     env["IB_PORT"] = str(_free_port())          # nothing listens there: connect fails fast
     # cwd=ROOT so ``-m`` imports this checkout's package (a worktree), not the editable install.
-    proc = subprocess.Popen([sys.executable, "-m", "spx_trade_desk.server"], env=env, cwd=ROOT,
+    proc = subprocess.Popen([sys.executable, "-m", module], env=env, cwd=ROOT,
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}"
     try:

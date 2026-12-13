@@ -500,10 +500,10 @@
           <button id="labPromote" class="lab-primary">Promote to live</button>
           <span class="help" tabindex="0" aria-label="Promote explanation">?<span class="tooltip" role="tooltip">Write the selected draft (and its children) to the live Strategies list. Promoted strategies always arrive disarmed with auto-execute off, so nothing trades until you arm it on the Strategies tab. If a live strategy has the same name you choose to overwrite it (only while it is disarmed) or to rename the draft.</span></span>
           <span class="lab-spacer"></span>
-          <span class="lab-chip" id="labChipData">Data: n/a</span>
-          <span class="help" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show how much recorded market data is available for replays. It is not wired up yet.</span></span>
+          <button type="button" class="lab-chip chip" id="labChipData" aria-haspopup="dialog" aria-expanded="false">Data: ...</button>
+          <span class="help tip-end" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">How many days of 1-minute SPX and VIX1D price history Replay can use: green with the day count when there are days to replay, amber when there are none. Click it to open the Data &amp; costs panel, where you fetch history from IB or import CSV files.</span></span>
           <span class="lab-chip" id="labChipCosts">Costs: n/a</span>
-          <span class="help" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show whether fill-cost calibration is in use for replays. It is not wired up yet.</span></span>
+          <span class="help tip-end" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show whether fill-cost calibration is in use for replays. It is not wired up yet.</span></span>
           <button id="labRulesToggle" aria-expanded="false">Rules</button>
           <span class="help" tabindex="0" aria-label="Rules drawer explanation">?<span class="tooltip" role="tooltip">On narrow windows the rules column is hidden; this button opens it as a drawer.</span></span>
         </div>
@@ -734,6 +734,91 @@
           </div>
         </div>
       </div>
+
+      <!-- Data & costs drawer (static/js/lab-data.js): three boxes stacked top to bottom. Box 1 (price
+           history) is built; boxes 2 and 3 are reserved containers, hidden and empty on purpose. -->
+      <div class="lab-drawer-scrim hidden" id="labDataScrim"></div>
+      <aside class="lab-drawer hidden" id="labDataDrawer" role="dialog" aria-modal="true" aria-labelledby="labDataTitle" tabindex="-1">
+        <div class="lab-drawer-head">
+          <strong id="labDataTitle">Data &amp; costs</strong>
+          <span class="help" tabindex="0" aria-label="Data and costs explanation">?<span class="tooltip" role="tooltip">The data the Strategy Lab needs besides your rules. Replay re-runs a draft on real past days, so it needs 1-minute SPX and VIX1D price history; this panel shows what you have and lets you add more.</span></span>
+          <span class="lab-spacer"></span>
+          <button type="button" id="labDataClose">Close</button>
+          <span class="help" tabindex="0" aria-label="Close explanation">?<span class="tooltip" role="tooltip">Close this panel. A fetch or import that is running carries on in the background; open the panel again from the Data chip to see how it is doing.</span></span>
+        </div>
+        <div class="lab-drawer-body">
+          <section class="lab-box" id="labBox1" data-box="1" aria-labelledby="labBox1Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">1</span>
+              <h3 id="labBox1Title">Price history</h3>
+              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labHistPill">...</span>
+            </div>
+            <p class="lab-status" id="labHistStatus" role="status"></p>
+            <div class="lab-row lab-top" id="labCoverageRow" hidden>
+              <details class="lab-coverage" id="labCoverage">
+                <summary>Excluded and missing days <span id="labCoverageCount"></span></summary>
+                <ul class="lab-coverage-list" id="labCoverageList"></ul>
+              </details>
+              <span class="help" tabindex="0" aria-label="Excluded days explanation">?<span class="tooltip" role="tooltip">Days Replay skips because their prices are incomplete: too many SPX bars missing, a session with no SPX bars at all, or no VIX1D prices. Fetching or importing the missing prices brings them back.</span></span>
+            </div>
+            <div class="lab-job" id="labJob" hidden>
+              <div class="lab-job-line"><span id="labJobTitle"></span><span id="labJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labJobBar" role="progressbar" aria-label="Job progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labJobFill"></div></div>
+              <div class="lab-job-msg" id="labJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel explanation">?<span class="tooltip" role="tooltip">Stop the running job. A fetch or an import keeps what it has already saved; running it again only adds what is still missing.</span></span>
+              </div>
+              <div class="lab-faint" id="labJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labOutcome" role="status" data-tone="" hidden></div>
+
+            <div class="lab-row">
+              <label class="lab-field">From (optional) <input type="date" id="labFetchSince"></label>
+              <span class="help" tabindex="0" aria-label="First day to fetch explanation">?<span class="tooltip" role="tooltip">The first day to fetch. Leave it blank to continue from the last day already stored; an empty store needs a first day. A recent start (a few weeks back) is quick, and a long range takes longer.</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labFetch" class="lab-primary" aria-describedby="labFetchWhy">Fetch from IB</button>
+              <span class="help" tabindex="0" aria-label="Fetch from IB explanation">?<span class="tooltip" role="tooltip">Download the missing 1-minute SPX, VIX1D and VIX bars from Interactive Brokers through the dashboard's own connection. It only reads market data and never places an order. It runs in the background and can take several minutes. It holds the one heavy-job slot, so replays and tunes wait until it ends. Cancel stops it; what it already saved stays.</span></span>
+            </div>
+            <div class="lab-why" id="labFetchWhy" role="status"></div>
+
+            <hr class="lab-sep">
+            <div class="lab-row">
+              <div class="lab-drop" id="labDrop" tabindex="0" role="button" aria-describedby="labStaged">Drop 1-minute CSV files here, or click to choose them</div>
+              <input type="file" id="labFile" accept=".csv,text/csv" multiple hidden>
+              <span class="help" tabindex="0" aria-label="CSV files explanation">?<span class="tooltip" role="tooltip">Choose or drop one or more 1-minute CSV files with the columns ts, open, high, low and close (times in New York time). They go to this dashboard's own server only, are merged into the history store and are deleted afterwards. A time already in the store keeps its stored row and counts as a duplicate. Choosing files again replaces the earlier choice.</span></span>
+            </div>
+            <div class="lab-staged" id="labStaged" aria-live="polite">No files chosen yet.</div>
+            <div class="lab-row">
+              <label class="lab-field">Series
+                <select id="labSeries">
+                  <option value="SPX">SPX</option>
+                  <option value="VIX1D">VIX1D</option>
+                </select>
+              </label>
+              <span class="help" tabindex="0" aria-label="Series explanation">?<span class="tooltip" role="tooltip">Which price series the chosen files hold: SPX (the index) or VIX1D (the one-day VIX). Import one series at a time, SPX files and VIX1D files separately; a day needs both to be usable.</span></span>
+              <label class="lab-field">Times are
+                <select id="labLabel">
+                  <option value="open" selected>bar open</option>
+                  <option value="close">bar close</option>
+                </select>
+              </label>
+              <span class="help" tabindex="0" aria-label="Time stamp meaning explanation">?<span class="tooltip" role="tooltip">What a time stamp in your files means. Bar open: a row stamped 09:30 holds the bar from 09:30 to 09:31. Bar close: that same bar is stamped 09:31. The wrong choice shifts every price by one minute.</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labImport" class="lab-primary" disabled>Import CSV</button>
+              <span class="help" tabindex="0" aria-label="Import explanation">?<span class="tooltip" role="tooltip">Upload the chosen files and merge them into the history store, using the series and time meaning selected above. Rows outside regular trading hours, on days the exchange was closed, not on a whole minute or with bad prices are dropped. The result shows how many bars were added, how many were duplicates and how many were dropped.</span></span>
+            </div>
+          </section>
+          <!-- Box 2: reserved for the costs box. Empty and hidden until it is built. -->
+          <section class="lab-box" id="labBox2" data-box="2" hidden></section>
+          <!-- Box 3: reserved for the price check box. Empty and hidden until it is built. -->
+          <section class="lab-box" id="labBox3" data-box="3" hidden></section>
+        </div>
+      </aside>
     </div>
 
     <!-- Order Confirmation Modal -->
@@ -901,6 +986,7 @@
     <script src="/static/js/sim-tab.js"></script>
     <script src="/static/js/lab.js"></script>
     <script src="/static/js/lab-mc.js"></script>
+    <script src="/static/js/lab-data.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

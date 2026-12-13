@@ -24,7 +24,7 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
   - **Take-profit** (idempotent close loop, per-leg limit prices) and **stop-loss** as a single credit multiplier.
   - One-shot eval loop with re-entry guards, margin checks, and a kill switch.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
-- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the full rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics.
+- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the full rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics. The **Data chip** in the Lab header (green with the day count, amber when there are no usable days) opens the **Data & costs** drawer, whose first box holds the 1-minute price history Replay needs: its coverage and excluded days, **Fetch from IB** and **Import CSV**.
 - **Logging tab** — server-side framework log streamed to the browser.
 - **Light and dark themes** — a terminal-style dense layout with an amber accent and tabular monospace numerals; see Themes below.
 
@@ -104,7 +104,7 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
 - **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls.
-- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report.
+- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report. The Data chip opens the Data & costs drawer: price-history status, Fetch from IB and Import CSV.
 - **Log** — real-time framework log.
 
 ## Simulation
@@ -396,7 +396,17 @@ It is read-only: nothing here touches IB orders.
     directory are removed however it ends, and nothing from an upload is logged).
     `GET /api/lab/data` reports the store's days, usable
     and missing sessions, first and last day and each excluded day with its reason, plus
-    whether IB is connected. No Lab page uses these yet.
+    whether IB is connected.
+  - The Lab's **Data & costs** drawer (the **Data chip** in the Lab header; it opens by itself the
+    first time a browser tab opens the Lab with no usable history, and not again after you close
+    it) drives these from box 1, **Price history**: the status line (`N usable days from first to
+    last, K excluded`) with an expandable list of the excluded days and why, **Fetch from IB**
+    (off, with the reason shown, while IB is not connected or the store is empty and no first day
+    is chosen) and **Import CSV** (drop files or pick them, choose SPX or VIX1D and whether the
+    times are bar open or bar close; the box shows `added / duplicates / dropped` when it
+    finishes). A running job shows its progress and a Cancel button, and a page reload picks it up
+    again through `GET /api/lab/jobs/active`. Boxes 2 and 3 of the drawer are reserved for the
+    costs and price-check boxes.
   - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
     days (13:00 close), FOMC and NFP days stay in the store: each strategy's own schedule
     (`run_days`, `short_day_enabled`, `run_on_fomc`, `run_on_nfp`) decides, as live.
