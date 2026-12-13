@@ -2,16 +2,20 @@
 
 Only ``promote`` touches the live set, and it always writes disarmed. Nothing here places an order.
 The job routes run a registered sim kind on a daemon thread and share the Monte Carlo's slot.
+``/uploads`` takes multipart CSVs into a short-lived temp store (``web/uploads.py``) that a job
+consumes; ``/data`` reports what the Data chip needs (history coverage, IB state).
 """
 import asyncio
+from typing import List
 
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, File, Form, UploadFile
 from fastapi.responses import JSONResponse
 
-from spx_trade_desk.sim import lab_jobs
+from spx_trade_desk.sim import history, lab_jobs
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.strategy.store import save_strategy
+from spx_trade_desk.web import uploads
 from spx_trade_desk.web.ws import _budget_error, _strategy_list_payload
 
 
@@ -103,10 +107,41 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
             await fn(_strategy_list_payload(state))
         return {"promoted": [s.name for s in strategies]}
 
+    # -- Uploads and data status -----------------------------------------------------------
+
+    @router.post("/uploads")
+    def upload_files(files: List[UploadFile] = File(...), purpose: str = Form(...)):
+        try:
+            upload_id, saved = uploads.store(files, purpose)
+        except uploads.UploadTooLarge as e:
+            return _err(413, str(e))
+        except uploads.UploadError as e:
+            return _err(400, str(e))
+        return {"upload_id": upload_id, "files": saved}
+
+    @router.get("/data")
+    def lab_data():
+        uploads.purge_expired()
+        coverage = history.coverage()          # the store root is resolved on every call
+        first, last = coverage["first"], coverage["last"]
+        return {
+            "history": {
+                "days": coverage["days"], "usable": coverage["usable"],
+                "missing": coverage["missing"],
+                "first": first.isoformat() if first else None,
+                "last": last.isoformat() if last else None,
+                "excluded": [{"date": day.isoformat(), "reason": reason}
+                             for day, reason in sorted(coverage["excluded"].items())],
+            },
+            "calibration": {"present": False},      # filled in with the Costs box
+            "ib_connected": lab_jobs.ib_connected(get_ib()),
+        }
+
     # -- Jobs (heavy work runs on a daemon thread; one at a time, shared with the MC) -----
 
     @router.post("/jobs")
     async def start_lab_job(body: dict = Body(...)):
+        uploads.purge_expired()
         try:
             return lab_jobs.start_job(
                 body.get("kind"), body.get("params"), state=get_state(), ib=get_ib(),
@@ -130,12 +165,17 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
     @router.get("/jobs/{job_id}/result")
     def job_result(job_id: str):
         try:
-            result = lab_jobs.get_result(job_id)
+            status = lab_jobs.get_status(job_id)
+            # A terminal state never changes, so reading the result after it is race-free.
+            if status["state"] == "error":
+                return _err(409, f"job failed: {status['message']}")
+            if status["state"] == "cancelled":
+                return _err(409, "job cancelled")
+            if status["state"] != "done":
+                return _err(409, "job not finished")
+            return lab_jobs.get_result(job_id)
         except KeyError:
             return _err(404, "unknown job")
-        if result is None:
-            return _err(409, "job not finished")
-        return result
 
     @router.post("/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):

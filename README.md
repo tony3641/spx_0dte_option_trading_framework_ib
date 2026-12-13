@@ -116,9 +116,10 @@ of the Lab chooses what runs, and the data source, path count, seed and dials si
 "Run settings". When you edit the draft after a run, a banner says the numbers are from the earlier
 version; they stay visible until you run again. It only **reads** `Strategy` objects: it never
 places orders or touches live trading state. Heavy Lab jobs run one at a time through a shared
-runner: a second request is refused with a message naming the job already running, and every
-finished run is saved to `reports/output/lab/` (local and gitignored), so its inputs and result
-survive a page reload and a server restart.
+runner: a second request is refused with a message naming the job already running. Every
+completed run of a Lab job kind is saved to `reports/output/lab/` (local and gitignored; newest
+50 kept; cancelled and failed runs are not), so its inputs and result survive a page reload and
+a server restart.
 
 Here's what the report it produces looks like:
 
@@ -378,7 +379,19 @@ It is read-only: nothing here touches IB orders.
     gets one `1 M` request; the rest, and the day after a 31-day month that `1 M` misses,
     get `1 D` requests. IB error 162 or 10197 stops it and keeps what was written. The
     recorder's after-close step runs it up to the day, from 20 sessions back (never before
-    the store's first day), so a session a failed step left out fills on a later day.
+    the store's first day), so a session a failed step left out fills on a later day. Every
+    history request waits for a token of the request pacer (`IB_REQUEST_RATE`) first, so a
+    long refresh never queues ahead of an order on a shared connection.
+  - The Strategy Lab runs both as job kinds on its shared runner: `history_import` merges
+    uploaded CSVs (`{upload_id, series: SPX|VIX1D, label: open|close}`) and `history_fetch`
+    (`{since?, until?}`) runs the refresh on the dashboard's own IB connection, refused plainly
+    when IB is not connected and cancellable. Files arrive through `POST /api/lab/uploads`
+    (multipart `files` plus `purpose` = `history` or `statements`): `.csv` only, 25 MB per
+    file, names reduced to `[A-Za-z0-9._-]`, kept in a temp directory for 30 minutes or until
+    a job uses them (a job's files and its temp directory are removed however it ends, and
+    nothing from an upload is logged). `GET /api/lab/data` reports the store's days, usable
+    and missing sessions, first and last day and each excluded day with its reason, plus
+    whether IB is connected. No Lab page uses these yet.
   - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
     days (13:00 close), FOMC and NFP days stay in the store: each strategy's own schedule
     (`run_days`, `short_day_enabled`, `run_on_fomc`, `run_on_nfp`) decides, as live.
@@ -773,6 +786,8 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/server.py` | FastAPI app, IB connection, state management, WebSocket endpoint |
 | `spx_trade_desk/web/ws.py` | WebSocket message routing (tabs, GEX mode, strategies, orders, viewport sync) |
 | `spx_trade_desk/web/push.py` | Per-browser send channels: `broadcast` enqueues and returns, one writer task per socket coalesces and sends |
+| `spx_trade_desk/web/lab_routes.py` | Strategy Lab API (`/api/lab`): drafts, uploads, data status, heavy jobs and persisted runs |
+| `spx_trade_desk/web/uploads.py` | Safe Lab uploads: sanitized names, type and size limits, a 30-minute temp store, use-once consumption by a job |
 | `spx_trade_desk/ib/client.py` / `ib/connection.py` | Native `ibapi` wrapper: contract resolution, streaming quotes, connection lifecycle |
 | `spx_trade_desk/market/chain_fetcher.py` | Batched SPXW option chain fetcher (streaming mode, ±8σ strike filter) |
 | `spx_trade_desk/ib/line_budget.py` | Market-data line accounting: splits the account allowance into fixed/order/poll/stream shares and refuses over-cap requests locally |
@@ -826,6 +841,7 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/sim/engine.py` | Entry/exit scans, single + family simulation, experiment modes |
 | `spx_trade_desk/sim/risk.py` | CVaR/exit breakdown/max-DD/bootstrap ruin metrics, SPX path fan |
 | `spx_trade_desk/sim/jobs.py` | Background job registry, progress, cancel, memoized calibration |
+| `spx_trade_desk/sim/lab_jobs.py` | Strategy Lab job runner (one shared slot, progress, cancel, persisted runs) and the `history_import` / `history_fetch` kinds |
 | `spx_trade_desk/sim/tune.py` | Offline knob-tuning runner (`python -m spx_trade_desk.sim.tune`), on Monte Carlo paths or replay days |
 | `spx_trade_desk/sim/history.py` / `sim/history_fetch.py` | Local 1-minute SPX / VIX1D / VIX history store: import, coverage, day flags (`python -m spx_trade_desk.sim.history`), and its read-only refresh from TWS |
 | `spx_trade_desk/sim/historical_source.py` | Replay price sources: the VIX1D-anchored model with the fill-calibrated skew, and recorded chain snapshots with the model as fallback |
@@ -866,7 +882,7 @@ Settings are resolved in order: **environment variable → repo-root `.env` → 
 | `CHAIN_TAB_FULL_REFRESH_SECONDS` | `300` | Chain tab full refresh cadence |
 | `MARKET_DATA_LINES` | `100` | Your IB account's market-data line allowance (all API clients). Split at startup into underlyings 4, order entry 4, wing poller 12, chain stream (rest, up to `CHAIN_STREAM_MAX_LINES_CAP`), 2 spare |
 | `CHAIN_STREAM_MAX_LINES_CAP` | `160` | Most lines the live chain stream may use; lines beyond it go to the poller |
-| `IB_REQUEST_RATE` | `30` | Messages per second the data lane (qualification, snapshots, stream subscribes) may send to TWS. TWS handles one request queue per connection, so an unpaced burst delays an order behind it; orders and cancels are never paced. `0` disables |
+| `IB_REQUEST_RATE` | `30` | Messages per second the data lane (qualification, snapshots, stream subscribes, history fetch requests) may send to TWS. TWS handles one request queue per connection, so an unpaced burst delays an order behind it; orders and cancels are never paced. `0` disables |
 | `IB_REQUEST_BURST` | `5` | Messages that may go out back to back before the rate applies |
 | `ORDER_USE_CONTRACT_CACHE` | `true` | Order placement reuses the contract ids the chain service already listed (every cache miss still does a live lookup). `false` looks every order up live |
 | `ORDER_MID_MAX_AGE_S` | `2.0` | A dynamic-fill order takes its starting mid from the chain's quote book when the quote is at most this old and two-sided; otherwise it subscribes to the contract |

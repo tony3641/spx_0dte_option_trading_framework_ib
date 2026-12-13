@@ -315,3 +315,152 @@ def test_progress_pushes_lab_progress_through_the_loop():
     assert [m["type"] for m in sent] == ["lab_progress", "lab_progress"]
     assert sent[0]["data"] == {"job_id": out["job_id"], "kind": "talker",
                                "progress": 0.25, "message": "quarter"}
+
+
+# ---- controller rulings: how a job ends --------------------------------------------------
+
+def test_exception_raised_after_cancel_ends_cancelled():
+    """A runner that cancels a future and lets CancelledError (an Exception) escape is a
+    cancelled job, not a failed one."""
+    import concurrent.futures
+
+    def stopper(params, ctx):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if ctx.cancelled():
+                raise concurrent.futures.CancelledError()
+            time.sleep(0.01)
+        raise AssertionError("cancel never observed")
+
+    lab_jobs.register("stopper_raises", stopper)
+    out = lab_jobs.start_job("stopper_raises", {})
+    assert lab_jobs.cancel(out["job_id"]) is True
+    status = _wait_terminal(out["job_id"])
+    assert status["state"] == "cancelled"
+    _wait_slot_free()
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(out["job_id"])
+
+    # The same exception without a cancel request is a plain failure.
+    def boom(params, ctx):
+        raise ValueError("really broken")
+
+    lab_jobs.register("boom_uncancelled", boom)
+    out = lab_jobs.start_job("boom_uncancelled", {})
+    assert _wait_terminal(out["job_id"])["state"] == "error"
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_base_exception_does_not_leave_the_job_running():
+    class Stop(BaseException):
+        pass
+
+    seen = {}
+
+    def hard_stop(params, ctx):
+        seen["tmp"] = ctx.tmpdir
+        raise Stop("worker told to stop")
+
+    lab_jobs.register("hard_stop", hard_stop)
+    out = lab_jobs.start_job("hard_stop", {})
+    status = _wait_terminal(out["job_id"], timeout=3.0)
+    assert status["state"] == "error"
+    assert "Stop" in status["message"]
+    assert not seen["tmp"].exists()
+    assert lab_jobs.active_job() is None
+    _wait_slot_free()
+
+
+@pytest.mark.parametrize("how", ["done", "error", "cancelled"])
+def test_a_terminal_state_means_the_slot_is_free_and_the_tmpdir_is_gone(monkeypatch, how):
+    """The state flips LAST: a UI that starts the next job the moment it sees a terminal
+    state must never be refused as busy. A slow release exposes any earlier flip."""
+    real_release = jobs.release_slot
+
+    def slow_release(job_id):
+        time.sleep(0.15)
+        real_release(job_id)
+
+    monkeypatch.setattr(lab_jobs.jobs, "release_slot", slow_release)
+    seen = {}
+
+    def runner(params, ctx):
+        seen["tmp"] = ctx.tmpdir
+        if how == "error":
+            raise ValueError("nope")
+        if how == "cancelled":
+            deadline = time.time() + 10
+            while not ctx.cancelled() and time.time() < deadline:
+                time.sleep(0.005)
+        return {"n": 1}
+
+    lab_jobs.register("ordered", runner)
+    out = lab_jobs.start_job("ordered", {})
+    if how == "cancelled":
+        lab_jobs.cancel(out["job_id"])
+    status = _wait_terminal(out["job_id"])
+    assert status["state"] == how
+    jobs.claim_slot("next")                       # the very moment the state was seen
+    jobs.release_slot("next")
+    assert not seen["tmp"].exists()
+    run_file = resources.LAB_RUNS_DIR / f"{out['job_id']}.json"
+    assert run_file.exists() == (how == "done")   # done implies the run file exists
+
+
+@pytest.mark.parametrize("returned", [None, [1, 2], "text", 3])
+def test_a_runner_that_returns_no_dict_ends_in_error(returned):
+    lab_jobs.register("no_dict", lambda params, ctx: returned)
+    out = lab_jobs.start_job("no_dict", {})
+    status = _wait_terminal(out["job_id"])
+    assert status["state"] == "error" and status["message"] == "runner returned no result"
+    assert lab_jobs.get_result(out["job_id"]) is None
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(out["job_id"])
+
+
+def test_reset_mid_run_leaves_the_new_slot_holder_alone(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    seen, errors = {}, []
+
+    def slow(params, ctx):
+        seen["tmp"] = ctx.tmpdir
+        started.set()
+        release.wait(10)
+        return {"n": 1}
+
+    lab_jobs.register("slow_after_reset", slow)
+    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args))
+    before = set(threading.enumerate())
+    out = lab_jobs.start_job("slow_after_reset", {})
+    assert started.wait(5)
+    workers = [t for t in threading.enumerate() if t not in before]
+    assert workers
+
+    lab_jobs.reset()                              # clears the registry and frees the slot
+    jobs.claim_slot("other", label="other")       # another id takes the slot meanwhile
+    release.set()
+    for worker in workers:
+        worker.join(5)
+    assert not any(worker.is_alive() for worker in workers)
+    assert not seen["tmp"].exists()               # the job still removed its own temp dir ...
+    with pytest.raises(RuntimeError, match="other"):
+        jobs.claim_slot("third")                  # ... without freeing the other holder's slot
+    assert errors == []                           # and the worker thread died of nothing
+    with pytest.raises(KeyError):
+        lab_jobs.get_status(out["job_id"])        # the registry was cleared, not resurrected
+    jobs.release_slot("other")
+
+
+def test_persisted_run_result_equals_the_served_result():
+    def numpy_result(params, ctx):
+        return {"count": np.int64(3), "ratio": np.float64(0.25), "nan": float("nan"),
+                "when": np.datetime64("2026-01-02"), "nested": {"arr": np.arange(3)},
+                "flag": np.bool_(False)}
+
+    lab_jobs.register("numpy_both", numpy_result)
+    out = lab_jobs.start_job("numpy_both", {"strategy": _strategy_dict(), "children": []})
+    assert _wait_terminal(out["job_id"])["state"] == "done"
+    served = lab_jobs.get_result(out["job_id"])
+    stored = lab_jobs.load_run(out["job_id"])["result"]
+    assert served == stored
+    assert json.loads(json.dumps(served)) == served        # plain JSON all the way down

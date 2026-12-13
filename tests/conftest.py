@@ -271,6 +271,11 @@ class MockIBClient:
             on_error(*reply.error)
         return [_coerce_bar(b) for b in reply.bars]
 
+    async def req_historical_bars_paced(self, contract, *args, **kwargs):
+        """Data-lane variant: waits on the (disabled) pacer, then answers like the one-shot fake."""
+        await self.pacer.acquire()
+        return await self.req_historical_bars(contract, *args, **kwargs)
+
     async def req_historical_bars_live(self, contract, on_update, on_error=None, *, duration="1 D",
                                        bar_size="1 min", what_to_show="TRADES", use_rth=True,
                                        timeout=30.0):

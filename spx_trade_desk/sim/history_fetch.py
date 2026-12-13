@@ -4,10 +4,10 @@
 
 For each series (SPX, VIX1D, VIX: ``IND`` on ``CBOE``) the NYSE sessions in ``[since, until]``
 that the store lacks are requested as 1-minute RTH ``TRADES`` bars through the client's
-one-shot ``req_historical_bars``. A month with ``MONTH_MIN_MISSING`` or more missing sessions
-gets one ``'1 M'`` request; every session still missing after it (TWS's ``'1 M'`` misses the
-first trading day after a 31-day month) and every session of a sparser month gets a ``'1 D'``
-request. Bars are imported with ``history.import_frame(..., label="open")``.
+data-lane ``req_historical_bars_paced``. A month with ``MONTH_MIN_MISSING`` or more missing
+sessions gets one ``'1 M'`` request; every session still missing after it (TWS's ``'1 M'``
+misses the first trading day after a 31-day month) and every session of a sparser month gets
+a ``'1 D'`` request. Bars are imported with ``history.import_frame(..., label="open")``.
 
 TWS conventions this module pins:
 - ``formatDate=2`` (epoch seconds) always: without it TWS returns session-local (Central)
@@ -16,7 +16,9 @@ TWS conventions this module pins:
 - IB error 162 or 10197 (another session holds the market-data entitlement, or HMDS refused)
   stops the refresh: what was written so far stays and the result gets an ``"error"`` key.
   It is never retried in a loop. Other errors leave that request's days missing.
-- Requests are spaced ``REQUEST_GAP_S`` apart (the one-shot bar path has no pacing lane).
+- Requests are spaced ``REQUEST_GAP_S`` apart and each one waits on the client's request pacer
+  first (``ib/pacing.py``), so a long refresh never queues ahead of an order on the shared
+  connection.
 
 Nothing here places, modifies or cancels orders.
 """
@@ -110,7 +112,7 @@ def _bars_frame(bars) -> pd.DataFrame:
 
 async def _request(ib, series: str, end_utc: str, duration: str, timeout: float) -> pd.DataFrame:
     errors = []
-    bars = await ib.req_historical_bars(
+    bars = await ib.req_historical_bars_paced(
         _contract(history._check_series(series)), end_date_time=end_utc, duration=duration,
         bar_size="1 min", what_to_show="TRADES", use_rth=True, format_date=2, timeout=timeout,
         on_error=lambda code, msg: errors.append((code, msg)))

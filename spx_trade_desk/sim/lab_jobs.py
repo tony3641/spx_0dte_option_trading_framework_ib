@@ -13,30 +13,41 @@ Error and cancelled runs are not persisted. The directory keeps the newest 50 ru
 
 State machine: ``queued -> running -> done | error | cancelled``. The heavy-job slot is
 ``sim.jobs.claim_slot``/``release_slot``; a lab job holds it with its kind as the label, so
-the busy message names what is running (``a <kind> job is already running``).
+the busy message names what is running (``a <kind> job is already running``). A terminal state
+is set LAST, after the temp directory is removed and the slot released: seeing ``done`` means
+the next job can start at once (and that the run file exists).
+
+The history kinds live here too: ``history_import`` (uploaded 1-minute CSVs into the store) and
+``history_fetch`` (``history_fetch.refresh`` on the app's event loop, read-only, paced).
 """
 import asyncio
+import concurrent.futures
 import copy
 import json
 import logging
 import math
 import re
 import shutil
+import sys
 import tempfile
 import threading
+import traceback
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from itertools import count
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
+import pandas as pd
 
 from spx_trade_desk import resources
-from spx_trade_desk.sim import jobs
+from spx_trade_desk.sim import history, history_fetch, jobs
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
+from spx_trade_desk.web import uploads
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +57,9 @@ _REGISTRY_MAX_KEPT = 10          # finished job results kept in memory (mirrors 
 _TERMINAL_STATES = ("done", "error", "cancelled")
 _ACTIVE_STATES = ("queued", "running")
 _DROP = object()                 # marker for values scrubbed out of persisted params
+_FETCH_POLL_S = 0.2              # how often a running fetch looks at the cancel flag
+_FETCH_UNWIND_S = 5.0            # most a cancel waits for the fetch to release the store lock
+_IMPORT_SERIES = ("SPX", "VIX1D")
 
 
 @dataclass
@@ -150,7 +164,11 @@ def start_job(kind: str, params: dict, state=None, ib=None, *,
 
 
 def _execute(job: dict, runner: Callable[[dict, JobContext], dict], state, ib) -> None:
-    """Worker-thread body: run the kind, persist a done run, always clean up."""
+    """Worker-thread body: run the kind, persist a done run, clean up, then set the state.
+
+    The terminal state is the LAST thing set (see the module docstring): the temp directory is
+    gone and the shared slot free by then, and a ``done`` run is already on disk.
+    """
     job_id = job["job_id"]
 
     def progress(value, message):
@@ -159,26 +177,64 @@ def _execute(job: dict, runner: Callable[[dict, JobContext], dict], state, ib) -
 
     ctx = JobContext(progress=progress, cancelled=lambda: job["cancelled"],
                      state=state, ib=ib, loop=job.get("loop"), tmpdir=job["tmpdir"])
+    end = None                           # (state, message, result) once the run has decided
     try:
         job["state"] = "running"
         # The runner gets its own copy: a kind that consumes params must not change the
         # persisted snapshot.
         result = runner(copy.deepcopy(job["params"]), ctx)
         if job["cancelled"]:
-            job["result"], job["state"] = result, "cancelled"
+            end = ("cancelled", None, result)
+        elif not isinstance(result, dict):
+            end = ("error", "runner returned no result", None)
         else:
             try:
-                _persist(job, result)    # before the result/state flip: done implies persisted
+                _persist(job, result)    # before the flip: done implies the run file exists
             except Exception:
                 # The run itself succeeded; a disk problem must not turn it into an error.
                 logger.exception("lab job %s finished but could not be saved", job_id)
-            job["result"], job["state"] = result, "done"
+            end = ("done", None, result)
     except Exception as e:
-        logger.exception("lab job %s failed", job_id)
-        job["state"], job["message"] = "error", str(e)
+        if job["cancelled"]:
+            # A runner that cancels what it waits on (a future) may raise for it: that is
+            # the cancel, not a failure.
+            end = ("cancelled", None, None)
+        else:
+            if isinstance(e, uploads.UploadError):
+                # The message names the user's file: it goes to the job status, not the log.
+                logger.warning("lab job %s (%s) refused an uploaded file", job_id, job["kind"])
+            elif "upload_id" in job["params"]:
+                # The job read someone's file: an unexpected error's message can carry its path
+                # or a cell, so the log gets the exception type and the call frames only.
+                frames = "".join(traceback.format_tb(e.__traceback__)).rstrip()
+                logger.error("lab job %s (%s) failed on an uploaded file: %s\n%s",
+                             job_id, job["kind"], type(e).__name__, frames)
+            else:
+                logger.exception("lab job %s failed", job_id)
+            end = ("error", str(e) or type(e).__name__, None)
     finally:
-        shutil.rmtree(job["tmpdir"], ignore_errors=True)
-        jobs.release_slot(job_id)
+        try:
+            shutil.rmtree(job["tmpdir"], ignore_errors=True)
+            jobs.release_slot(job_id)
+        finally:
+            _finish(job, end)
+
+
+def _finish(job: dict, end: Optional[tuple]) -> None:
+    """Set the terminal state last. ``end`` is None only when a BaseException (SystemExit,
+    KeyboardInterrupt, ...) is leaving the worker: the job must not stay ``running``."""
+    if end is None:
+        exc = sys.exc_info()[1]
+        if job["cancelled"]:
+            end = ("cancelled", None, None)
+        else:
+            what = type(exc).__name__ if exc is not None else "an unknown stop"
+            end = ("error", f"job stopped unexpectedly ({what})", None)
+    state, message, result = end
+    if message is not None:
+        job["message"] = message
+    job["result"] = result
+    job["state"] = state                 # last: readers key off the state
 
 
 def _push_ws(job: dict) -> None:
@@ -386,3 +442,141 @@ def recent_runs(limit: int = 20) -> List[dict]:
              "strategy_name": _strategy_name(data.get("params")),
              "holdout_active": bool(data.get("holdout_active"))}
             for _, _, data, path in entries[:max(0, limit)]]
+
+
+# ---------------------------------------------------------------------------
+# History kinds: import uploaded CSVs, fetch from IB
+# ---------------------------------------------------------------------------
+
+def ib_connected(ib) -> bool:
+    """Whether the dashboard's IB client holds a live TWS connection (the order path's own
+    test). False for no client at all, as when the dashboard failed to boot."""
+    try:
+        return bool(ib is not None and ib.isConnected())
+    except Exception:
+        return False
+
+
+@contextmanager
+def consumed_upload(params: dict, ctx: JobContext, purpose: str):
+    """The files of the job's upload, moved into the job's own temp directory and removed
+    again on exit, however the job ends (a statement upload is never kept)."""
+    into = Path(ctx.tmpdir) / "upload"
+    try:
+        yield uploads.take(params.get("upload_id"), purpose, into)
+    finally:
+        shutil.rmtree(into, ignore_errors=True)
+
+
+def _check_history_headers(files: List[Path]) -> None:
+    """Refuse the whole upload when any file lacks a history column, before anything is
+    written (the store cannot be rolled back)."""
+    for path in files:
+        name = uploads.display_name(path)
+        try:
+            columns = list(pd.read_csv(path, nrows=0, encoding="utf-8-sig").columns)
+        except Exception:
+            raise uploads.UploadError(f"{name}: could not be read as a CSV file.") from None
+        missing = [c for c in history.COLUMNS if c not in columns]
+        if missing:
+            raise uploads.UploadError(
+                f"{name}: missing column(s) {missing}; need {history.COLUMNS}.")
+
+
+def _file_problem(name: str, error: Exception, imported: int) -> uploads.UploadError:
+    text = str(error)
+    if text.startswith("frame: "):
+        text = text[len("frame: "):]
+    note = ""
+    if imported:
+        note = (f" ({imported} earlier file{' was' if imported == 1 else 's were'} "
+                f"already imported)")
+    return uploads.UploadError(f"{name}: {text}{note}")
+
+
+def _run_history_import(params: dict, ctx: JobContext) -> dict:
+    """``{upload_id, series: SPX|VIX1D, label: open|close}``: merge each uploaded 1-minute CSV
+    into the history store with ``history.import_frame`` and return the summed counts."""
+    with consumed_upload(params, ctx, "history") as files:
+        series = params.get("series")
+        if series not in _IMPORT_SERIES:
+            raise ValueError("series must be SPX or VIX1D")
+        label = params.get("label") or "open"
+        if label not in history.LABELS:
+            raise ValueError("label must be open or close")
+        _check_history_headers(files)
+        totals = {"added": 0, "dupes": 0, "dropped": 0}
+        for index, path in enumerate(files):
+            if ctx.cancelled():
+                break                              # what was imported stays
+            name = uploads.display_name(path)
+            ctx.progress(index / len(files), f"Importing {name} ({index + 1} of {len(files)})")
+            try:
+                counts = history.import_frame(
+                    pd.read_csv(path, encoding="utf-8-sig"), series, label=label)
+            except ValueError as e:                # bad stamps or prices, label mismatch
+                raise _file_problem(name, e, index) from None
+            for key in totals:
+                totals[key] += counts[key]
+        ctx.progress(1.0, "Import finished")
+    return totals
+
+
+def _parse_day(value, field: str) -> Optional[date]:
+    if value in (None, ""):
+        return None
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError(f"{field} must be a date like 2026-07-01") from None
+
+
+def _run_history_fetch(params: dict, ctx: JobContext) -> dict:
+    """``{since?, until?}``: run ``history_fetch.refresh`` on the app's event loop (read-only,
+    on the paced data lane), polling the cancel flag and cancelling the future when set."""
+    if not ib_connected(ctx.ib):
+        raise ValueError("IB is not connected, so history cannot be fetched")
+    if ctx.loop is None:
+        raise ValueError("The server's event loop is not available, so history cannot be "
+                         "fetched")
+    since = _parse_day(params.get("since"), "since")
+    until = _parse_day(params.get("until"), "until")
+    if since is not None and until is not None and since > until:
+        raise ValueError("since must not be after until")
+    if since is None and all(history.last_day(series) is None for series in history.SERIES):
+        raise ValueError("The history store is empty, so choose the first day to fetch")
+    if ctx.cancelled():
+        return {}
+    ctx.progress(0.0, "Fetching history from IB; this can take several minutes")
+    unwound = threading.Event()
+
+    async def fetch() -> dict:
+        try:
+            return await history_fetch.refresh(ctx.ib, since, until=until)
+        finally:
+            unwound.set()                          # the store lock is released by now
+
+    future = asyncio.run_coroutine_threadsafe(fetch(), ctx.loop)
+    while True:
+        done, _ = concurrent.futures.wait([future], timeout=_FETCH_POLL_S)
+        if done:
+            break
+        if ctx.cancelled():
+            future.cancel()
+            # Let the coroutine unwind first so its store lock is free when the job reports
+            # cancelled (an import started right after must not be refused).
+            unwound.wait(_FETCH_UNWIND_S)
+            break
+        if ctx.loop.is_closed():
+            raise RuntimeError("The server stopped while the fetch was running")
+    result = future.result()                       # CancelledError after a cancel: see _execute
+    if "error" in result:
+        added = ", ".join(f"{series} {result[series]}" for series in history.SERIES
+                          if series in result)
+        raise RuntimeError(f"{result['error']}. Added before it stopped: {added}.")
+    ctx.progress(1.0, "Fetch finished")
+    return result
+
+
+register("history_import", _run_history_import)
+register("history_fetch", _run_history_fetch)

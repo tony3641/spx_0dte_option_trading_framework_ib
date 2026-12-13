@@ -181,3 +181,54 @@ def test_runs_routes_list_and_reload(client):
     assert stored["run_id"] == job_id and stored["result"]["n"] == 1
     assert client.get("/api/lab/runs/bad.id").status_code == 404
     assert client.get("/api/lab/runs/unknown").status_code == 404
+
+
+def test_result_route_says_why_there_is_no_result(client):
+    def boom(params, ctx):
+        raise ValueError("MyStrategy needs at least one condition")
+
+    lab_jobs.register("boom", boom)
+    job_id = client.post("/api/lab/jobs", json={"kind": "boom", "params": {}}).json()["job_id"]
+    assert _poll(client, job_id)["state"] == "error"
+    r = client.get(f"/api/lab/jobs/{job_id}/result")
+    assert r.status_code == 409
+    assert r.json()["detail"] == "job failed: MyStrategy needs at least one condition"
+
+    started = threading.Event()
+
+    def waits(params, ctx):
+        started.set()
+        deadline = time.time() + 10
+        while not ctx.cancelled() and time.time() < deadline:
+            time.sleep(0.01)
+        return {"partial": True}
+
+    lab_jobs.register("waits", waits)
+    job_id = client.post("/api/lab/jobs", json={"kind": "waits", "params": {}}).json()["job_id"]
+    assert started.wait(5)
+    r = client.get(f"/api/lab/jobs/{job_id}/result")
+    assert r.status_code == 409 and r.json()["detail"] == "job not finished"
+    assert client.post(f"/api/lab/jobs/{job_id}/cancel").json() == {"cancelled": True}
+    assert _poll(client, job_id)["state"] == "cancelled"
+    r = client.get(f"/api/lab/jobs/{job_id}/result")
+    assert r.status_code == 409 and r.json()["detail"] == "job cancelled"
+
+
+def test_result_route_serves_the_scrubbed_result_when_done(client):
+    import numpy as np
+
+    lab_jobs.register("scrubbed", lambda params, ctx: {"n": np.int64(2), "x": float("nan")})
+    job_id = client.post("/api/lab/jobs", json={"kind": "scrubbed", "params": {}}).json()["job_id"]
+    assert _poll(client, job_id)["state"] == "done"
+    r = client.get(f"/api/lab/jobs/{job_id}/result")
+    assert r.status_code == 200 and r.json() == {"n": 2, "x": None}
+
+
+def test_the_next_job_starts_the_moment_one_is_done(client):
+    """Done implies the shared slot is free, so a UI that starts the next job on seeing done
+    is never answered 409."""
+    lab_jobs.register("quick_chain", lambda params, ctx: {"n": 1})
+    for _ in range(8):
+        r = client.post("/api/lab/jobs", json={"kind": "quick_chain", "params": {}})
+        assert r.status_code == 200, r.json()
+        assert _poll(client, r.json()["job_id"])["state"] == "done"

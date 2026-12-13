@@ -3,6 +3,7 @@
 -e file:///C:/TWS%20API/source/pythonclient
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
+python-multipart>=0.0.18        # Strategy Lab uploads (FastAPI UploadFile / Form)
 pytest>=7.0
 pytest-asyncio>=0.21
 PyYAML>=6.0

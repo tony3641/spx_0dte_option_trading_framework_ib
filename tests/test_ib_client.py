@@ -959,3 +959,72 @@ async def test_req_historical_bars_without_error_does_not_call_on_error(monkeypa
     client.historicalDataEnd(next(iter(client._requests)), "", "")
     assert await asyncio.wait_for(fut, timeout=1) == []
     assert heard == []
+
+
+# History requests for the Lab take the data lane; the chart's own bars and orders never do.
+def _index_contract():
+    c = Contract(); c.symbol = "SPX"; c.secType = "IND"
+    return c
+
+
+@pytest.mark.asyncio
+async def test_paced_historical_request_waits_for_the_pacer_before_anything_is_sent(monkeypatch):
+    sent = []
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda self, req_id, *a, **k: sent.append(req_id))
+    pacer = _GatePacer()
+    pacer.acquired = 1                           # the next acquire blocks until the gate opens
+    client = IBClient(pacer=pacer)
+    client._loop = asyncio.get_running_loop()
+    t = asyncio.create_task(client.req_historical_bars_paced(
+        _index_contract(), end_date_time="20260702-00:00:00", duration="1 D"))
+    await asyncio.sleep(0.01)
+    assert sent == [] and client._requests == {}          # held at the pacer: nothing reached TWS
+    pacer.gate.set()
+    await asyncio.sleep(0.01)
+    assert len(sent) == 1
+    bar = BarData(); bar.date = 1724176800.0; bar.open = bar.high = bar.low = bar.close = 1.0
+    client.historicalData(sent[0], bar)
+    client.historicalDataEnd(sent[0], "", "")
+    bars = await asyncio.wait_for(t, timeout=1)
+    assert len(bars) == 1 and pacer.acquired == 2         # one pacer token per request
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_paced_historical_request_sends_nothing(monkeypatch):
+    sent = []
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda self, req_id, *a, **k: sent.append(req_id))
+    pacer = _GatePacer()
+    pacer.acquired = 1
+    client = IBClient(pacer=pacer)
+    client._loop = asyncio.get_running_loop()
+    t = asyncio.create_task(client.req_historical_bars_paced(_index_contract()))
+    await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t
+    assert sent == [] and client._requests == {}
+
+
+@pytest.mark.asyncio
+async def test_the_one_shot_request_for_the_fixed_underlyings_stays_off_the_pacer(monkeypatch):
+    """The dashboard's own bars (SPX, ES) are fixed underlyings: never paced, as before."""
+    monkeypatch.setattr(EClient, "reqHistoricalData", lambda self, *a, **k: None)
+    pacer = _CountingPacer()
+    client = IBClient(pacer=pacer)
+    client._loop = asyncio.get_running_loop()
+    t = asyncio.create_task(client.req_historical_bars(_index_contract()))
+    await asyncio.sleep(0.01)
+    client.historicalDataEnd(next(iter(client._requests)), "", "")
+    assert await asyncio.wait_for(t, timeout=1) == []
+    assert pacer.acquired == 0
+
+
+def test_only_data_lane_methods_touch_the_pacer():
+    """Orders, cancels and account traffic must never wait on the pacer: pin which methods
+    of the client may reference it."""
+    import inspect
+    users = {name for name, fn in inspect.getmembers(IBClient, inspect.isfunction)
+             if "self.pacer" in inspect.getsource(fn)}
+    assert users == {"__init__", "fetch_snapshot", "subscribe_tick_paced",
+                     "req_historical_bars_live", "cancel_historical_bars",
+                     "req_historical_bars_paced"}

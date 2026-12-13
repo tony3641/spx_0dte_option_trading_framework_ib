@@ -569,6 +569,15 @@ class IBClient(EWrapper, EClient):
             on_error(*req.error)
         return [_coerce_bar(b) for b in bars]
 
+    async def req_historical_bars_paced(self, contract, *args, **kwargs):
+        """``req_historical_bars`` for the data lane: waits for the pacer first, so a long
+        history fetch (the Lab's, the recorder's after-close refresh) never queues ahead of an
+        order. Orders, cancels and account traffic never touch the pacer; neither does the plain
+        one-shot request, which the dashboard's own bars for the fixed underlyings keep using.
+        A cancelled wait sends nothing."""
+        await self.pacer.acquire()
+        return await self.req_historical_bars(contract, *args, **kwargs)
+
     async def req_historical_bars_live(self, contract, on_update, on_error=None, *, duration="1 D",
                                        bar_size="1 min", what_to_show="TRADES", use_rth=True,
                                        timeout=30.0):

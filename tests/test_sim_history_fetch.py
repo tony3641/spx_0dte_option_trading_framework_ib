@@ -134,9 +134,27 @@ def test_no_order_api_referenced():
     for mod in (history_fetch, history):
         assert not pattern.search(Path(mod.__file__).read_text(encoding="utf-8")), mod.__name__
     # the pieces of ib/client.py this task touched
-    for obj in (ib_client.IBClient.req_historical_bars, ib_client.IBClient.error,
-                ib_client._Request):
+    for obj in (ib_client.IBClient.req_historical_bars, ib_client.IBClient.req_historical_bars_paced,
+                ib_client.IBClient.error, ib_client._Request):
         assert not pattern.search(inspect.getsource(obj)), obj.__qualname__
+
+
+@pytest.mark.asyncio
+async def test_every_history_request_waits_on_the_data_lane_pacer(tmp_path, mock_ib, no_sleep):
+    """The refresh shares the connection with live orders: each request takes a pacer token
+    first, so a long fetch never queues ahead of an order."""
+    class CountingPacer:
+        acquired = 0
+
+        async def acquire(self, n=1):
+            self.acquired += n
+            return 0.0
+
+    mock_ib.pacer = CountingPacer()
+    mock_ib.historical_bars_responder = _responder()
+    await history_fetch.refresh(mock_ib, JUL1, root=tmp_path / "store", until=JUL2)
+    requests = _calls(mock_ib)
+    assert len(requests) == 6 and mock_ib.pacer.acquired == len(requests)
 
 
 def test_missing_days_uses_nyse_sessions():
