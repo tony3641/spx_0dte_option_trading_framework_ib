@@ -24,7 +24,7 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
   - **Take-profit** (idempotent close loop, per-leg limit prices) and **stop-loss** as a single credit multiplier.
   - One-shot eval loop with re-entry guards, margin checks, and a kill switch.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
-- **Simulation tab** — intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics.
+- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the same form as the Strategies tab, and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics.
 - **Logging tab** — server-side framework log streamed to the browser.
 - **Light and dark themes** — a terminal-style dense layout with an amber accent and tabular monospace numerals; see Themes below.
 
@@ -104,7 +104,7 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
 - **Strategies** — strategy list/editor, live candidates, triggers, and arm/disarm controls.
-- **Simulation** — run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report.
+- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report.
 - **Log** — real-time framework log.
 
 ## Simulation

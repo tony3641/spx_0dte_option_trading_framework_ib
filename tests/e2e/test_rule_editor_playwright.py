@@ -1,14 +1,11 @@
 """The shared rule editor (static/js/rule-editor.js) in a real browser, driven through the Strategies tab.
-All data is invented. The hermetic server persists strategy_save to config/strategies.json, so the
-file is snapshotted and restored around the persistence test."""
+All data is invented. The hermetic server redirects strategy_save to a temp file (STRATEGIES_PATH), not config/."""
 import asyncio
-import os
 
 import pytest
 
 pytest.importorskip("playwright.sync_api")
 
-from spx_trade_desk.strategy.store import STRATEGIES_PATH       # noqa: E402
 from tests.e2e.hermetic_server import hermetic_server            # noqa: E402
 from tests.e2e.render_bench import _proactor_policy              # noqa: E402
 
@@ -21,18 +18,6 @@ def browser_env():
         yield p, url
     if prev is not None:
         asyncio.set_event_loop_policy(prev)
-
-
-@pytest.fixture
-def keep_strategies_file():
-    existed = os.path.exists(STRATEGIES_PATH)
-    before = open(STRATEGIES_PATH, "rb").read() if existed else None
-    yield
-    if existed:
-        with open(STRATEGIES_PATH, "wb") as f:
-            f.write(before)
-    elif os.path.exists(STRATEGIES_PATH):
-        os.remove(STRATEGIES_PATH)
 
 
 def _open(p, url, tab="strategies"):
@@ -55,7 +40,7 @@ def test_rule_editor_global_exists(browser_env):
         browser.close()
 
 
-def test_condition_value_persists_across_reload(browser_env, keep_strategies_file):
+def test_condition_value_persists_across_reload(browser_env):
     p, url = browser_env
     browser, page = _open(p, url)
     try:

@@ -489,7 +489,7 @@
     let _simNeedsRetheme = false;
     window.addEventListener('themechange', () => {
         if (!currentResult) return;
-        if (state.activeTab === 'sim') render(); else _simNeedsRetheme = true;
+        if (state.activeTab === 'lab') render(); else _simNeedsRetheme = true;
     });
 
     window.SimTab = { init, onShow };

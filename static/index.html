@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="/static/css/settings.css">
     <link rel="stylesheet" href="/static/css/mobile.css">
     <link rel="stylesheet" href="/static/css/sim.css">
+    <link rel="stylesheet" href="/static/css/lab.css">
 </head>
 <body>
     <!-- Header -->
@@ -104,7 +105,7 @@
         <button class="tab-btn" data-tab="chain" onclick="switchTab('chain')">Option Chain</button>
         <button class="tab-btn" data-tab="account" onclick="switchTab('account')">Account</button>
         <button class="tab-btn" data-tab="strategies" onclick="switchTab('strategies')">Strategies</button>
-        <button class="tab-btn" data-tab="sim" onclick="switchTab('sim')">Simulation</button>
+        <button class="tab-btn" data-tab="lab" onclick="switchTab('lab')">Strategy Lab</button>
         <button class="tab-btn" data-tab="log" onclick="switchTab('log')">Log</button>
     </div>
 
@@ -481,8 +482,37 @@
         </div>
     </div>
 
-    <!-- Simulation Tab -->
-    <div class="tab-panel" id="simTab" style="display:none;">
+    <!-- Strategy Lab Tab -->
+    <div class="tab-panel" id="labTab" style="display:none;">
+      <div class="lab-shell">
+        <div class="lab-head">
+          <label class="lab-field">Draft
+            <select id="labPicker"></select>
+            <span class="lab-tag" id="labDraftTag"></span>
+            <span class="help" tabindex="0" aria-label="Draft picker explanation">?<span class="tooltip" role="tooltip">The Lab works on drafts: private copies of strategy rules kept in their own file. Drafts never trade and never appear in the live Strategies list until you promote one. A draft that is triggered by another draft is shown nested under its parent.</span></span>
+          </label>
+          <button id="labNew">New</button>
+          <span class="help" tabindex="0" aria-label="New draft explanation">?<span class="tooltip" role="tooltip">Start a blank draft with the same defaults as a new strategy on the Strategies tab.</span></span>
+          <select id="labCopySelect" aria-label="Live strategy to copy"></select>
+          <button id="labCopy">Copy from live</button>
+          <span class="help" tabindex="0" aria-label="Copy from live explanation">?<span class="tooltip" role="tooltip">Copy a live strategy (and its child strategies) into drafts. The copies are always disarmed and never auto-execute. The live strategy is not changed.</span></span>
+          <button id="labDelete">Delete</button>
+          <span class="help" tabindex="0" aria-label="Delete draft explanation">?<span class="tooltip" role="tooltip">Remove the selected draft and any draft that depends on it. Live strategies are never touched. You are asked to confirm first.</span></span>
+          <button id="labPromote" class="lab-primary">Promote to live</button>
+          <span class="help" tabindex="0" aria-label="Promote explanation">?<span class="tooltip" role="tooltip">Write the selected draft (and its children) to the live Strategies list. Promoted strategies always arrive disarmed with auto-execute off, so nothing trades until you arm it on the Strategies tab. If a live strategy has the same name you choose to overwrite it (only while it is disarmed) or to rename the draft.</span></span>
+          <span class="lab-spacer"></span>
+          <span class="lab-chip" id="labChipData">Data: n/a</span>
+          <span class="help" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show how much recorded market data is available for replays. It is not wired up yet.</span></span>
+          <span class="lab-chip" id="labChipCosts">Costs: n/a</span>
+          <span class="help" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show whether fill-cost calibration is in use for replays. It is not wired up yet.</span></span>
+          <button id="labRulesToggle" aria-expanded="false">Rules</button>
+          <span class="help" tabindex="0" aria-label="Rules drawer explanation">?<span class="tooltip" role="tooltip">On narrow windows the rules column is hidden; this button opens it as a drawer.</span></span>
+        </div>
+        <div class="lab-seg" id="labSeg" role="tablist" style="display:none;"></div>
+        <div class="lab-body">
+          <div class="lab-main" id="labMain">
+            <div id="labPages"></div>
+            <div id="labSimPage">
       <div class="sim-layout">
         <div class="sim-panel">
           <h3>Simulation run</h3>
@@ -663,6 +693,46 @@
           </div>
         </div>
       </div>
+            </div>
+          </div>
+          <aside class="lab-rules" id="labRules">
+            <div class="lab-rules-head">
+              <h3>Rules <span class="help" tabindex="0" aria-label="Rules column explanation">?<span class="tooltip" role="tooltip">A read-only summary of the selected draft: main parameters, conditions, triggers and child strategies. Use Edit all rules to change them; every edit is saved to the draft immediately.</span></span></h3>
+              <button id="labRulesClose" aria-label="Close rules">Close</button>
+            </div>
+            <div class="lab-rule-name" id="labRuleName">No draft selected</div>
+            <div id="labSummary" class="lab-summary"></div>
+            <button id="labEditRules" disabled>Edit all rules...</button>
+            <span class="help" tabindex="0" aria-label="Edit rules explanation">?<span class="tooltip" role="tooltip">Open the full rule editor (the same form as the Strategies tab) on this draft. Changes are saved to the draft as you make them.</span></span>
+          </aside>
+        </div>
+      </div>
+      <div class="lab-rule-panel" id="labRulePanel" style="display:none;">
+        <div class="lab-rule-panel-head"><strong id="labRulePanelTitle">Edit rules</strong>
+          <button id="labRuleDone">Done</button></div>
+        <div id="labRuleErrors" class="lab-errors"></div>
+        <div id="labRuleHost" class="strat-editor-pane"></div>
+      </div>
+      <div class="order-modal-backdrop hidden" id="labPromoteModal">
+        <div class="order-modal">
+          <div class="order-modal-title">Promote to live</div>
+          <div class="order-modal-body" id="labPromoteBody"></div>
+          <div class="order-modal-footer">
+            <button class="order-modal-cancel" id="labPromoteCancel">Cancel</button>
+            <button class="order-modal-confirm" id="labPromoteConfirm">Promote (disarmed)</button>
+          </div>
+        </div>
+      </div>
+      <div class="order-modal-backdrop hidden" id="labConfirm">
+        <div class="order-modal">
+          <div class="order-modal-title">Delete draft?</div>
+          <div class="order-modal-body" id="labConfirmBody"></div>
+          <div class="order-modal-footer">
+            <button class="order-modal-cancel" id="labConfirmNo">Keep</button>
+            <button class="order-modal-confirm" id="labConfirmYes">Delete</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Order Confirmation Modal -->
@@ -839,6 +909,7 @@
     <script src="/static/js/strategy-ui.js"></script>
     <script src="/static/js/log-console.js"></script>
     <script src="/static/js/sim-tab.js"></script>
+    <script src="/static/js/lab.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

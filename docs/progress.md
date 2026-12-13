@@ -2,6 +2,11 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 12, 2026 - Strategy Lab shell
+
+- **What changed:** the Simulation tab is now the **Strategy Lab** tab (`data-tab="lab"`, panel `labTab`; a stored or bookmarked `sim` opens it, and `set_tab:sim` stays a server alias of `set_tab:lab`). The shell (`static/js/lab.js`, `static/css/lab.css`) has a draft picker (children nested under their parent), New, Copy from live, Delete (in-page confirmation), Promote to live (modal with overwrite or rename on a name clash; promoted strategies always arrive disarmed), neutral placeholder Data and Costs chips, and a rules column with a compact read-only summary (`RuleEditor.summaryHtml`) plus "Edit all rules..." which mounts the shared `RuleEditor` on the draft and saves every edit to `/api/lab/drafts`. Below about 1100px the column becomes a drawer. The global `StrategyLab` exposes `registerPage`, `getDraft`, `onDraftChange`, `openDraft` and `editCopyOf` for the pages added in later steps; the existing Monte Carlo controls stay inside the tab until then.
+- **Tests:** `tests/e2e/test_lab_shell_playwright.py`. The hermetic e2e servers now redirect `STRATEGIES_PATH` and `LAB_DRAFTS_PATH` (env overrides in `strategy/store.py` and `resources.py`) to a temp dir, so e2e runs no longer touch `config/strategies.json` or `config/lab_drafts.json`.
+
 ## Session: December 12, 2026 - Shared rule editor
 
 - **What changed:** the strategy edit form moved out of `static/js/strategy-ui.js` into `static/js/rule-editor.js` as the global `RuleEditor` (`mount(container, strategy, {onChange, nameLocked}) -> {getStrategy, setStrategy, validate, destroy}`), so the Strategy Lab can edit draft rules with the same form. Pure refactor: the Strategies tab behaves as before and keeps its element ids. `rule-editor.js` loads before `strategy-ui.js`; tests in `tests/e2e/test_rule_editor_playwright.py`.

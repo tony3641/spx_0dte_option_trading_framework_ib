@@ -153,7 +153,7 @@ def test_no_css_file_holds_a_color_literal():
     assert not leftovers, leftovers[:10]
 
 
-@pytest.mark.parametrize("tab", ["account", "strategies", "sim", "log"])
+@pytest.mark.parametrize("tab", ["account", "strategies", "lab", "log"])
 def test_each_remaining_tab_renders_in_both_themes_without_errors(browser_env, tab):
     p, url = browser_env
     for scheme in ("dark", "light"):

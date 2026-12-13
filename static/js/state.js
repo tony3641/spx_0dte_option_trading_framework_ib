@@ -55,20 +55,22 @@
     };
 
     const TAB_KEY = 'spx0dte.activeTab';
-    const VALID_TABS = new Set(['dashboard', 'chain', 'account', 'strategies', 'sim', 'log']);
+    const VALID_TABS = new Set(['dashboard', 'chain', 'account', 'strategies', 'lab', 'log']);
 
+    // The Simulation tab became the Strategy Lab; a stored or bookmarked 'sim' still lands there.
     function getValidTab(tab) {
+        if (tab === 'sim') tab = 'lab';
         return VALID_TABS.has(tab) ? tab : 'dashboard';
     }
 
     function loadActiveTab() {
         const hashTab = window.location.hash.replace(/^#/, '');
-        if (VALID_TABS.has(hashTab)) {
-            return hashTab;
+        if (VALID_TABS.has(hashTab) || hashTab === 'sim') {
+            return getValidTab(hashTab);
         }
         let savedTab = null;
         try { savedTab = localStorage.getItem(TAB_KEY); } catch (e) { /* storage blocked: start on the default tab */ }
-        return VALID_TABS.has(savedTab) ? savedTab : 'dashboard';
+        return getValidTab(savedTab);
     }
 
     function saveActiveTab(tab) {

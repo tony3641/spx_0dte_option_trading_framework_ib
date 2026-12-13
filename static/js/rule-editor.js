@@ -579,11 +579,49 @@ const RuleEditor = (function () {
         return instance;
     }
 
+    // Read-only compact summary of a strategy (pure: no DOM, every text escaped). `children` is an
+    // optional list of child strategies to list underneath. Used by the Lab rules column.
+    function summaryHtml(strategy, children) {
+        const s = strategy || {};
+        const fmtParams = (p) => Object.entries(p || {})
+            .filter(([, v]) => v !== null && v !== undefined && v !== '')
+            .map(([k, v]) => `${k}=${v}`).join(', ');
+        const row = (k, v) => `<div class="rs-row"><span class="rs-k">${esc(k)}</span><span class="rs-v">${v}</span></div>`;
+        const list = (items) => items.length
+            ? `<ul class="rs-list">${items.map(i => `<li>${i}</li>`).join('')}</ul>` : '<span class="rs-none">none</span>';
+        const exit = s.exit_rules || {};
+        const tp = exit.take_profit, sl = exit.stop_loss;
+        const days = (s.run_days || []).map(d => DAY_LABELS[d] || d).join(', ');
+        const gates = [s.short_day_enabled ? '' : 'skips short days', s.run_on_fomc ? '' : 'skips FOMC',
+                       s.run_on_nfp ? '' : 'skips NFP', s.gth ? 'GTH' : ''].filter(Boolean).join(', ');
+        let html = '<div class="rule-summary">';
+        html += row('Direction', esc(s.direction === 'bear_call' ? 'Bear call' : 'Bull put'));
+        html += row('Run days', esc(days || 'none') + (gates ? ' (' + esc(gates) + ')' : ''));
+        html += row('Budget', s.budget != null ? '$' + esc(Number(s.budget).toLocaleString()) : 'n/a');
+        html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' (% of credit)' : '') : 'none');
+        html += row('Stop loss', sl ? esc(sl.multiplier) + 'x credit' : 'none');
+        html += `<div class="rs-h">Conditions</div>` + list((s.conditions || []).map(c => {
+            const p = fmtParams(c.params);
+            return `${c.enabled ? '' : '(disabled) '}${esc(c.kind)}${p ? ': ' + esc(p) : ''}`;
+        }));
+        if (s.parent_name || (s.subsequent_triggers || []).length) {
+            html += `<div class="rs-h">Triggers${s.parent_name ? ' (after ' + esc(s.parent_name) + ', ' + esc(s.trigger_logic || 'any') + ')' : ''}</div>`
+                + list((s.subsequent_triggers || []).map(t => {
+                    const p = fmtParams(t.params);
+                    return `${t.enabled ? '' : '(disabled) '}${esc(t.kind)}${p ? ': ' + esc(p) : ''}`;
+                }));
+        }
+        if (children && children.length) {
+            html += '<div class="rs-h">Children</div>' + list(children.map(c => esc(c.name)));
+        }
+        return html + '</div>';
+    }
+
     return {
         mount,
         // Inline onclick/onchange handlers in the rendered form route through here.
         _do(uid, fn, ...args) { const inst = _instances[uid]; if (inst && inst[fn]) inst[fn](...args); },
         // Pure helpers and schemas for other views (e.g. a read-only summary).
-        esc, formatExcess, isDescendant, DAY_LABELS, COND_OPS, CONDITION_DEFS, TRIGGER_DEFS,
+        summaryHtml, esc, formatExcess, isDescendant, DAY_LABELS, COND_OPS, CONDITION_DEFS, TRIGGER_DEFS,
     };
 })();

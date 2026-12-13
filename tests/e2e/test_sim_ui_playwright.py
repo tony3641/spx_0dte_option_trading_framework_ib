@@ -2,6 +2,7 @@
 """UI end-to-end: real server + real browser + real engine (small hermetic run)."""
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -15,7 +16,8 @@ pw = pytest.importorskip("playwright.sync_api")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "SPX_1min_10d.csv")
-STRAT_PATH = os.path.join(ROOT, "config", "strategies.json")
+_CFG_DIR = tempfile.mkdtemp(prefix="spx-e2e-sim-config-")   # never the real config/
+STRAT_PATH = os.path.join(_CFG_DIR, "strategies.json")
 
 
 def _plot_info(page, chart_id):
@@ -102,6 +104,8 @@ def server_url():
         # environment where IB is actually reachable that prefetch can blow the 30s deadline.
         # Point IB at a closed port so the connect fails fast (ECONNREFUSED) and the server
         # comes up exactly as it does in CI.
+        env["STRATEGIES_PATH"] = STRAT_PATH
+        env["LAB_DRAFTS_PATH"] = os.path.join(_CFG_DIR, "lab_drafts.json")
         env["IB_HOST"] = "127.0.0.1"
         env["IB_PORT"] = str(port + 1)
         # Never read the developer's history store or fill calibration (the run's costs
@@ -136,8 +140,7 @@ def server_url():
             os.remove(dotenv)
         # Unconditional hermetic cleanup: always run even when boot failed before yield,
         # so a stray config/strategies.json never leaks into later runs.
-        if wrote_strat and os.path.exists(STRAT_PATH):
-            os.remove(STRAT_PATH)
+        shutil.rmtree(_CFG_DIR, ignore_errors=True)
 
 
 def test_simulation_tab_runs_and_renders(server_url):
@@ -156,8 +159,8 @@ def test_simulation_tab_runs_and_renders(server_url):
             browser = p.chromium.launch()
             context = browser.new_context(accept_downloads=True)
             page = context.new_page()
-            page.goto(f"{server_url}/#sim")
-            page.click('button[data-tab="sim"]')
+            page.goto(f"{server_url}/#lab")
+            page.click('button[data-tab="lab"]')
             # strategy_list is pushed on WS connect; wait for it to populate the dropdown
             # (otherwise select_option(index=0) raises on an empty list)
             page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0", timeout=30_000)
@@ -293,8 +296,8 @@ def test_sim_tab_posts_its_stop_slippage_as_stop_extra(server_url):
                               body=json.dumps({"detail": "intercepted"}))
 
             page.route("**/api/sim/run", handle)
-            page.goto(f"{server_url}/#sim")
-            page.click('button[data-tab="sim"]')
+            page.goto(f"{server_url}/#lab")
+            page.click('button[data-tab="lab"]')
             page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0",
                                    timeout=30_000)
             page.fill("#simStopExtra", "0.35")

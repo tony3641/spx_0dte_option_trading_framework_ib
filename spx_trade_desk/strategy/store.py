@@ -1,6 +1,7 @@
 """JSON persistence for strategies. Fail-safe (malformed file -> empty)."""
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -9,7 +10,8 @@ from spx_trade_desk.strategy.models import Strategy
 
 logger = logging.getLogger(__name__)
 
-STRATEGIES_PATH = CONFIG_DIR / "strategies.json"
+# Env override lets the hermetic e2e server keep saves out of the real config/.
+STRATEGIES_PATH = Path(os.getenv("STRATEGIES_PATH", CONFIG_DIR / "strategies.json"))
 
 
 def _resolve(path) -> Path:

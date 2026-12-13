@@ -1,0 +1,209 @@
+"""The Strategy Lab shell (static/js/lab.js) in a real browser: draft picker, rules column,
+copy from live and promote. Hermetic server: Lab drafts and strategy saves go to a temp dir.
+All data is invented."""
+import asyncio
+import json
+import urllib.parse
+import urllib.request
+
+import pytest
+
+pytest.importorskip("playwright.sync_api")
+
+from tests.e2e.hermetic_server import hermetic_server            # noqa: E402
+from tests.e2e.render_bench import _proactor_policy              # noqa: E402
+
+LIVE = {
+    "MyStrategy": {
+        "name": "MyStrategy", "direction": "bull_put",
+        "conditions": [{"kind": "credit", "enabled": True, "params": {"min": 1.0}}],
+        "exit_rules": {"take_profit": None, "stop_loss": {"multiplier": 3.0}, "hold_to_expire": False},
+        "auto_execute": True, "armed": True, "target_expiry": "", "budget": None,
+        "run_days": [0, 1, 2, 3, 4], "short_day_enabled": True, "run_on_fomc": True,
+        "run_on_nfp": True, "parent_name": "", "subsequent_triggers": [], "trigger_logic": "any",
+    }
+}
+
+
+@pytest.fixture(scope="module")
+def browser_env():
+    from playwright.sync_api import sync_playwright
+    prev = _proactor_policy()
+    with hermetic_server(seed_strategies=LIVE) as url, sync_playwright() as p:
+        yield p, url
+    if prev is not None:
+        asyncio.set_event_loop_policy(prev)
+
+
+def _api(url, path, method="GET", body=None):
+    req = urllib.request.Request(
+        url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _drafts(url):
+    return {d["name"]: d for d in _api(url, "/api/lab/drafts")["drafts"]}
+
+
+def _open(p, url, width=1600, init_script=None):
+    # Start every test from an empty draft file.
+    for name in list(_drafts(url)):
+        _api(url, "/api/lab/drafts/" + urllib.parse.quote(name), "DELETE")
+    browser = p.chromium.launch()
+    ctx = browser.new_context(viewport={"width": width, "height": 1000})
+    if init_script:
+        ctx.add_init_script(init_script)
+    page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    page.wait_for_function("() => typeof state !== 'undefined' && state.wsConnected === true", timeout=30000)
+    page.wait_for_function("() => (state.strategies || []).some(s => s.name === 'MyStrategy')", timeout=15000)
+    return browser, page, errors
+
+
+def _go_lab(page):
+    page.click("button.tab-btn[data-tab='lab']")
+    page.wait_for_selector("#labTab", state="visible")
+
+
+def test_tab_is_named_strategy_lab(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        assert page.inner_text("button.tab-btn[data-tab='lab']").strip() == "Strategy Lab"
+        assert page.locator("button.tab-btn[data-tab='sim']").count() == 0
+        _go_lab(page)
+        assert page.evaluate("() => typeof StrategyLab.registerPage") == "function"
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_legacy_sim_tab_preference_opens_lab(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(
+        p, url, init_script="try { localStorage.setItem('spx0dte.activeTab', 'sim'); } catch (e) {}")
+    try:
+        page.wait_for_selector("#labTab", state="visible", timeout=10000)
+        assert page.evaluate("() => state.activeTab") == "lab"
+        assert page.locator("button.tab-btn.active").get_attribute("data-tab") == "lab"
+    finally:
+        browser.close()
+
+
+def test_create_draft_and_edit_rules(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.click("#labNew")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 1")
+        name = page.input_value("#labPicker")
+        assert name in _drafts(url)
+        assert "draft" in page.inner_text("#labDraftTag").lower()
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #slEnabled", state="visible")
+        page.check("#labRulePanel #slEnabled")
+        page.fill("#labRulePanel #slMultiplier", "4")
+        page.press("#labRulePanel #slMultiplier", "Tab")
+        page.wait_for_function(
+            "() => /stop loss/i.test(document.getElementById('labSummary').innerText) "
+            "&& document.getElementById('labSummary').innerText.includes('4')", timeout=10000)
+        sl = _drafts(url)[name]["strategy"]["exit_rules"]["stop_loss"]
+        assert sl == {"multiplier": 4.0}
+        assert page.evaluate("() => StrategyLab.getDraft().strategy.exit_rules.stop_loss.multiplier") == 4
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_copy_from_live_makes_disarmed_draft(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.select_option("#labCopySelect", "MyStrategy")
+        page.click("#labCopy")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        d = _drafts(url)["MyStrategy"]
+        assert d["source"] == "MyStrategy"
+        assert d["strategy"]["armed"] is False and d["strategy"]["auto_execute"] is False
+        assert "MyStrategy" in page.inner_text("#labPicker")
+        # The live one is untouched.
+        assert page.evaluate("() => state.strategies.find(s => s.name === 'MyStrategy').armed") is True
+    finally:
+        browser.close()
+
+
+def test_promote_flow_with_name_clash(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.select_option("#labCopySelect", "MyStrategy")
+        page.click("#labCopy")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        page.click("#labPromote")
+        page.wait_for_selector("#labPromoteModal", state="visible")
+        assert "already exists" in page.inner_text("#labPromoteModal")
+        page.check("#labPromoteRename")
+        page.fill("#labPromoteName", "MyStrategyB")
+        page.click("#labPromoteConfirm")
+        page.wait_for_function(
+            "() => (state.strategies || []).some(s => s.name === 'MyStrategyB')", timeout=10000)
+        promoted = page.evaluate("() => state.strategies.find(s => s.name === 'MyStrategyB')")
+        assert promoted["armed"] is False and promoted["auto_execute"] is False
+        page.click("button.tab-btn[data-tab='strategies']")
+        page.wait_for_selector(".strat-item:has-text('MyStrategyB')", timeout=10000)
+    finally:
+        browser.close()
+
+
+def test_delete_draft_asks_for_confirmation(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.click("#labNew")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 1")
+        name = page.input_value("#labPicker")
+        page.click("#labDelete")
+        page.wait_for_selector("#labConfirm", state="visible")
+        page.click("#labConfirmNo")
+        assert name in _drafts(url)
+        page.click("#labDelete")
+        page.click("#labConfirmYes")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 0")
+        assert name not in _drafts(url)
+    finally:
+        browser.close()
+
+
+def test_rules_column_collapses_on_narrow_viewport(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url, width=900)
+    try:
+        _go_lab(page)
+        page.click("#labNew")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 1")
+        assert not page.is_visible("#labRules")
+        assert page.is_visible("#labRulesToggle")
+        page.click("#labRulesToggle")
+        page.wait_for_selector("#labRules", state="visible")
+        assert page.is_visible("#labSummary")
+    finally:
+        browser.close()
+
+
+def test_rules_column_is_inline_on_wide_viewport(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url, width=1600)
+    try:
+        _go_lab(page)
+        assert page.is_visible("#labRules")
+        assert not page.is_visible("#labRulesToggle")
+    finally:
+        browser.close()

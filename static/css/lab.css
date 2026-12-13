@@ -1,0 +1,78 @@
+/* Strategy Lab shell: draft picker header, page strip, main area and the rules column.
+   Colors come from tokens.css only. */
+.lab-shell { display: flex; flex-direction: column; gap: 8px; width: 100%; height: 100%; min-height: 0; }
+.lab-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; font-size: 12px; }
+.lab-head select { background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 5px 7px; font-size: 12px; max-width: 220px; }
+.lab-head button, .lab-rules button, .lab-rule-panel button { background: var(--bg-raised); color: var(--text-strong);
+  border: 1px solid var(--border-strong); border-radius: 4px; padding: 5px 12px; font-size: 12px; cursor: pointer; }
+.lab-head button:disabled, .lab-rules button:disabled { opacity: 0.4; cursor: default; }
+.lab-head button.lab-primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.lab-field { display: flex; align-items: center; gap: 6px; color: var(--text-muted); }
+.lab-tag { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; padding: 1px 5px; }
+.lab-tag:empty { display: none; }
+.lab-spacer { flex: 1; }
+.lab-chip { font-size: 11px; color: var(--text-muted); background: var(--bg-raised);
+  border: 1px solid var(--border); border-radius: 10px; padding: 2px 9px; }
+
+.lab-seg { display: flex; gap: 4px; }
+.lab-seg button { background: var(--bg-raised); color: var(--text-muted); border: 1px solid var(--border);
+  border-radius: 4px; padding: 5px 14px; font-size: 12px; cursor: pointer; }
+.lab-seg button.active { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); }
+
+.lab-body { display: flex; gap: 8px; flex: 1; min-height: 0; }
+.lab-main { flex: 1; min-width: 0; overflow: auto; }
+.lab-main .sim-layout { height: auto; padding: 0; }
+.lab-rules { width: 300px; flex: none; display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; }
+.lab-rules-head { display: flex; align-items: center; justify-content: space-between; }
+.lab-rules-head h3 { margin: 0; font-size: 14px; }
+#labRulesClose, #labRulesToggle { display: none; }
+.lab-rule-name { font-weight: 600; color: var(--text-strong); }
+.lab-summary .rs-row { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+.lab-summary .rs-k { color: var(--text-faint); }
+.lab-summary .rs-v { color: var(--text-strong); text-align: right; }
+.lab-summary .rs-h { margin-top: 8px; font-weight: 600; color: var(--text-muted); }
+.lab-summary .rs-list { margin: 2px 0 0; padding-left: 16px; }
+.lab-summary .rs-none { color: var(--text-faint); }
+.lab-empty { color: var(--text-faint); }
+
+.lab-rule-panel { position: fixed; top: 0; right: 0; bottom: 0; width: 480px; max-width: 100vw; z-index: 450;
+  background: var(--bg-panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-float);
+  display: flex; flex-direction: column; }
+.lab-rule-panel-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px;
+  border-bottom: 1px solid var(--border); color: var(--text-strong); }
+.lab-rule-panel .strat-editor-pane { flex: 1; border: 0; border-radius: 0; }
+.lab-errors { color: var(--down); font-size: 12px; padding: 0 12px; }
+.lab-errors:empty { display: none; }
+.lab-errors div { padding-top: 6px; }
+
+.lab-choice { display: block; margin: 8px 0; color: var(--text); }
+.lab-choice input[type="text"] { margin-left: 6px; background: var(--bg-input); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; }
+.lab-error { color: var(--down); margin-top: 8px; }
+
+/* "?" help chips and tooltips (same pattern as the simulation controls in sim.css). */
+.lab-head .help, .lab-rules .help {
+  pointer-events: auto; display: inline-block; margin-left: 4px; vertical-align: middle;
+  background: var(--bg-raised); color: var(--text-muted); border-radius: 50%; width: 18px; height: 18px;
+  line-height: 18px; text-align: center; font-size: 12px; cursor: default; position: relative;
+}
+.lab-head .help:focus, .lab-rules .help:focus { outline: 2px solid var(--border-strong); }
+.lab-head .help .tooltip, .lab-rules .help .tooltip {
+  display: none; position: absolute; top: 26px; left: 50%; transform: translateX(-50%);
+  background: var(--bg-overlay); color: var(--text-strong); padding: 8px 10px; border-radius: 6px; font-size: 12px;
+  width: 280px; z-index: 460; text-align: left; line-height: 1.25; white-space: normal; font-weight: 400;
+}
+.lab-head .help:hover .tooltip, .lab-head .help:focus .tooltip,
+.lab-rules .help:hover .tooltip, .lab-rules .help:focus .tooltip { display: block; }
+
+/* Narrow window: the rules column becomes a drawer opened from the header. */
+@media (max-width: 1100px) {
+  .lab-rules { display: none; }
+  .lab-rules.open { display: flex; position: fixed; top: 0; right: 0; bottom: 0; width: 320px; max-width: 100vw;
+    z-index: 440; border-radius: 0; box-shadow: var(--shadow-float); }
+  #labRulesToggle, .lab-rules.open #labRulesClose { display: inline-block; }
+}
