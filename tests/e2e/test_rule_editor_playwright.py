@@ -1,6 +1,9 @@
-"""The shared rule editor (static/js/rule-editor.js) in a real browser, driven through the Strategies tab.
+"""The shared rule editor (static/js/rule-editor.js) in a real browser, driven through the Strategy Lab "Edit all rules" panel.
 All data is invented. The hermetic server redirects strategy_save to a temp file (STRATEGIES_PATH), not config/."""
 import asyncio
+import json
+import urllib.parse
+import urllib.request
 
 import pytest
 
@@ -20,7 +23,7 @@ def browser_env():
         asyncio.set_event_loop_policy(prev)
 
 
-def _open(p, url, tab="strategies"):
+def _open(p, url, tab="lab"):
     browser = p.chromium.launch()
     page = browser.new_context(viewport={"width": 1600, "height": 1000}).new_page()
     page.goto(url)
@@ -40,32 +43,51 @@ def test_rule_editor_global_exists(browser_env):
         browser.close()
 
 
+def _drafts(url):
+    with urllib.request.urlopen(url + "/api/lab/drafts", timeout=10) as r:
+        return {d["name"]: d for d in json.loads(r.read())["drafts"]}
+
+
 def test_condition_value_persists_across_reload(browser_env):
     p, url = browser_env
-    browser, page = _open(p, url)
+    browser, page = _open(p, url, tab="lab")
     try:
-        page.click("text=+ New Strategy")
-        page.click("text=+ Add Condition")
-        page.click("#stratCondList button:has-text('edit')")
+        page.click("#labNew")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        name = page.input_value("#labPicker")
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #stratName", state="visible")
+        page.click("#labRulePanel button:has-text('+ Add Condition')")
+        page.click("#labRulePanel #stratCondList button:has-text('edit')")
         page.fill("#cf_min", "0.11")
-        page.click("#conditionEditor button:has-text('Apply')")
-        page.fill("#stratName", "MyStrategy")   # after the condition edits: they re-render the form
-        page.click("button:has-text('Save')")
+        page.click("#labRulePanel #conditionEditor button:has-text('Apply')")
         page.wait_for_function(
-            "() => (state.strategies || []).some(s => s.name === 'MyStrategy')", timeout=10000)
+            "(n) => (StrategyLab.getDraft().strategy.conditions || []).length === 1", arg=name, timeout=10000)
         page.wait_for_timeout(800)
+        conds = _drafts(url)[name]["strategy"]["conditions"]
+        assert conds[0]["params"]["min"] == 0.11
 
         page.reload()
         page.wait_for_function("() => typeof state !== 'undefined' && state.wsConnected === true", timeout=30000)
-        page.click("button.tab-btn[data-tab='strategies']")
-        page.wait_for_function(
-            "() => (state.strategies || []).some(s => s.name === 'MyStrategy')", timeout=10000)
-        page.click(".strat-item:has-text('MyStrategy')")
-        assert page.input_value("#stratName") == "MyStrategy"
-        page.click("#stratCondList button:has-text('edit')")
+        page.click("button.tab-btn[data-tab='lab']")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1", timeout=10000)
+        page.select_option("#labPicker", name)
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #stratName", state="visible")
+        assert page.input_value("#labRulePanel #stratName") == name
+        page.click("#labRulePanel #stratCondList button:has-text('edit')")
         assert page.input_value("#cf_min") == "0.11"
     finally:
+        _api_delete(url, name)
         browser.close()
+
+
+def _api_delete(url, name):
+    req = urllib.request.Request(url + "/api/lab/drafts/" + urllib.parse.quote(name), method="DELETE")
+    try:
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
 
 
 def test_mount_api_reads_and_validates(browser_env):

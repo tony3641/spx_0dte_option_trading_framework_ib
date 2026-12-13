@@ -6,25 +6,6 @@
 
     function selectedStrategy() { return _selStrategy; }
 
-    function newStrategy() {
-        const s = {
-            name: 'New ' + (state.strategies.length + 1),
-            direction: 'bull_put',
-            conditions: [],
-            exit_rules: { take_profit: null, stop_loss: null, hold_to_expire: false },
-            auto_execute: false, armed: false,
-            run_days: [0, 1, 2, 3, 4],
-            short_day_enabled: false,
-            run_on_fomc: true,
-            run_on_nfp: true,
-            gth: false,
-        };
-        state.strategies.push(s);
-        _selStrategy = s.name;
-        renderStrategyList();
-        renderStrategyEditor(s.name);
-    }
-
     function renderStrategyList() {
         const nav = document.getElementById('strategyNav');
         if (!nav) return;
@@ -43,90 +24,24 @@
     function selectStrategy(name) {
         _selStrategy = name;
         renderStrategyList();
-        renderStrategyEditor(name);
+        renderStrategyRules(name);
     }
-    let _ruleEditor = null;   // the mounted RuleEditor instance for the selected strategy
-
-    const DAY_LABELS = RuleEditor.DAY_LABELS;
-
-    function renderStrategyEditor(name) {
+    // Read-only rules summary + "Edit in Lab" for the selected strategy. Editing happens in the Lab.
+    function renderStrategyRules(name) {
         _selStrategy = name;
         const s = state.strategies.find(x => x.name === name);
-        const el = document.getElementById('strategyEditor');
+        const el = document.getElementById('strategyRules');
         if (!s || !el) return;
-        if (_ruleEditor) { _ruleEditor.destroy(); _ruleEditor = null; }
+        const kids = state.strategies.filter(x => x.parent_name === s.name);
         el.innerHTML = `
-            <h3>Strategy</h3>
-            <div id="ruleEditorMount"></div>
-            <button onclick="validateStrategyFromForm()">Validate</button>
-            <button onclick="saveStrategyFromForm()">Save</button>`;
-        _ruleEditor = RuleEditor.mount(document.getElementById('ruleEditorMount'), s, {});
+            <h3>${esc(s.name)} <span class="help" tabindex="0" aria-label="Rules summary explanation">?<span class="tooltip" role="tooltip">A read-only summary of this strategy's rules. To change them, use Edit in Lab: it copies the strategy into a disarmed draft in the Strategy Lab, where you can edit, test and promote it. The live strategy is not changed.</span></span></h3>
+            ${RuleEditor.summaryHtml(s, kids)}
+            <button id="stratEditInLab" onclick="editStrategyInLab('${esc(s.name)}')">Edit in Lab</button>
+            <span class="help" tabindex="0" aria-label="Edit in Lab explanation">?<span class="tooltip" role="tooltip">Copy this strategy (and its child strategies) into disarmed drafts and open them in the Strategy Lab. Nothing live changes until you promote a draft and arm it here.</span></span>`;
     }
 
-    function readFormStrategy() {
-        if (!_ruleEditor) return { strategy: null, errors: ['No selected strategy'] };
-        return { strategy: _ruleEditor.getStrategy(), errors: _ruleEditor.validate() };
-    }
-
-    function saveStrategyFromForm() {
-        const s = state.strategies.find(x => x.name === selectedStrategy());
-        if (!s) return;
-        const { strategy, errors } = readFormStrategy();
-        if (!strategy) return;
-        if (errors.length) { showOrderToast(errors.join('; '), 'err'); return; }
-        const idx = state.strategies.findIndex(x => x.name === s.name);
-        if (idx >= 0) state.strategies[idx] = strategy;
-        _selStrategy = strategy.name;
-        sendWsMessage('strategy_save:', strategy);
-        renderStrategyList();
-        renderStrategyEditor(strategy.name);
-    }
-
-    function validateStrategyFromForm() {
-        const { strategy, errors } = readFormStrategy();
-        if (!strategy) return;
-        openStrategyValidateModal(strategy, errors);
-    }
-
-    function openStrategyValidateModal(strategy, errors) {
-        const body = document.getElementById('stratValidateBody');
-        const backdrop = document.getElementById('stratValidateBackdrop');
-        if (!body || !backdrop) return;
-        let html = errors.length
-            ? `<div class="strat-validate-errors"><strong>Validation errors:</strong><ul>${errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul></div>`
-            : '<div class="strat-validate-ok">&#10003; Format valid</div>';
-
-        html += '<div class="modal-row"><span>Name</span><span>' + esc(strategy.name) + '</span></div>';
-        html += '<div class="modal-row"><span>Direction</span><span>' + esc(strategy.direction) + '</span></div>';
-        html += '<div class="modal-row"><span>Auto-execute</span><span>' + (strategy.auto_execute ? 'Yes' : 'No') + '</span></div>';
-        html += '<div class="modal-row"><span>Budget</span><span>' + (strategy.budget != null ? '$' + Number(strategy.budget).toLocaleString() : 'n/a') + '</span></div>';
-        html += '<div class="modal-row"><span>Run days</span><span>' + esc((strategy.run_days || []).map(d => DAY_LABELS[d]).join(', ')) + '</span></div>';
-        html += '<div class="modal-row"><span>Short/half day</span><span>' + (strategy.short_day_enabled ? 'Allowed' : 'Skipped') + '</span></div>';
-        html += '<div class="modal-row"><span>FOMC</span><span>' + (strategy.run_on_fomc ? 'Allowed' : 'Skipped') + '</span></div>';
-        html += '<div class="modal-row"><span>NFP</span><span>' + (strategy.run_on_nfp ? 'Allowed' : 'Skipped') + '</span></div>';
-
-        html += '<h4 class="strat-validate-h">Conditions (priority order)</h4><ol class="strat-validate-list">';
-        html += (strategy.conditions || []).map((c) => {
-            const params = Object.entries(c.params || {}).map(([k, v]) => `${k}=${v}`).join(', ');
-            return `<li>${c.enabled ? '' : '(disabled) '}${esc(c.kind)}${params ? ' — ' + esc(params) : ''}</li>`;
-        }).join('');
-        html += '</ol>';
-
-        const tp = strategy.exit_rules && strategy.exit_rules.take_profit;
-        const sl = strategy.exit_rules && strategy.exit_rules.stop_loss;
-        html += '<h4 class="strat-validate-h">Exit rules</h4><ul class="strat-validate-list">';
-        if (tp) html += '<li>Take profit: ' + esc(tp.value) + (tp.mode === 'pct_credit' ? 'x credit' : '') + '</li>';
-        if (sl) html += '<li>Stop loss: ' + esc(sl.multiplier) + 'x credit</li>';
-        if (!tp && !sl) html += '<li>None</li>';
-        html += '</ul>';
-
-        body.innerHTML = html;
-        backdrop.classList.remove('hidden');
-    }
-
-    function closeStrategyValidate() {
-        const b = document.getElementById('stratValidateBackdrop');
-        if (b) b.classList.add('hidden');
+    function editStrategyInLab(name) {
+        if (typeof StrategyLab !== 'undefined') StrategyLab.editCopyOf(name).catch(e => showOrderToast('Edit in Lab failed: ' + (e && e.message || e), 'err'));
     }
 
     function armStrategy(name) {
@@ -142,8 +57,8 @@
         state.strategies = state.strategies.filter(x => x.name !== name);
         if (_selStrategy === name) _selStrategy = state.strategies[0] ? state.strategies[0].name : null;
         renderStrategyList();
-        if (_selStrategy) renderStrategyEditor(_selStrategy);
-        else { const el = document.getElementById('strategyEditor'); if (el) el.innerHTML = ''; }
+        if (_selStrategy) renderStrategyRules(_selStrategy);
+        else { const el = document.getElementById('strategyRules'); if (el) el.innerHTML = ''; }
     }
 
     function sendWsMessage(prefix, body) {
@@ -218,7 +133,7 @@
                 state.strategies = (msg.data.strategies || []);
                 state.killSwitch = msg.data.kill_switch;
                 renderStrategyList();
-                if (_selStrategy) renderStrategyEditor(_selStrategy);
+                if (_selStrategy) renderStrategyRules(_selStrategy);
                 else if (state.strategies[0]) selectStrategy(state.strategies[0].name);
                 renderScanner(_selStrategy);
                 break;

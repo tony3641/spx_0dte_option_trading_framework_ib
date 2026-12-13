@@ -207,3 +207,78 @@ def test_rules_column_is_inline_on_wide_viewport(browser_env):
         assert not page.is_visible("#labRulesToggle")
     finally:
         browser.close()
+
+
+ROW = ".strat-item[onclick=\"selectStrategy('MyStrategy')\"]"   # exact name: MyStrategyB may exist
+
+
+def _go_strategies(page):
+    page.click("button.tab-btn[data-tab='strategies']")
+    page.wait_for_selector(ROW, timeout=10000)
+
+
+def test_strategies_tab_has_no_editor(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_strategies(page)
+        page.click(ROW)
+        page.wait_for_selector("#strategyRules .rule-summary", timeout=10000)
+        assert page.locator("#strategiesTab #stratName").count() == 0
+        assert page.locator("#strategiesTab #ruleEditorMount").count() == 0
+        assert page.locator("#strategiesTab button:has-text('New')").count() == 0
+        assert page.locator("#strategiesTab button:has-text('Save')").count() == 0
+        assert page.locator("#strategiesTab button:has-text('Validate')").count() == 0
+        assert page.locator("#stratValidateBackdrop").count() == 0
+        assert "stop loss" in page.inner_text("#strategyRules").lower()
+        assert page.evaluate("() => typeof _ruleEditor") == "undefined"
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_edit_in_lab_opens_a_disarmed_copy(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_strategies(page)
+        page.click(ROW)
+        page.click("#stratEditInLab")
+        page.wait_for_selector("#labTab", state="visible", timeout=10000)
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        names = list(_drafts(url))
+        assert len(names) == 1 and names[0].startswith("MyStrategy")
+        d = _drafts(url)[names[0]]
+        assert d["strategy"]["armed"] is False and d["strategy"]["auto_execute"] is False
+        assert page.input_value("#labPicker") == names[0]
+        live = page.evaluate("() => state.strategies.find(s => s.name === 'MyStrategy')")
+        assert live["armed"] is True and live["auto_execute"] is True
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_delete_and_arm_still_work(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_strategies(page)
+        row = ROW
+        page.click(f"{row} button:has-text('Disarm')")
+        page.wait_for_selector(f"{row} button:has-text('Arm')")
+        page.wait_for_function("() => state.strategies.find(s => s.name === 'MyStrategy').armed === false")
+        page.click(f"{row} button:has-text('Arm')")
+        page.wait_for_function("() => state.strategies.find(s => s.name === 'MyStrategy').armed === true")
+        # Delete has no confirmation in the live desk; restore the seed afterwards.
+        page.click(f"{row} button:has-text('Del')")
+        page.wait_for_selector(row, state="detached", timeout=10000)
+        page.wait_for_timeout(800)
+        page.reload()
+        page.wait_for_function("() => typeof state !== 'undefined' && state.wsConnected === true", timeout=30000)
+        page.wait_for_timeout(1500)
+        assert page.evaluate("() => !state.strategies.some(s => s.name === 'MyStrategy')")
+        page.evaluate("(s) => sendWsMessage('strategy_save:', s)", LIVE["MyStrategy"])
+        page.wait_for_function("() => state.strategies.some(s => s.name === 'MyStrategy')", timeout=10000)
+        assert not errors
+    finally:
+        browser.close()

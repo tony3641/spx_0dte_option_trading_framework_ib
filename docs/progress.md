@@ -2,6 +2,11 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 12, 2026 - Strategies tab is the live desk
+
+- **What changed:** the Strategies tab no longer edits rules. It keeps the list, Arm, Disarm, Del, kill switch, scanner and Place, and shows a read-only rules summary (`RuleEditor.summaryHtml`, same renderer as the Lab rules column) with an **Edit in Lab** button (with "?" tooltip) that calls `StrategyLab.editCopyOf` (a disarmed draft copy; the live strategy is untouched). Removed: the embedded editor mount, the "+ New Strategy" button, Save, Validate, the validation modal and its CSS, and the `_ruleEditor` instance (no RuleEditor lives outside the Lab now). Server `strategy_save` / `strategy_delete` / arm / disarm handlers are unchanged. Delete on the live desk still has no confirmation (it never had one).
+- **Tests:** `tests/e2e/test_lab_shell_playwright.py` (`test_strategies_tab_has_no_editor`, `test_edit_in_lab_opens_a_disarmed_copy`, `test_delete_and_arm_still_work`); `tests/e2e/test_rule_editor_playwright.py` now drives the Lab's "Edit all rules" panel.
+
 ## Session: December 12, 2026 - Monte Carlo page runs the draft
 
 - **What changed:** the simulator moved into the Lab as the `mc` page (`static/js/lab-mc.js`, registered through `StrategyLab.registerPage`; the report renderer stays in `static/js/sim-tab.js`, one copy). The strategy and mode selectors are gone: Run posts `/api/sim/run` with the selected draft's `strategy` and `children` (`mode: "family"` only when the new "With children" toggle is on and the draft has children). The old form fields sit in a collapsible "Run settings" block, unchanged. `StrategyLab.markRun(pageId, hash)` and `isStale(pageId)` record the draft hash a run used; when the draft changes afterward a banner says the numbers are from the earlier version and the old numbers stay visible until the next run.
