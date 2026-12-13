@@ -181,37 +181,15 @@ def claim_after_close(day: date, root=None) -> bool:
     return True
 
 
-def release_after_close(day: date, root=None) -> bool:
-    """Remove ``day``'s after-close claim when this process made it and the step did not run.
-
-    Only the history-lock-contention outcome uses this: the store was being written by
-    another process, so the day must stay open for a later start. A claim made by another
-    process is never touched.
-    """
-    root = Path(root) if root is not None else CHAIN_LIBRARY_DIR
-    path = root / f".after-close-{day:%Y%m%d}"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    if not text.startswith(f"pid={os.getpid()} "):
-        return False
-    try:
-        path.unlink()
-        return True
-    except OSError:
-        return False
-
-
 async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) -> bool:
     """Best effort, after ``day``'s close, run once per day across processes: once its bars
     are settled, take the history-store lock, claim the step (``claim_after_close``), refresh
     the history store up to ``day`` on this connection (also refilling the sessions an earlier
-    step missed, up to ``history_fetch.CATCH_UP_SESSIONS`` back), then rebuild the pricing
-    library. A refresh that fails or that IB refuses is logged and never stops the rebuild.
-    A store already being written by another process is logged and the day's marker is left
-    unclaimed, so a later start retries. A client that is not connected once the bars settle
-    does not claim the step. Returns whether this process ran it."""
+    step missed, up to ``history_fetch.CATCH_UP_SESSIONS`` back), release the lock, then
+    rebuild the pricing library. A refresh that fails or that IB refuses is logged and never
+    stops the rebuild. A store already being written by another process is logged and the
+    day's marker is left unclaimed, so a later start retries. A client that is not connected
+    once the bars settle does not claim the step. Returns whether this process ran it."""
     try:
         from spx_trade_desk.sim import history_fetch      # sim stays off the capture path
         from spx_trade_desk.sim.history_lock import HistoryLocked, history_lock
@@ -251,15 +229,13 @@ async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) 
                     logger.warning(f"History refresh after the close: {res['error']}")
                 else:
                     logger.info(f"History refresh after the close: {res}")
-            except HistoryLocked as e:
-                # our own lock makes this unreachable; keep the day open if it happens anyway
-                logger.warning(f"History refresh after the close hit the store lock: {e}")
-                release_after_close(day, root)
-                return False
             except Exception as e:
                 logger.warning(f"History refresh after the close failed: {e}")
-        await asyncio.to_thread(rebuild_pricing_library)
-        return True
+        # the lock guards writes only: drop it before the read-only rebuild so a Lab import
+        # or a manual command is not refused while the pricing library rebuilds
+        stack.close()
+    await asyncio.to_thread(rebuild_pricing_library)
+    return True
 
 
 def _make_client() -> IBClient:

@@ -1,9 +1,10 @@
 """Advisory lock around history-store writes.
 
 The history store is gitignored local data that several processes write: the after-close
-capture step, a manual ``python -m spx_trade_desk.sim.history refresh``, and (later) the
-Lab's history jobs. Two writers landing on the same year file would race on the read-merge-
-replace in ``history._merge``, so the frame-import write path takes this lock.
+capture step, a manual ``python -m spx_trade_desk.sim.history import`` or ``refresh``, and
+(later) the Lab's history jobs. Two writers landing on the same year file would race on the
+read-merge-replace in ``history._merge``, so every merge (``import_frame``, ``import_csvs``
+and ``history_fetch.refresh``) takes this lock.
 
     with history_lock(root=None, owner="refresh"):
         ...
@@ -13,10 +14,12 @@ The lock file is ``{root}/.history.lock``, created with ``O_EXCL`` and holding
 ``history.HISTORY_DIR`` at call time, exactly as ``history._root`` does, so tests can pass a
 temporary root or monkeypatch the module constant.
 
-- **Re-entrant within one thread.** ``history_fetch.refresh`` runs on the event loop and calls
-  ``history.import_frame`` synchronously in the same thread, so a thread-local depth counter
-  makes the nested acquisition a no-op. This also means the lock cannot separate two async
-  tasks on one event loop; it serializes writers in different threads and processes.
+- **Re-entrant for the same owner.** Re-entry is keyed by thread, resolved root and the
+  running asyncio task: ``history_fetch.refresh`` runs on the event loop and calls
+  ``history.import_frame`` synchronously in the same task, so the nested acquisition is a
+  no-op. A second task on the same event loop, or a nested call for a different root, gets a
+  separate key and must take its own lock file, so it is refused while another writer holds
+  it. A thread with no running task uses ``None`` as the task part of the key.
 - **Stale locks are taken over.** A lock older than ``stale_after_s`` (the holder crashed, say)
   is removed and recreated with ``O_EXCL``. A lock file that is unparsable or lacks ``ts``
   counts as fresh until its own mtime is older than ``stale_after_s``. A fresh lock is never
@@ -24,11 +27,12 @@ temporary root or monkeypatch the module constant.
   and then refused with ``HistoryLocked``.
 - **Removed on every exit**, including exceptions, and only by the process that owns it (the
   token in the file must still match, so a holder whose lock was taken over as stale cannot
-  delete its successor).
+  delete its successor). Removal retries a transient unlink failure briefly before warning.
 
 Nothing here places, modifies or cancels orders. This module is stdlib-only so importing it
 from the capture path stays cheap; the ``history`` import is deferred to call time.
 """
+import asyncio
 import json
 import logging
 import math
@@ -45,7 +49,10 @@ logger = logging.getLogger(__name__)
 LOCK_NAME = ".history.lock"
 DEFAULT_STALE_AFTER_S = 7200            # 2 h: longer than any refresh, short enough to heal
 MESSAGE = "the history store is being updated, try again in a minute"
-_local = threading.local()              # .depth: re-entrant acquisitions in this thread
+RELEASE_RETRIES = 3                     # a transient unlink failure must not strand the lock
+RELEASE_RETRY_S = 0.02
+_held: dict = {}                        # (thread ident, root, asyncio task or None) -> depth
+_held_lock = threading.Lock()
 
 
 class HistoryLocked(RuntimeError):
@@ -62,27 +69,56 @@ def _root(root) -> Path:
     return Path(history.HISTORY_DIR)
 
 
+def _lock_key(path: Path) -> tuple:
+    """This caller's held-lock key: thread, resolved root and running asyncio task.
+
+    ``asyncio.current_task()`` returns the task from a coroutine and from synchronous code it
+    calls, so ``refresh`` -> ``import_frame`` re-enters; a second task on the same event loop
+    gets a different key and must try the lock file. The task object is part of the key, which
+    keeps it alive (and its id from being recycled) while the lock is held."""
+    try:
+        task = asyncio.current_task()
+    except Exception:              # no running loop, or no task in this context
+        task = None
+    return (threading.get_ident(), path, task)
+
+
 @contextmanager
 def history_lock(root=None, *, owner: str, stale_after_s: float = DEFAULT_STALE_AFTER_S):
     """Hold ``<root>/.history.lock`` for this block; raise ``HistoryLocked`` if another writer
     has it and it is not stale. ``owner`` names the operation in the lock file."""
-    depth = getattr(_local, "depth", 0)
+    path = _root(root) / LOCK_NAME
+    key = _lock_key(path)
+    with _held_lock:
+        depth = _held.get(key, 0)
+        if depth:
+            _held[key] = depth + 1
     if depth:
-        _local.depth = depth + 1
         try:
             yield
         finally:
-            _local.depth = depth
+            _drop_held(key)
         return
-    path = _root(root) / LOCK_NAME
     payload = _payload(owner)
     _acquire(path, payload, stale_after_s)
-    _local.depth = 1
+    with _held_lock:
+        _held[key] = 1
     try:
         yield
     finally:
-        _local.depth = 0
+        # the acquiring call always releases the file, even if nested exits went out of order
         _release(path, payload["token"])
+        with _held_lock:
+            _held.pop(key, None)
+
+
+def _drop_held(key: tuple) -> None:
+    with _held_lock:
+        depth = _held.get(key, 0) - 1
+        if depth > 0:
+            _held[key] = depth
+        else:
+            _held.pop(key, None)
 
 
 def _payload(owner: str) -> dict:
@@ -169,7 +205,10 @@ def _take_over(path: Path, payload: dict, stale_after_s: float) -> None:
 
 
 def _release(path: Path, token: str) -> None:
-    """Remove ``path`` on exit, unless a contender took it over as stale and now owns it."""
+    """Remove ``path`` on exit, unless a contender took it over as stale and now owns it.
+
+    A transient unlink failure is retried briefly; after that the lock is left for the stale
+    takeover to heal rather than raising out of the exit path."""
     try:
         holder = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(holder, dict) and holder.get("token") != token:
@@ -178,12 +217,17 @@ def _release(path: Path, token: str) -> None:
         return
     except (OSError, ValueError):
         pass                            # unreadable: ours to remove
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        logger.warning(f"History lock {path} could not be removed: {e}")
+    for attempt in range(1, RELEASE_RETRIES + 1):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            if attempt == RELEASE_RETRIES:
+                logger.warning(f"History lock {path} could not be removed: {e}")
+            else:
+                time.sleep(RELEASE_RETRY_S)
 
 
 def _unlink(path: Path) -> None:

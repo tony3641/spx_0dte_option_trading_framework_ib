@@ -3,10 +3,12 @@ and the capture after-close step leaving its day unclaimed when the store is bus
 
 Every lock file is invented and lives in ``tmp_path``; no test touches the real store.
 """
+import asyncio
 import json
 import os
+import pathlib
 import time
-from datetime import date, datetime
+from datetime import date, datetime, time as clock_time, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
@@ -34,6 +36,22 @@ def _frame():
     """One invented bar-open row (label='open'); the day is an invented Monday session."""
     return pd.DataFrame({"ts": ["2026-03-02 09:30:00"], "open": [1000.0], "high": [1000.5],
                          "low": [999.5], "close": [1000.25]})
+
+
+def _csv(tmp_path, name="spx.csv"):
+    path = tmp_path / name
+    path.write_text("ts,open,high,low,close\n2026-03-02 09:30:00,1000.0,1000.5,999.5,1000.25\n",
+                    encoding="utf-8")
+    return path
+
+
+def _bars(symbol, day=date(2026, 7, 1)):
+    """A session's invented bar-open bars, epoch-stamped as TWS sends them."""
+    base = {"SPX": 1000.0, "VIX1D": 15.0, "VIX": 18.0}[symbol]
+    start = datetime.combine(day, clock_time(9, 30), tzinfo=ET)
+    return [SimpleNamespace(date=str(int((start + timedelta(minutes=i)).timestamp())),
+                            open=base, high=base + 0.1, low=base - 0.1, close=base, volume=0)
+            for i in range(history.expected_bars(day))]
 
 
 # ---------------------------------------------------------------- the lock itself
@@ -126,6 +144,47 @@ def test_reentrant_in_one_thread(tmp_path):
     assert not path.exists()
 
 
+@pytest.mark.asyncio
+async def test_a_second_task_on_one_loop_is_refused(tmp_path):
+    """A task is part of the re-entrancy key: another task on the same event loop must try the
+    lock file and be refused, not slip through the holder's thread."""
+    started, release = asyncio.Event(), asyncio.Event()
+    outcomes = []
+
+    async def holder():
+        with history_lock(tmp_path, owner="holder"):
+            started.set()
+            await release.wait()
+
+    async def contender():
+        await started.wait()
+        try:
+            with history_lock(tmp_path, owner="contender"):
+                outcomes.append("acquired")
+        except HistoryLocked as e:
+            outcomes.append(str(e))
+
+    task = asyncio.create_task(holder())
+    await contender()
+    assert outcomes == ["the history store is being updated, try again in a minute"]
+    release.set()
+    await task
+    assert not (tmp_path / ".history.lock").exists()
+    with history_lock(tmp_path, owner="after"):     # free again once the holder exited
+        pass
+
+
+def test_a_nested_call_for_a_different_root_is_refused(tmp_path):
+    """A nested call for another store is a different key and must take its own lock file."""
+    root_a, root_b = tmp_path / "a", tmp_path / "b"
+    path_b = _foreign_lock(root_b)
+    with history_lock(root_a, owner="outer"):
+        with pytest.raises(HistoryLocked):
+            with history_lock(root_b, owner="inner"):
+                pass
+    assert json.loads(path_b.read_text(encoding="utf-8"))["owner"] == "another process"
+
+
 def test_lock_removed_after_exception(tmp_path):
     path = tmp_path / ".history.lock"
     with pytest.raises(ValueError, match="boom"):
@@ -135,6 +194,22 @@ def test_lock_removed_after_exception(tmp_path):
     assert not path.exists()
     with history_lock(tmp_path, owner="unit test"):     # free again
         pass
+
+
+def test_release_retries_a_transient_unlink_failure(tmp_path, monkeypatch):
+    calls = []
+    real_unlink = pathlib.Path.unlink
+
+    def flaky(self, missing_ok=False):
+        calls.append(self)
+        if len(calls) == 1:
+            raise PermissionError("still open")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", flaky)
+    with history_lock(tmp_path, owner="unit test"):
+        pass
+    assert len(calls) == 2 and not (tmp_path / ".history.lock").exists()
 
 
 def test_default_root_is_the_history_module_constant(tmp_path, monkeypatch):
@@ -161,6 +236,35 @@ def test_import_frame_writes_when_the_lock_is_free(tmp_path):
     res = history.import_frame(_frame(), "SPX", root=root)
 
     assert res["added"] == 1 and not (root / ".history.lock").exists()
+
+
+def test_import_csvs_refuses_when_locked(tmp_path):
+    root = tmp_path / "store"
+    _foreign_lock(root)
+
+    with pytest.raises(HistoryLocked):
+        history.import_csvs([str(_csv(tmp_path))], "SPX", root=root)
+
+    assert not list(root.glob("*.csv"))
+
+
+@pytest.mark.asyncio
+async def test_refresh_reenters_a_lock_held_by_the_same_task(tmp_path, mock_ib, monkeypatch):
+    """refresh -> import_frame nests inside the caller's lock on the same task (the real
+    after-close shape), so re-entrancy must let it through and write the store."""
+    async def no_sleep(s):
+        pass
+
+    monkeypatch.setattr(history_fetch, "_sleep", no_sleep)
+    mock_ib.historical_bars_responder = lambda contract, end, duration: _bars(contract.symbol)
+    root = tmp_path / "store"
+
+    with history_lock(root, owner="outer"):
+        res = await history_fetch.refresh(mock_ib, date(2026, 7, 1), root=root,
+                                          until=date(2026, 7, 1))
+
+    assert res == {"SPX": 1, "VIX1D": 1, "VIX": 1}
+    assert (root / "SPX_1m_2026.csv").exists() and not (root / ".history.lock").exists()
 
 
 @pytest.mark.asyncio

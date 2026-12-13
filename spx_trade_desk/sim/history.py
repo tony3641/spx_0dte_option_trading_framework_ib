@@ -13,6 +13,7 @@ Read-only with respect to IB: nothing here places, modifies or cancels orders.
 import argparse
 import functools
 import os
+import sys
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -25,7 +26,7 @@ from spx_trade_desk.market.hours import (is_fomc_day, is_nfp_day, is_short_tradi
                                          nyse_calendar_range, nyse_sessions)
 from spx_trade_desk.resources import HISTORY_DIR
 from spx_trade_desk.sim.clock import session_close_time
-from spx_trade_desk.sim.history_lock import history_lock
+from spx_trade_desk.sim.history_lock import HistoryLocked, history_lock
 
 SERIES = ("SPX", "VIX1D", "VIX")
 COLUMNS = ["ts", "open", "high", "low", "close"]
@@ -182,13 +183,15 @@ def import_csvs(paths: list[str], series: str, root=None, label: str = "open",
                 overwrite: bool = False) -> dict:
     """Merge 1-minute CSVs (columns ``ts,open,high,low,close``; others ignored) into the store.
 
-    See ``import_frame`` for the label, filtering and dedupe rules.
+    See ``import_frame`` for the label, filtering and dedupe rules. Takes the history-store
+    lock like ``import_frame``; raises ``HistoryLocked`` when another process is writing it.
     """
     _check_series(series)
     _check_label(label)
     frames = [_read_raw(p) for p in paths]
     raw = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=COLUMNS)
-    return _merge(raw, series, root, label, overwrite)
+    with history_lock(root, owner=f"import {series}"):
+        return _merge(raw, series, root, label, overwrite)
 
 
 def import_frame(df: pd.DataFrame, series: str, root=None, label: str = "open",
@@ -438,7 +441,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "import":
-        res = import_csvs(args.paths, args.series, root=args.root, label=args.label)
+        try:
+            res = import_csvs(args.paths, args.series, root=args.root, label=args.label)
+        except HistoryLocked as e:
+            print(f"import not started: {e}", file=sys.stderr)
+            return 1
         print(f"{args.series}: added {res['added']}, dupes {res['dupes']}, dropped "
               f"{res['dropped']} (outside RTH, non-session day or bad price)")
         return 0
