@@ -47,6 +47,7 @@ from spx_trade_desk.discord.settings import (
 )
 from spx_trade_desk.core.env_store import update_env
 from spx_trade_desk.sim import jobs
+from spx_trade_desk.web import lab_routes
 from spx_trade_desk.sim import parallel
 
 # ---------------------------------------------------------------------------
@@ -599,6 +600,7 @@ async def api_sim_pricing_rebuild():
 # ---------------------------------------------------------------------------
 # Static files (must be after routes)
 # ---------------------------------------------------------------------------
+app.include_router(lab_routes.make_router(lambda: state, lambda: ib))
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
