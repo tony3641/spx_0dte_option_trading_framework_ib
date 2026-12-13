@@ -16,7 +16,7 @@ from your local `config/strategies.json` at experiment time.
 | `credit.min` / `.max` | see config | collected-credit band on the spread mid | Higher min = demands richer fills = fewer, better-priced entries; higher max is usually inert (mids rarely exceed it) | Credit is the entry fill: the tick-floored mid by default (`entry_fill="mid"`, less `entry_concession` ticks), or the conservative natural with `entry_fill="natural"` — a min above what the pricing tables offer yields `never` |
 | `entry_window.start` / `.end` | see config | bar-index window when entry scanning is active | Earlier start catches morning vol (richer credit, more trend risk); later end = less afternoon time-in-trade; shrinking the window trades opportunity for focus | Quantized to bars (5m → 5-min resolution; 10:45→bar 15). Off-RTH values clamp silently |
 | `volatility.vix_enabled` | see config | VIX-regime gate: `VIX_t = vix0 * sigma/sigma0`, bucket-tested per bar | Requiring calm (below ~15) skips stressed bars; requiring stress (above) trades only scared tape | Set `vix_enabled`, `vix_op` (`above`/`below`/`range`), `vix_value` TOGETHER; the VIX here is model-implied, not the real index |
-| `exit.stop_multiplier` | see config | stop when spread mark ≥ credit × mult; the debit is the mark that tripped it (never below the trigger, so a jump fills at the jumped mark) + the calibrated slippage, capped at the width | Smaller mult = tighter stop = smaller losers, more whipsaw stops; larger/`inf`-like = ride to expiry | The stop level scales with entry credit, so richer fills tolerate wider stops. Slippage is `stop_slippage` (default `"calibrated"` ticks; `null` = the legacy fixed `stop_extra` dollars). Replay on model-priced days detects stops late: never tune this knob on that alone |
+| `exit.stop_multiplier` | see config | stop when spread mark ≥ credit × mult; the debit is the mark that tripped it (never below the trigger, so a jump fills at the jumped mark) + the stop slippage, capped at the width | Smaller mult = tighter stop = smaller losers, more whipsaw stops; larger/`inf`-like = ride to expiry | The stop level scales with entry credit, so richer fills tolerate wider stops. Slippage is `stop_slippage`: the default `"auto"` is the calibrated median ticks on replay and the fixed `stop_extra` dollars on the MC (the calibrated median is measured against the replay model's mid, so it is mostly that model's stop error); `"calibrated"` or ticks opt the MC in, `null` = `stop_extra` everywhere. Replay on model-priced days detects stops late: never tune this knob on that alone |
 | `take_profit.pct` | see config | TP when mark ≤ credit × pct (mode forced to `pct_credit`) | Adding e.g. 0.5 banks half-credit winners early, converts some `expired` into `take_profit`, cuts tail time | Other TP modes are NOT simulated — only this pct form; `null` removes the TP |
 | `budget` | see config | qty = floor(budget / (width × 100)) | Lower budget = fewer contracts = smaller absolute PnL AND smaller ruin numbers (per-trade PnL scales with qty) | Sizing changes shift ALL PnL metrics; compare risk RELATIVELY (win_rate, ruin_prob) when budget moves |
 
@@ -39,12 +39,14 @@ Two classes, and the difference matters for reading results:
   cap). Use ONLY as whole-new-baseline comparisons in the robustness gate.
 - **Pricing dials** (same paths, different option marks): `flat_iv`,
   `skew_beta`, `budget_beta`, `pricing_tier`, and
-  fill knobs `stop_extra` / `tick_size` / `ladder_range_pct` (`stop_extra` only
-  acts when `stop_slippage` is `null` or no fill calibration exists). CRN-safe
+  fill knobs `stop_extra` / `stop_slippage` / `tick_size` / `ladder_range_pct`
+  (`stop_extra` is the MC's stop slippage under the default `stop_slippage`
+  `"auto"`; on replay it acts only when `stop_slippage` is `null` or no fill
+  calibration exists). CRN-safe
   across variants, but keep them neutral while tuning strategy knobs — they
   answer model questions, not strategy questions. Results tuned under the
   pre-z-model pricer (SVI smile), or before the realism defaults, are not
-  comparable; re-run them. A replay spec accepts only the three fill knobs.
+  comparable; re-run them. A replay spec accepts only the four fill knobs.
 
 ## Cost planning
 

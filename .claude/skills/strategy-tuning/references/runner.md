@@ -60,8 +60,16 @@ python -m spx_trade_desk.sim.tune --strategy MyStrategy --spec docs/experiments/
 Replay spec (real days of the history store; see SKILL.md "Replay vs Monte
 Carlo"): `"dataset": {"source": "replay", "from": "YYYY-MM-DD", "to":
 "YYYY-MM-DD"}`, both optional (default: the store's first / last day), ISO
-dates with `from` <= `to`. No other dataset key, no `run` block, and only `stop_extra` / `tick_size` / `ladder_range_pct` in `stress`.
+dates with `from` <= `to`. No other dataset key, no `run` block, and only `stop_extra` / `stop_slippage` / `tick_size` / `ladder_range_pct` in `stress`.
 `--seed`, `--seeds` and `--n-paths` are refused; `--smoke` has no effect.
+Also refused, before any compute (exit code 2): `--bar-size` and `--spot0`
+(a replay runs the real 1-minute days from their real open), and a spec
+whose variant sets a `volatility.*` knob, or whose strategy has an enabled
+VIX gate, when any day in the window has no 1-minute VIX in the store
+(replay would run it with the gate off). The runner prints each distinct
+replay warning and caveat once. A replay tune runs the parent strategy
+without its children; `python -m spx_trade_desk.sim.replay run` includes
+them as a family.
 
 ## Outputs
 

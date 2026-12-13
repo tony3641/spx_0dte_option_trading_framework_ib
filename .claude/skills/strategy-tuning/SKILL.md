@@ -100,6 +100,17 @@ of simulated paths. Use both, for different questions:
   consistency replaces the multi-seed gate: a win carried by one year is not
   robust. Schedule fields (`run_days`, `run_on_fomc`, `run_on_nfp`,
   `short_day_enabled`) DO act in replay.
+- **Replay refusals and notes**: a replay spec is refused before any compute
+  when a variant sets a `volatility.*` knob, or the strategy has an enabled
+  VIX gate, and any day in the window lacks 1-minute VIX (the store has none
+  today). Replay runs such a day with the VIX gate off, so those variants
+  would be copies of the baseline: tune VIX gates on the MC. `--bar-size` and
+  `--spot0` are refused too. Each distinct replay warning and caveat is
+  printed once on the console; read them before the numbers.
+- **Families**: a replay tune runs the named (parent) strategy alone, without
+  its children, while `python -m spx_trade_desk.sim.replay run` replays the
+  parent with its children as a family. Compare a tune's baseline with the
+  parent's own row in `days_by_strategy.csv`, not with the family total.
 - **Monte Carlo**: tails and ruin under stressed paths the history does not
   contain. Keep it for the robustness gate and the stress dials.
 - **Replay's known bias**: on model-priced days stops are under-detected and
@@ -109,9 +120,10 @@ of simulated paths. Use both, for different questions:
   bias (the replay meta's `source_days` tells you how many there are).
 
 **Comparability.** Results from before the realism defaults (calibrated
-commissions and stop slippage, stops filled at the mark, the in-bar low
-check, mid entries) are not comparable with later runs, MC or replay: re-run
-the baseline before reusing an old experiment.
+commissions, stops filled at the mark, the in-bar low check, mid entries;
+calibrated stop slippage on replay only, `stop_extra` on the MC unless
+`stress.stop_slippage` opts in) are not comparable with later runs, MC or
+replay: re-run the baseline before reusing an old experiment.
 
 ## Reading order
 

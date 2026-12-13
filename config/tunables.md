@@ -31,7 +31,8 @@ Source: spx_trade_desk/core/config.py
 - RECORD_CHAINS = true (false stops both the dashboard recorder and the standalone capture; gear menu → Data recording)
 - RECORD_CONNECTION = "dashboard" (`dashboard`: record from the dashboard's own login; `separate`: a second, data-only login, for when error 10197 blocks the dashboard login's data; an unknown value falls back to `dashboard`)
 - RECORD_IB_HOST = "127.0.0.1", RECORD_IB_PORT = IB_PORT (the `separate` login; the standalone capture and `sim.history refresh` use the same endpoint)
-- RECORD_IB_CLIENT_ID = 98 (in-process recorder in `separate` mode, and `sim.history refresh`); CAPTURE_CLIENT_ID = 97 stays the standalone capture's
+- RECORD_IB_CLIENT_ID = 98 (in-process recorder in `separate` mode, and `sim.history refresh`; 0..2^31-1; refused when it equals IB_CLIENT_ID or CAPTURE_CLIENT_ID on the dashboard's host and port, and a colliding `.env` value keeps the separate-login capture from starting); CAPTURE_CLIENT_ID = 97 stays the standalone capture's
+- RECORD_IB_HOST may not contain spaces or control characters
 - HISTORY_DIR = data/history (resources.py, env var only: the replay history store and `fill_calibration.json`; gitignored)
 
 ## 2) Backend hardcoded tunables (not env-wired today)
@@ -220,7 +221,7 @@ Source: spx_trade_desk/core/config.py
 - CAPTURE_START_ET = 09:20 (the daily Windows task, weekdays, converted to local time when the task is created); TASK_NAME = "SPX chain capture"
 - DARK_AFTER = 5 minutes (status turns dark when the session is open, recording is on and nothing was recorded for longer)
 - SCHTASKS_TIMEOUT_S = 15
-- after-close step: once per day across processes (marker `.after-close-YYYYMMDD` in the chain library), after history_fetch.SETTLED_AFTER_CLOSE
+- after-close step: once per day across processes (marker `.after-close-YYYYMMDD` in the chain library), after history_fetch.SETTLED_AFTER_CLOSE; a recorder whose IB client is not connected then does not claim it; in `dashboard` mode only the scheduled standalone capture runs it
 
 ### spx_trade_desk/sim/history.py, history_fetch.py (replay history store)
 - MAX_MISSING_FRAC = 0.05 (a day missing more SPX bars than this is excluded; a day without VIX1D is excluded too)
@@ -230,6 +231,8 @@ Source: spx_trade_desk/core/config.py
 - history_fetch.REQUEST_GAP_S = 2.0; MONTH_TIMEOUT_S = 120; DAY_TIMEOUT_S = 30
 - history_fetch.STOP_CODES = (162, 10197) (stop the refresh, keep what was written, never retried in a loop)
 - history_fetch.SETTLED_AFTER_CLOSE = 15 minutes
+- history_fetch.CATCH_UP_SESSIONS = 20 (the after-close refresh starts this many sessions back, never before the store's first SPX day, so a missed session heals)
+- a session with no SPX bars between the store's first and last day is listed by `coverage` and excluded by replay as "spx bars 0/N", with a warning
 
 ### spx_trade_desk/sim/fillcal.py, historical_source.py (fill calibration, replay prices)
 - fillcal.VERSION = 3 (an older calibration file is ignored with a warning: rebuild it)
@@ -248,13 +251,13 @@ Source: spx_trade_desk/core/config.py
 
 ### spx_trade_desk/sim/config.py: realism fields (Monte Carlo and replay)
 - commission_per_contract = None ($ per contract per leg each way; None = the calibrated open / close medians, else 0 with a warning)
-- stop_slippage = "calibrated" (ticks; None = the legacy stop_extra dollars; no calibration = stop_extra with a warning)
+- stop_slippage = "auto" ("calibrated" on a replay, stop_extra on the Monte Carlo: the calibrated median is measured against the replay model's mid; "calibrated" or ticks opt the Monte Carlo in; None = the legacy stop_extra dollars; "calibrated" without a calibration = stop_extra with a warning)
 - stop_fill = "mark" (max(trigger, mark) + slippage; "trigger" = trigger + slippage); the stop debit is capped at the width
 - stop_check = "extreme" (also the mark at the bar's SPX low; replay only, Monte Carlo paths have no lows; "close")
 - entry_fill = "mid" (tick-floored mid less entry_concession ticks; "natural"); entry_concession = 0
 - price_source = "auto" (replay only: "auto" | "model" | "recorded")
 - legacy values reproducing the pre-realism results: 0.0, "trigger", None, "close", "natural"
-- sim.tune with source "replay": only stop_extra, tick_size and ladder_range_pct apply as stress keys
+- sim.tune with source "replay": only stop_extra, stop_slippage, tick_size and ladder_range_pct apply as stress keys
 
 ## 3) Frontend hardcoded tunables (static/js)
 
