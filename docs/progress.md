@@ -2,6 +2,10 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 12, 2026 - Shared rule editor
+
+- **What changed:** the strategy edit form moved out of `static/js/strategy-ui.js` into `static/js/rule-editor.js` as the global `RuleEditor` (`mount(container, strategy, {onChange, nameLocked}) -> {getStrategy, setStrategy, validate, destroy}`), so the Strategy Lab can edit draft rules with the same form. Pure refactor: the Strategies tab behaves as before and keeps its element ids. `rule-editor.js` loads before `strategy-ui.js`; tests in `tests/e2e/test_rule_editor_playwright.py`.
+
 ## Session: December 12, 2026 - Replay real days (piece 1)
 
 - **What changed:** strategies can now be replayed minute by minute through real days, on the Monte Carlo's engine with one path per day (README "Replay real days").
