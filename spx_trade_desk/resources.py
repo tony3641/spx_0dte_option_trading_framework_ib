@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CONFIG_DIR = REPO_ROOT / "config"
+LAB_DRAFTS_PATH = CONFIG_DIR / "lab_drafts.json"
 STATIC_DIR = REPO_ROOT / "static"
 DOCS_DIR = REPO_ROOT / "docs"
 EXPERIMENTS_DIR = DOCS_DIR / "experiments"
