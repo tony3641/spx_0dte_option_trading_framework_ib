@@ -36,6 +36,7 @@ from spx_trade_desk.core.loop import run as run_loop
 from spx_trade_desk.market.hours import nyse_sessions
 from spx_trade_desk.sim import history
 from spx_trade_desk.sim.clock import session_close_time
+from spx_trade_desk.sim.history_lock import HistoryLocked, history_lock
 
 logger = logging.getLogger(__name__)
 
@@ -217,6 +218,8 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
     Returns ``{"SPX": n_days_added, "VIX1D": n, "VIX": n}``, plus ``"missing"``
     (``{series: [iso days]}``) when sessions are still absent, and ``"error"`` when IB refused
     the data (162 / 10197): the refresh stopped there and later series have no key.
+    Holds the history-store lock for the whole run, so a concurrent writer gets
+    ``HistoryLocked`` instead of interleaving year-file merges.
     """
     root = history._root(root)
     since = since or _default_since(root)
@@ -224,25 +227,26 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
     result: dict = {}
     if until is None or since > until:
         return {s: 0 for s in history.SERIES}
-    spacer = _Spacer()
-    still: dict = {}
-    for series in history.SERIES:
-        before = set(history.series_days(series, since, until, root))
-        try:
-            await _fill_series(ib, series, missing_days(before, since, until), root, spacer)
-        except HistoryAccessError as e:
-            result[series] = len(set(history.series_days(series, since, until, root)) - before)
-            result["error"] = (f"{e}: refresh stopped (another session may hold the "
-                               f"market-data entitlement); rerun it later")
-            break
-        after = set(history.series_days(series, since, until, root))
-        result[series] = len(after - before)
-        left = missing_days(after, since, until)
-        if left:
-            still[series] = [d.isoformat() for d in left]
-    if still:
-        result["missing"] = still
-    return result
+    with history_lock(root, owner=f"refresh {since}..{until}"):
+        spacer = _Spacer()
+        still: dict = {}
+        for series in history.SERIES:
+            before = set(history.series_days(series, since, until, root))
+            try:
+                await _fill_series(ib, series, missing_days(before, since, until), root, spacer)
+            except HistoryAccessError as e:
+                result[series] = len(set(history.series_days(series, since, until, root)) - before)
+                result["error"] = (f"{e}: refresh stopped (another session may hold the "
+                                   f"market-data entitlement); rerun it later")
+                break
+            after = set(history.series_days(series, since, until, root))
+            result[series] = len(after - before)
+            left = missing_days(after, since, until)
+            if left:
+                still[series] = [d.isoformat() for d in left]
+        if still:
+            result["missing"] = still
+        return result
 
 
 # ---------------------------------------------------------------- CLI
@@ -270,6 +274,9 @@ def cli_refresh(since: Optional[date], until: Optional[date], root=None) -> int:
 
     try:
         res = run_loop(run())
+    except HistoryLocked as e:
+        print(f"refresh not started: {e}", file=sys.stderr)
+        return 1
     except (ConnectionError, ValueError) as e:
         print(f"refresh failed: {e}", file=sys.stderr)
         return 1

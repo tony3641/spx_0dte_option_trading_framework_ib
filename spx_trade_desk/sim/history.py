@@ -25,6 +25,7 @@ from spx_trade_desk.market.hours import (is_fomc_day, is_nfp_day, is_short_tradi
                                          nyse_calendar_range, nyse_sessions)
 from spx_trade_desk.resources import HISTORY_DIR
 from spx_trade_desk.sim.clock import session_close_time
+from spx_trade_desk.sim.history_lock import history_lock
 
 SERIES = ("SPX", "VIX1D", "VIX")
 COLUMNS = ["ts", "open", "high", "low", "close"]
@@ -203,11 +204,15 @@ def import_frame(df: pd.DataFrame, series: str, root=None, label: str = "open",
     stored row (counted in ``dupes``), unless ``overwrite`` is True: then the incoming row
     replaces it (counted in ``replaced``).
 
-    Returns ``{"added": n, "dupes": n, "dropped": n, "replaced": n}``.
+    Returns ``{"added": n, "dupes": n, "dropped": n, "replaced": n}``. Raises
+    ``spx_trade_desk.sim.history_lock.HistoryLocked`` when another process is writing the
+    store.
     """
     _check_series(series)
     _check_label(label)
-    return _merge(_normalize(df, "frame"), series, root, label, overwrite)
+    frame = _normalize(df, "frame")
+    with history_lock(root, owner=f"import {series}"):
+        return _merge(frame, series, root, label, overwrite)
 
 
 def _check_label(label: str) -> None:

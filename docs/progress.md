@@ -2,6 +2,11 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 12, 2026 - History store lock
+
+- **What changed:** writes to the gitignored history store now serialize across processes through an advisory lock (`sim/history_lock.py`). `<store>/.history.lock` is created with `O_EXCL` and holds `{pid, owner, ts}` (plus the host and an ownership token); it is re-entrant within one thread (so `history_fetch.refresh` can call `history.import_frame`), is taken over when older than `stale_after_s` (2 h) with a remove/recreate that retries one lost race and never deletes a fresh lock (a corrupt file counts as fresh until its mtime is old), and is removed on exit including on exceptions. `history.import_frame` and `history_fetch.refresh` take it; the CLI `refresh` reports contention instead of a traceback. The capture's after-close step takes the lock before claiming the day: if another process is writing the store it logs that and leaves `.after-close-YYYYMMDD` unclaimed so a later start retries, while a refresh that fails or that IB refuses still claims and still rebuilds the pricing library.
+- **Tests:** `tests/test_history_lock.py` (fresh lock refused, stale takeover, corrupt-lock mtime rule, no deletion of a lock that became fresh, one retry on a lost race, re-entrancy, release on exceptions, the default root follows `history.HISTORY_DIR`, `import_frame` and `refresh` refuse a locked store, and the after-close marker left unclaimed).
+
 ## Session: December 12, 2026 - Strategies tab is the live desk
 
 - **What changed:** the Strategies tab no longer edits rules. It keeps the list, Arm, Disarm, Del, kill switch, scanner and Place, and shows a read-only rules summary (`RuleEditor.summaryHtml`, same renderer as the Lab rules column) with an **Edit in Lab** button (with "?" tooltip) that calls `StrategyLab.editCopyOf` (a disarmed draft copy; the live strategy is untouched). Removed: the embedded editor mount, the "+ New Strategy" button, Save, Validate, the validation modal and its CSS, and the `_ruleEditor` instance (no RuleEditor lives outside the Lab now). Server `strategy_save` / `strategy_delete` / arm / disarm handlers are unchanged. Delete on the live desk still has no confirmation (it never had one).
