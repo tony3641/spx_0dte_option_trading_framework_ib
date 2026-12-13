@@ -452,3 +452,59 @@ def test_no_order_api_in_capture_path():
     pattern = re.compile(r"placeOrder|cancelOrder|\bplace_\w+|cancel_order|reqGlobalCancel")
     for mod in (cap, rs, rec_mod, history_fetch, history):
         assert not pattern.search(Path(mod.__file__).read_text(encoding="utf-8")), mod.__name__
+
+
+# ---- final review: input bounds and client-id collisions ------------------------------
+
+@pytest.mark.parametrize("host", ["10.0.0.1\nRECORD_CHAINS=false", "10.0.0.1\r", "a b",
+                                  "h\x00st", "h\x7fst", "\tlocalhost"])
+def test_validate_rejects_whitespace_and_control_characters_in_host(host):
+    with pytest.raises(ValueError, match="host"):
+        rs.RecordSettings(connection="separate", host=host, port=4102, client_id=321).validate()
+
+
+@pytest.mark.parametrize("client_id", [2 ** 31, 10 ** 12])
+def test_validate_bounds_client_id_to_32_bits(client_id):
+    with pytest.raises(ValueError, match="client id"):
+        rs.RecordSettings(client_id=client_id).validate()
+    rs.RecordSettings(client_id=2 ** 31 - 1, connection="separate", host="10.9.9.9").validate()
+
+
+@pytest.fixture
+def dashboard_ids(monkeypatch):
+    from spx_trade_desk.core import config
+    monkeypatch.setattr(config, "IB_HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "IB_PORT", 7497)
+    monkeypatch.setattr(config, "IB_CLIENT_ID", 1)
+    monkeypatch.setattr(config, "CAPTURE_CLIENT_ID", 97)
+
+
+@pytest.mark.parametrize("connection,host,port,client_id", [
+    ("separate", "127.0.0.1", 7497, 1), ("separate", "localhost", 7497, 97),
+    ("dashboard", "10.0.0.5", 4002, 1), ("dashboard", "10.0.0.5", 4002, 97)])
+def test_validate_rejects_a_client_id_the_dashboard_endpoint_already_uses(
+        dashboard_ids, connection, host, port, client_id):
+    s = rs.RecordSettings(connection=connection, host=host, port=port, client_id=client_id)
+    with pytest.raises(ValueError, match="client id"):
+        s.validate()
+
+
+@pytest.mark.parametrize("connection,host,port,client_id", [
+    ("separate", "127.0.0.1", 7497, 98), ("separate", "127.0.0.1", 4002, 1),
+    ("separate", "10.0.0.5", 7497, 97), ("dashboard", "10.0.0.5", 4002, 98)])
+def test_validate_accepts_ids_that_cannot_collide(dashboard_ids, connection, host, port,
+                                                   client_id):
+    rs.RecordSettings(connection=connection, host=host, port=port, client_id=client_id).validate()
+
+
+@pytest.mark.asyncio
+async def test_in_process_capture_does_not_start_on_a_colliding_client_id(tmp_path, caplog,
+                                                                           dashboard_ids):
+    async def run_day(**kw):
+        raise AssertionError("must not connect with the dashboard's client id")
+    m = cap.InProcessCapture(tmp_path, run_day=run_day)
+    with caplog.at_level("ERROR"):
+        await m.restart(rs.RecordSettings(connection="separate", host="127.0.0.1", port=7497,
+                                          client_id=1))
+    assert not m.running
+    assert "client id" in caplog.text

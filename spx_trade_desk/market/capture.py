@@ -182,10 +182,12 @@ def claim_after_close(day: date, root=None) -> bool:
 
 async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) -> bool:
     """Best effort, after ``day``'s close, run once per day across processes: once its bars
-    are settled, claim the step (``claim_after_close``), refresh the history store up to ``day``
-    on this connection (also refilling the sessions an earlier step missed, up to
-    ``history_fetch.CATCH_UP_SESSIONS`` back), then rebuild the pricing library. A refresh that fails or that IB
-    refuses is logged and never stops the rebuild. Returns whether this process ran it."""
+    are settled, claim the step (``claim_after_close``), refresh the history store up to
+    ``day`` on this connection (also refilling the sessions an earlier step missed, up to
+    ``history_fetch.CATCH_UP_SESSIONS`` back), then rebuild the pricing library. A refresh
+    that fails or that IB refuses is logged and never stops the rebuild. A client that is not
+    connected once the bars settle does not claim the step. Returns whether this process
+    ran it."""
     try:
         from spx_trade_desk.sim import history_fetch      # sim stays off the capture path
         settle = history_fetch.SETTLED_AFTER_CLOSE
@@ -196,6 +198,12 @@ async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) 
     wait = settled.timestamp() - clock().timestamp()
     if wait > 0:
         await sleep(wait)
+    if not getattr(ib, "connected", True):
+        # a dead socket would only fail the refresh, and the claim is never released: leave
+        # the day to a recorder that is connected (or to this one after a reconnect)
+        logger.warning(f"Not connected after the close of {day}; leaving the after-close "
+                       f"step to another recorder")
+        return False
     if not claim_after_close(day, root):
         logger.info(f"The after-close step for {day} is claimed by another recorder; skipping it")
         return False
@@ -350,6 +358,11 @@ class InProcessCapture:
     async def restart(self, settings) -> None:
         await self.stop()
         if settings.enabled and settings.connection == "separate":
+            clash = settings.client_id_clash()
+            if clash is not None:      # a .env edited by hand: the endpoint rejects it
+                logger.error(f"Chain capture on the data login not started: {clash} "
+                             f"(RECORD_IB_CLIENT_ID)")
+                return
             host, port = settings.endpoint(IB_HOST, IB_PORT)
             self._task = asyncio.create_task(self._loop(host, port, int(settings.client_id)))
             logger.info(f"Chain capture on the data login {host}:{port} "

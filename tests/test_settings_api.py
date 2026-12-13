@@ -457,3 +457,23 @@ def test_get_recording_schedule(monkeypatch, rec_env):
         returncode=0, stdout='"\\SPX chain capture","10/6/2026 6:20:00 AM","Ready"\n', stderr=""))
     assert _run(server.get_recording_schedule(_req())) == {
         "exists": True, "next_run": "10/6/2026 6:20:00 AM"}
+
+
+@pytest.mark.parametrize("bad", [dict(host="10.1.2.3\nRECORD_CHAINS=false"),
+                                 dict(client_id=2 ** 31)])
+def test_post_recording_rejects_injection_and_out_of_range_ids(rec_env, bad):
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_settings(_rec_body(**bad), _req()))
+    assert ei.value.status_code == 400
+    assert rec_env.capture.restarts == [] and not rec_env.path.exists()
+
+
+@pytest.mark.parametrize("which", ["IB_CLIENT_ID", "CAPTURE_CLIENT_ID"])
+def test_post_recording_rejects_the_dashboard_endpoints_client_ids(rec_env, monkeypatch, which):
+    from spx_trade_desk.core import config
+    body = _rec_body(host=config.IB_HOST, port=config.IB_PORT,
+                     client_id=getattr(config, which))
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_settings(body, _req()))
+    assert ei.value.status_code == 400 and "client id" in ei.value.detail
+    assert rec_env.capture.restarts == [] and not rec_env.path.exists()

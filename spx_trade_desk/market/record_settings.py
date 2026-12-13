@@ -39,7 +39,15 @@ CAPTURE_MODULE = "spx_trade_desk.market.capture"
 SCHTASKS_TIMEOUT_S = 15
 DARK_AFTER = timedelta(minutes=5)
 SCHEDULE_ACTIONS = ("create", "delete")
+MAX_CLIENT_ID = 2 ** 31 - 1                 # IB client ids are 32-bit signed ints
+_LOOPBACK = ("localhost", "127.0.0.1", "::1")
 _WEEKDAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+
+
+def _host_key(host: str) -> str:
+    """A host for endpoint comparison: case-folded, every loopback spelling the same."""
+    h = str(host).strip().lower()
+    return "loopback" if h in _LOOPBACK else h
 
 
 @dataclass
@@ -61,12 +69,38 @@ class RecordSettings:
         """Raise ValueError naming the first bad field."""
         if self.connection not in config.RECORD_CONNECTIONS:
             raise ValueError(f"connection must be one of {', '.join(config.RECORD_CONNECTIONS)}")
-        if not str(self.host).strip():
+        host = str(self.host)
+        if not host.strip():
             raise ValueError("host must not be empty")
+        if any(ch.isspace() or not ch.isprintable() for ch in host):
+            # a newline would write a second key into .env
+            raise ValueError("host must not contain spaces or control characters")
         if not 1 <= int(self.port) <= 65535:
             raise ValueError("port must be between 1 and 65535")
-        if int(self.client_id) < 0:
-            raise ValueError("client id must be >= 0")
+        if not 0 <= int(self.client_id) <= MAX_CLIENT_ID:
+            raise ValueError(f"client id must be between 0 and {MAX_CLIENT_ID}")
+        clash = self.client_id_clash()
+        if clash is not None:
+            raise ValueError(clash)
+
+    def client_id_clash(self) -> Optional[str]:
+        """Why this client id would collide with the dashboard's own login, or None.
+
+        On the dashboard's endpoint (always in ``dashboard`` mode, where ``sim.history
+        refresh`` uses this id; in ``separate`` mode when it points at the same host and port),
+        ``IB_CLIENT_ID`` is the dashboard's and ``CAPTURE_CLIENT_ID`` the standalone capture's.
+        TWS gives an id to the first connection only, so the capture could take the
+        dashboard's id before its boot, and the dashboard boot does not retry."""
+        host, port = self.endpoint(config.IB_HOST, config.IB_PORT)
+        if (_host_key(host), int(port)) != (_host_key(config.IB_HOST), int(config.IB_PORT)):
+            return None
+        taken = {int(config.IB_CLIENT_ID): "IB_CLIENT_ID (the dashboard)",
+                 int(config.CAPTURE_CLIENT_ID): "CAPTURE_CLIENT_ID (the standalone capture)"}
+        owner = taken.get(int(self.client_id))
+        if owner is None:
+            return None
+        return (f"client id {int(self.client_id)} is {owner} on the dashboard's endpoint "
+                f"{config.IB_HOST}:{config.IB_PORT}; pick another")
 
     def to_dict(self) -> dict:
         return asdict(self)

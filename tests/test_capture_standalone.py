@@ -689,3 +689,18 @@ async def test_after_close_only_connects_and_runs_just_the_step(tmp_path, monkey
         mono=clock.mono, sleep=clock.sleep)
     assert out is None and len(connect.calls) == 1 and ib.disconnects == 1
     assert roots == [rec.root]
+
+
+# ---- final review: a dead socket never owns the day's after-close step -----------------
+
+@pytest.mark.asyncio
+async def test_a_disconnected_client_does_not_claim_the_after_close_step(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    steps = _counting_steps(monkeypatch)
+    now = lambda: datetime(2026, 10, 5, 16, 20, tzinfo=ET)
+    dead = SimpleNamespace(connected=False)
+    assert await cap.after_close(dead, now().date(), clock=now, root=tmp_path) is False
+    assert steps == [] and not (tmp_path / ".after-close-20261005").exists()
+    live = SimpleNamespace(connected=True)                  # another recorder still can
+    assert await cap.after_close(live, now().date(), clock=now, root=tmp_path) is True
+    assert steps == ["refresh", "rebuild"]
