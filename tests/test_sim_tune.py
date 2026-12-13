@@ -316,3 +316,104 @@ def test_replay_dataset_keys_validated():
     with pytest.raises(ValueError, match="replay"):        # from/to need the replay source
         tune.validate_spec(_spec(dataset={"source": "csv", "csv_path": FIXTURE,
                                           "from": "2027-11-15"}))
+
+
+# ---------------------------------------------------------------- final review fixes
+
+def test_stop_slippage_is_a_stress_key_for_monte_carlo_and_replay():
+    """The Monte Carlo opts in to the calibrated stop slippage (or ticks) only explicitly."""
+    spec = tune.validate_spec(_spec(stress={"stop_slippage": "calibrated"}))
+    assert tune._build_cfg(spec, seed=42).stop_slippage == "calibrated"
+    assert tune._build_cfg(tune.validate_spec(_spec()), seed=42).stop_slippage == "auto"
+    replay_spec = tune.validate_spec({**_replay_spec(), "stress": {"stop_slippage": 2}})
+    assert tune._replay_cfg(replay_spec, "MyStrategy").stop_slippage == 2
+
+
+def _write_vix(root, days=REPLAY_DAYS) -> None:
+    import pandas as pd
+    frames = []
+    for d in days:
+        ts = pd.date_range(f"{d} 09:31", f"{d} 16:00", freq="1min").strftime("%Y-%m-%d %H:%M:%S")
+        frames.append(pd.DataFrame({"ts": ts, "open": 16.0, "high": 16.0, "low": 16.0,
+                                    "close": 16.0}))
+    pd.concat(frames).to_csv(root / "VIX_1m_2027.csv", index=False)
+
+
+def test_replay_echoes_each_distinct_warning_and_caveat_once(tmp_path):
+    root = tmp_path / "history"
+    _write_history(root)
+    lines = []
+    results = tune.run_experiment(_replay_spec(), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": _replay_strategy()},
+                                  log=lines.append, history_root=root,
+                                  library_root=tmp_path / "no_library")
+    metas = [p["replay_meta"] for p in results["variants"]]
+    notes = {w for m in metas for w in m["warnings"]} | {c for m in metas for c in m["caveats"]}
+    assert any("no fill calibration" in n for n in notes)       # the invented store has none
+    assert any(m["caveats"] for m in metas)                      # model-priced days
+    for n in notes:
+        assert sum(n in line for line in lines) == 1, n          # three runs, echoed once
+
+
+def _vix_variant_spec():
+    spec = _replay_spec()
+    spec["variants"] = [{"name": "calm_only", "knobs": {"volatility.vix_enabled": True,
+                                                        "volatility.vix_op": "below",
+                                                        "volatility.vix_value": 20.0}}]
+    return spec
+
+
+def test_replay_refuses_vix_knob_variants_without_minute_vix(tmp_path, capsys):
+    root = tmp_path / "history"
+    _write_history(root)                                         # SPX and VIX1D, no VIX
+    with pytest.raises(ValueError, match="1-minute VIX"):
+        tune.run_experiment(_vix_variant_spec(), str(tmp_path / "out"),
+                            strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                            history_root=root, library_root=tmp_path / "no_library")
+    assert not os.path.exists(tmp_path / "out")                  # refused before any compute
+
+
+def test_replay_refuses_a_vix_gated_strategy_without_minute_vix(tmp_path):
+    root = tmp_path / "history"
+    _write_history(root)
+    gated = _replay_strategy()
+    gated.conditions.append(type(gated.conditions[0])(
+        kind="volatility", enabled=True,
+        params={"vix_enabled": True, "vix_op": "below", "vix_value": 20.0}))
+    with pytest.raises(ValueError, match="1-minute VIX"):
+        tune.run_experiment(_replay_spec(), str(tmp_path / "out"),
+                            strategies={"MyStrategy": gated}, log=_QUIET,
+                            history_root=root, library_root=tmp_path / "no_library")
+    assert not os.path.exists(tmp_path / "out")
+    _write_vix(root)                                             # every day has 1-minute VIX
+    res = tune.run_experiment(_vix_variant_spec(), str(tmp_path / "out"),
+                              strategies={"MyStrategy": gated}, log=_QUIET,
+                              history_root=root, library_root=tmp_path / "no_library")
+    assert all(p["replay_meta"]["vix_gate_unavailable_days"] == 0 for p in res["variants"])
+
+
+def test_replay_vix_refusal_is_exit_code_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("spx_trade_desk.strategy.store.load_strategies",
+                        lambda path=None: {"MyStrategy": _replay_strategy()})
+    root = tmp_path / "history"
+    _write_history(root)
+    monkeypatch.setattr("spx_trade_desk.sim.history.HISTORY_DIR", root)
+    spec_path = tmp_path / "variants.json"
+    spec_path.write_text(json.dumps(_vix_variant_spec()), encoding="utf-8")
+    assert tune.main(["--spec", str(spec_path), "--out", str(tmp_path / "cli")]) == 2
+    assert "1-minute VIX" in capsys.readouterr().err
+    assert not os.path.exists(tmp_path / "cli")
+
+
+@pytest.mark.parametrize("flag", [["--bar-size", "5m"], ["--spot0", "4000"]])
+def test_replay_refuses_bar_size_and_spot0_cli_overrides(tmp_path, monkeypatch, capsys, flag):
+    monkeypatch.setattr("spx_trade_desk.strategy.store.load_strategies",
+                        lambda path=None: {"MyStrategy": _replay_strategy()})
+    root = tmp_path / "history"
+    _write_history(root)
+    monkeypatch.setattr("spx_trade_desk.sim.history.HISTORY_DIR", root)
+    spec_path = tmp_path / "variants.json"
+    spec_path.write_text(json.dumps(_replay_spec()), encoding="utf-8")
+    assert tune.main(["--spec", str(spec_path), "--out", str(tmp_path / "cli")] + flag) == 2
+    assert flag[0] in capsys.readouterr().err                     # names the flag, not a key
+    assert not os.path.exists(tmp_path / "cli")

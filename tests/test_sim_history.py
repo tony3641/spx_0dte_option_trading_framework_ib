@@ -353,3 +353,21 @@ def test_load_day_off_grid_stamp_raises_value_error(tmp_path):
 
     with pytest.raises(ValueError, match="2026-03-23"):
         history.load_day(day, root=root)
+
+
+# ---- final review: a session missing from the store is reported, not invisible ---------
+
+def test_coverage_lists_a_fully_missing_session(tmp_path):
+    root = tmp_path / "store"
+    days = [date(2026, 7, 1), date(2026, 7, 2), date(2026, 7, 7)]   # Jul 3 is a holiday
+    for d in days:
+        _write_csv(tmp_path / f"spx_{d}.csv", _spx_open_labels(d))
+        _write_csv(tmp_path / f"vix1d_{d}.csv", _vix1d_open_labels(d), base=15.0, step=0.01)
+        history.import_csvs([str(tmp_path / f"spx_{d}.csv")], "SPX", root=root)
+        history.import_csvs([str(tmp_path / f"vix1d_{d}.csv")], "VIX1D", root=root)
+
+    cov = history.coverage(root=root)
+    missing = date(2026, 7, 6)                                       # a Monday session
+    assert cov["excluded"] == {missing: "spx bars 0/390"}
+    assert (cov["days"], cov["usable"], cov["missing"]) == (4, 3, 1)
+    assert history.missing_sessions(date(2026, 7, 1), date(2026, 7, 7), root=root) == [missing]

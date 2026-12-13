@@ -277,6 +277,28 @@ def trading_days(start: date, end: date, root=None) -> list[date]:
     return series_days("SPX", start, end, root)
 
 
+def days_without(series: str, start: date, end: date, root=None) -> list[date]:
+    """Trading days (an SPX row) in ``[start, end]`` without a single row of ``series``."""
+    have = set(series_days(series, start, end, root))
+    return [d for d in trading_days(start, end, root) if d not in have]
+
+
+def missing_sessions(start: date, end: date, root=None) -> list[date]:
+    """NYSE sessions in ``[start, end]`` without a single SPX row in the store. The exchange
+    calendar reaches about a year ahead; days past it are not checked."""
+    have = set(trading_days(start, end, root))
+    return [d for d in nyse_sessions(start, end) if d not in have]
+
+
+def first_day(series: str, root=None) -> Optional[date]:
+    """The earliest day with a row of ``series`` in the store, or None when it has none."""
+    for year in years_present(_check_series(series), root):
+        y = _year(series, year, root)
+        if len(y.ts):
+            return pd.Timestamp(y.ts[0]).date()
+    return None
+
+
 def last_day(series: str, root=None) -> Optional[date]:
     """The latest day with a row of ``series`` in the store, or None when it has none."""
     for year in reversed(years_present(_check_series(series), root)):
@@ -354,17 +376,22 @@ def load_day(day: date, root=None) -> Optional[DayBars]:
 
 
 def coverage(root=None) -> dict:
-    """``{"days": n, "usable": n, "excluded": {date: reason}, "first": d, "last": d}``
-    over every day with an SPX row in the store."""
+    """``{"days": n, "usable": n, "missing": n, "excluded": {date: reason}, "first": d,
+    "last": d}`` over the NYSE sessions from the store's first to its last SPX day. A session
+    with no SPX row at all (a refresh that failed, say) counts as a day, is excluded as
+    ``spx bars 0/N`` and is counted in ``missing``."""
     years = years_present("SPX", root)
     days = trading_days(date(years[0], 1, 1), date(years[-1], 12, 31), root) if years else []
+    missing = missing_sessions(days[0], days[-1], root) if days else []
+    days = sorted(set(days) | set(missing))
     excluded = {}
     for d in days:
         reason = exclusion_reason(d, root)
         if reason is not None:
             excluded[d] = reason
-    return {"days": len(days), "usable": len(days) - len(excluded), "excluded": excluded,
-            "first": days[0] if days else None, "last": days[-1] if days else None}
+    return {"days": len(days), "usable": len(days) - len(excluded), "missing": len(missing),
+            "excluded": excluded, "first": days[0] if days else None,
+            "last": days[-1] if days else None}
 
 
 # ---------------------------------------------------------------- CLI
@@ -372,7 +399,8 @@ def coverage(root=None) -> dict:
 def _print_coverage(cov: dict) -> None:
     print(f"days: {cov['days']}  usable: {cov['usable']}  "
           f"first: {cov['first']}  last: {cov['last']}")
-    print(f"excluded: {len(cov['excluded'])}")
+    print(f"excluded: {len(cov['excluded'])} (sessions with no SPX bars at all: "
+          f"{cov.get('missing', 0)})")
     by_reason: dict[str, int] = {}
     for reason in cov["excluded"].values():
         key = "spx bars" if reason.startswith("spx bars") else reason

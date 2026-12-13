@@ -152,19 +152,26 @@ def _calibrated_commission(value, side: str, warnings: List[str]) -> float:
     return 0.0
 
 
-def resolve_costs(cfg: SimRunConfig) -> Costs:
+def resolve_costs(cfg: SimRunConfig, replay: bool = False) -> Costs:
     """``(commission_open, commission_close, stop_slippage_dollars, warnings)``.
 
     An explicit ``commission_per_contract`` sets both commissions; ``None`` takes the fill
     calibration's separate open and close medians. ``stop_slippage`` is ticks x tick_size,
     ``None`` = the legacy ``stop_extra`` dollars, ``"calibrated"`` = the calibration's median
-    ticks. The calibration file is read only when a field asks for it; a missing calibration
-    falls back to 0 commission / ``stop_extra`` with one warning per field, and so does each
-    calibrated value without a sample (a null or non-finite commission or slippage median).
+    ticks, ``"auto"`` (the default) = ``"calibrated"`` when ``replay`` and ``stop_extra`` on
+    the Monte Carlo: the median is measured against the replay model's mid, so it mostly
+    carries that model's stop-pricing error and does not belong on the z-model pricer unless
+    a run opts in. The calibration file is read only when a field asks for it; a missing
+    calibration falls back to 0 commission / ``stop_extra`` with one warning per field, and so
+    does each calibrated value without a sample (a null or non-finite commission or slippage
+    median).
     """
     warnings: List[str] = []
+    stop_slippage = cfg.stop_slippage
+    if stop_slippage == "auto":
+        stop_slippage = "calibrated" if replay else None
     cal = None
-    if cfg.commission_per_contract is None or cfg.stop_slippage == "calibrated":
+    if cfg.commission_per_contract is None or stop_slippage == "calibrated":
         cal = fillcal.load_calibration(fillcal.FILL_CALIBRATION_PATH)   # read at call time
     if cfg.commission_per_contract is not None:
         c_open = c_close = float(cfg.commission_per_contract)
@@ -174,9 +181,9 @@ def resolve_costs(cfg: SimRunConfig) -> Costs:
     else:
         c_open = c_close = 0.0
         warnings.append("costs: no fill calibration; commission = 0.00 per contract")
-    if cfg.stop_slippage is None:
+    if stop_slippage is None:
         slip = float(cfg.stop_extra)
-    elif cfg.stop_slippage == "calibrated":
+    elif stop_slippage == "calibrated":
         median = None if cal is None else cal.slippage_ticks.get("median")
         if median is not None and math.isfinite(float(median)):
             slip = float(median) * cfg.tick_size
@@ -186,7 +193,7 @@ def resolve_costs(cfg: SimRunConfig) -> Costs:
             warnings.append(f"costs: {why}; stop slippage = stop_extra "
                             f"({cfg.stop_extra:.2f})")
     else:
-        slip = float(cfg.stop_slippage) * cfg.tick_size
+        slip = float(stop_slippage) * cfg.tick_size
     return c_open, c_close, slip, warnings
 
 

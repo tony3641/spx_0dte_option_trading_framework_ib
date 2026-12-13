@@ -28,7 +28,9 @@ Replay (``"dataset": {"source": "replay", "from": "YYYY-MM-DD", "to": "YYYY-MM-D
 optional, default the store's first / last day): ``replay.run_replay`` runs the baseline and
 then every variant on the same days of the store, so the days themselves are the paired
 sample. It is deterministic and has no seed: ``--seed`` / ``--seeds`` and ``--n-paths`` are
-refused. results.csv then holds REPLAY_COLUMNS (one ``y<YYYY>`` net column per year traded by
+refused, and so are ``--bar-size`` / ``--spot0`` and, when a day in the window lacks 1-minute
+VIX, a ``volatility.*`` variant or a VIX-gated strategy (replay would run the gate off). It
+runs the named strategy without its children (``replay run`` replays the family). results.csv then holds REPLAY_COLUMNS (one ``y<YYYY>`` net column per year traded by
 any run), and results.json each run's summary and replay meta.
 """
 import argparse
@@ -70,14 +72,17 @@ _DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days", "fr
 _REPLAY_DATASET_KEYS = ("source", "from", "to")
 # Replay prices from the real day (tables per day by tier "auto"): the path-model and pricer
 # dials have nothing to act on, so a replay spec refuses them rather than ignoring them.
-_REPLAY_STRESS_KEYS = ("stop_extra", "tick_size", "ladder_range_pct")
+_REPLAY_STRESS_KEYS = ("stop_extra", "stop_slippage", "tick_size", "ladder_range_pct")
 _SOURCES = ("csv", "yfinance", "auto", "replay")
 _RUN_KEYS = ("seed", "n_paths", "chunk_size", "equity", "ruin_threshold_pct",
              "bootstrap_seqs", "bootstrap_len")
 # Market/pricing stress dials + fill model, frozen for the whole experiment.
 _STRESS_KEYS = ("nu_override", "gamma_mult", "flat_iv", "atm_iv", "vol_cap_mult",
                 "skew_beta", "budget_beta", "pricing_tier", "stop_extra", "tick_size",
-                "ladder_range_pct")
+                "ladder_range_pct",
+                # "auto" (default): stop_extra on the Monte Carlo, the calibrated median on a
+                # replay; "calibrated" or ticks opt the Monte Carlo in explicitly
+                "stop_slippage")
 
 CSV_COLUMNS = ("variant", "seed", "mean", "median", "std", "win_rate", "cvar5",
                "cvar1", "worst_day", "n", "entered", "never_entered_pct",
@@ -433,6 +438,29 @@ def _replay_window(dataset: dict, history_root) -> tuple:
     return start, end
 
 
+def _check_replay_vix(spec: dict, strategy: Strategy, start: date, end: date,
+                      history_root) -> None:
+    """Refuse, before any compute, a replay whose VIX gate would be silently off: replay
+    skips the gate on a day without 1-minute VIX, so a ``volatility.*`` variant would run
+    as a copy of the baseline and a gated strategy would run ungated."""
+    from spx_trade_desk.sim import history, replay
+    knobbed = [v["name"] for v in spec["variants"]
+               if any(k.startswith("volatility.") for k in (v.get("knobs") or {}))]
+    gated = replay.has_vix_gate(strategy)
+    if not knobbed and not gated:
+        return
+    missing = history.days_without("VIX", start, end, history_root)
+    if not missing:
+        return
+    why = (f"variant(s) {', '.join(knobbed)} set a volatility.* knob" if knobbed
+           else f"strategy {strategy.name!r} has an enabled VIX gate")
+    raise ValueError(
+        f"{why}, but {len(missing)} day(s) in {start.isoformat()} .. {end.isoformat()} have "
+        f"no 1-minute VIX in the history store (first: {missing[0].isoformat()}), and replay "
+        f"runs those days with the VIX gate off. Import 1-minute VIX for the window, narrow "
+        f"it to days that have it, or tune the VIX gate on the Monte Carlo.")
+
+
 def _replay_cfg(spec: dict, name: str) -> SimRunConfig:
     cfg = SimRunConfig(strategy_name=name, mode="single", strike_mode="engine", bar_size="1m",
                        **(spec.get("stress") or {}))
@@ -486,12 +514,14 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
         runs.append((v["name"], v.get("knobs") or {}, s))
     cfg = _replay_cfg(spec, name)
     start, end = _replay_window(spec.get("dataset") or {}, history_root)
+    _check_replay_vix(spec, baseline, start, end, history_root)
     if smoke:
         log("note: --smoke has no effect on replay (it always runs every day in the window)")
 
     t_start = time.time()
     log(f"replay {start.isoformat()} .. {end.isoformat()}: {len(runs)} runs")
     results = []
+    echoed = set()
     for vname, knobs, strat in runs:
         t0 = time.time()
         res = replay.run_replay(strat, cfg, start, end, history_root=history_root,
@@ -500,6 +530,12 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
         s = res.summary
         log(f"  {vname:<24} total={s['total']:+10.2f} traded={s['traded']:4d} "
             f"stops={s['stops']:3d} max_dd={s['max_dd']:9.2f} ({time.time() - t0:.1f}s)")
+        # each distinct warning / caveat once (the runs share days, so mostly the same ones)
+        for kind, notes in (("warning", res.meta["warnings"]), ("caveat", res.meta["caveats"])):
+            for note in notes:
+                if note not in echoed:
+                    echoed.add(note)
+                    log(f"  {kind}: {note}")
 
     days = list(results[0][2].days["date"])
     same_days = all(list(r.days["date"]) == days for _, _, r in results)
@@ -565,6 +601,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         dataset.update(source="csv", csv_path=args.csv)
     if args.yfinance:
         dataset.update(source="yfinance")
+    if dataset.get("source") == "replay":
+        given = [flag for flag, v in (("--bar-size", args.bar_size),
+                                      ("--spot0", args.spot0)) if v is not None]
+        if given:
+            verb = "does" if len(given) == 1 else "do"
+            print(f"error: {' and '.join(given)} {verb} not apply to a replay spec (it "
+                  f"replays the history store's real 1-minute days from their real open)",
+                  file=sys.stderr)
+            return 2
     if args.bar_size:
         dataset["bar_size"] = args.bar_size
     if args.spot0 is not None:

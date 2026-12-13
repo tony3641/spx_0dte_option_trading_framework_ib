@@ -104,6 +104,9 @@ def server_url():
         # comes up exactly as it does in CI.
         env["IB_HOST"] = "127.0.0.1"
         env["IB_PORT"] = str(port + 1)
+        # Never read the developer's history store or fill calibration (the run's costs
+        # resolve it): point the child at a directory that does not exist.
+        env["HISTORY_DIR"] = os.path.join(tempfile.gettempdir(), "spx-e2e-no-history")
         proc = subprocess.Popen([sys.executable, "-m", "spx_trade_desk.server"], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         url = f"http://127.0.0.1:{port}"
@@ -263,6 +266,47 @@ def test_settings_modal_exposes_sim_workers(server_url):
                 timeout=10_000)
             assert posted == {"workers": 2}
             assert "2 process" in page.inner_text("#setSimResult")
+            browser.close()
+    finally:
+        if prev_policy is not None:
+            asyncio.set_event_loop_policy(prev_policy)
+
+
+def test_sim_tab_posts_its_stop_slippage_as_stop_extra(server_url):
+    """The "Stop slippage (pts)" field is the Monte Carlo's stop slippage: the run request
+    carries it as stop_extra and leaves stop_slippage to the server's default ("auto" =
+    stop_extra on the Monte Carlo). The POST is intercepted: no run starts."""
+    import asyncio
+    prev_policy = None
+    if os.name == "nt":
+        prev_policy = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            posted = {}
+
+            def handle(route):
+                posted.update(json.loads(route.request.post_data))
+                route.fulfill(status=400, content_type="application/json",
+                              body=json.dumps({"detail": "intercepted"}))
+
+            page.route("**/api/sim/run", handle)
+            page.goto(f"{server_url}/#sim")
+            page.click('button[data-tab="sim"]')
+            page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0",
+                                   timeout=30_000)
+            page.fill("#simStopExtra", "0.35")
+            page.click("#simRun")
+            page.wait_for_function(
+                "() => document.getElementById('simStatus').textContent.includes('intercepted')",
+                timeout=10_000)
+            assert posted["stop_extra"] == 0.35
+            assert "stop_slippage" not in posted
+            help_text = page.locator("#simStopExtra").locator("xpath=..").text_content()
+            assert "trigger + this" not in help_text            # the pre-mark fill rule
+            assert "mark" in help_text and "width" in help_text
             browser.close()
     finally:
         if prev_policy is not None:

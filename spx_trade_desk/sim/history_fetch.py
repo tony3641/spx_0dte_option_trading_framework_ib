@@ -48,6 +48,7 @@ MONTH_TIMEOUT_S = 120.0
 DAY_TIMEOUT_S = 30.0
 STOP_CODES = (162, 10197)
 SETTLED_AFTER_CLOSE = timedelta(minutes=15)
+CATCH_UP_SESSIONS = 20                  # the after-close step refills holes this many sessions back
 _EPOCH_RANGE = (1e9, 1e10)              # 2001..2286: anything else is not epoch seconds
 _sleep = asyncio.sleep                  # tests replace it
 
@@ -146,6 +147,20 @@ def last_complete_session(now: Optional[datetime] = None) -> Optional[date]:
         if now_et >= close + SETTLED_AFTER_CLOSE:
             return d
     return None
+
+
+def catch_up_since(day: date, root=None) -> date:
+    """Where the after-close refresh for ``day`` starts: ``CATCH_UP_SESSIONS`` sessions back
+    (``day`` included), but never before the store's first SPX day, so a session an earlier
+    refresh missed heals on a later day without backfilling past the store's start. An empty
+    store starts at ``day``."""
+    first = history.first_day("SPX", root)
+    if first is None or first >= day:
+        return day
+    back = nyse_sessions(day - timedelta(days=2 * CATCH_UP_SESSIONS + 10), day)
+    if not back:
+        return day
+    return max(first, back[-CATCH_UP_SESSIONS] if len(back) >= CATCH_UP_SESSIONS else back[0])
 
 
 def _default_since(root) -> date:

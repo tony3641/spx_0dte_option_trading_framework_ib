@@ -166,7 +166,9 @@ def test_skip_reasons_reported(tmp_path):
     assert pd.isna(reasons[MON.isoformat()]) and pd.isna(reasons[MON2.isoformat()])
     assert reasons[partial.isoformat()] == "excluded"
     assert res.meta["excluded"] == {partial.isoformat(): "spx bars 100/390"}
-    assert res.meta["skipped_by_reason"] == {"run_days": 3, "excluded": 1}
+    # Nov 30 - Dec 3 are sessions the store lacks: days too, here skipped by run_days first
+    assert res.meta["skipped_by_reason"] == {"run_days": 7, "excluded": 1}
+    assert any("4 session(s) have no SPX bars" in w for w in res.meta["warnings"])
     assert not res.days.set_index("date").loc[TUE.isoformat(), "traded"]
 
 
@@ -359,6 +361,16 @@ def test_replay_prices_with_the_calibration_on_disk(store, tmp_path, monkeypatch
     pd.testing.assert_frame_equal(res.days, parallel.days)
 
 
+def test_replay_default_stop_slippage_is_the_calibrated_median(store, tmp_path, monkeypatch):
+    """stop_slippage "auto" (the default) is the calibration's median on a replay; the Monte
+    Carlo default ignores it (tests/test_sim_realism.py)."""
+    _calibration_on_disk(tmp_path, monkeypatch)              # median 2 ticks
+    res = _run(store, tmp_path, cfg=_cfg(stop_slippage="auto", stop_extra=0.30),
+               start=MON, end=MON)
+    assert res.meta["costs"]["stop_slippage"] == pytest.approx(0.10)   # 2 x 0.05, not 0.30
+    assert res.meta["cfg"]["stop_slippage"] == "auto"
+
+
 def test_cli_run_writes_outputs(store, tmp_path, capsys):
     import json
     strategies = tmp_path / "strategies.json"
@@ -438,3 +450,16 @@ def test_cli_refuses_a_child_strategy(tmp_path):
                                 "MyChild": _child().to_dict()}), encoding="utf-8")
     with pytest.raises(SystemExit, match="child of 'MyStrategy'"):
         replay.main(["run", "--strategy", "MyChild", "--strategies", str(path)])
+
+
+# ---------------------------------------------------------------- final review fixes
+
+def test_a_fully_missing_session_is_excluded_and_warned(tmp_path):
+    root = tmp_path / "history"
+    _write_store(root, [_day_spec(d) for d in WEEK if d != TUE])    # TUE never stored
+    res = _run(root, tmp_path)
+    assert TUE.isoformat() in list(res.days["date"])
+    assert _row(res, TUE)["skip_reason"] == "excluded"
+    assert res.meta["excluded"][TUE.isoformat()] == "spx bars 0/390"
+    assert res.meta["days_total"] == len(WEEK)
+    assert any("no SPX bars" in w and TUE.isoformat() in w for w in res.meta["warnings"])

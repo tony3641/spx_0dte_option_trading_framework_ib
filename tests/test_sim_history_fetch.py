@@ -241,3 +241,44 @@ async def test_empty_month_is_not_backfilled_day_by_day(tmp_path, mock_ib, no_sl
     assert [c["duration"] for c in _calls(mock_ib, "VIX1D")] == ["1 M"]
     assert res["VIX1D"] == 0 and res["missing"]["VIX1D"][0] == "2026-07-01"
     assert "SPX" not in res["missing"]
+
+
+# ---- final review: the after-close step heals a session an earlier refresh missed -------
+
+def _store_days(root, days):
+    import pandas as pd
+    for d in days:
+        for series, base in (("SPX", BASES["SPX"]), ("VIX1D", BASES["VIX1D"])):
+            bars = _session_bars(d, base)
+            df = pd.DataFrame({"ts": [history_fetch.bar_time_et(b.date) for b in bars],
+                               "open": [b.open for b in bars], "high": [b.high for b in bars],
+                               "low": [b.low for b in bars], "close": [b.close for b in bars]})
+            history.import_frame(df, series, root=root, label="open")
+
+
+def test_catch_up_since_is_bounded_by_the_store_and_the_session_count(tmp_path):
+    root = tmp_path / "store"
+    assert history_fetch.catch_up_since(JUL31, root) == JUL31          # empty store: the day
+    _store_days(root, [JUL1])
+    assert history_fetch.catch_up_since(JUL2, root) == JUL1             # the store's first day
+    sessions = history_fetch.missing_days(set(), date(2026, 5, 1), JUL31)
+    want = sessions[-history_fetch.CATCH_UP_SESSIONS]
+    _store_days(root, [date(2026, 5, 1)])
+    assert history_fetch.catch_up_since(JUL31, root) == want            # bounded look-back
+
+
+@pytest.mark.asyncio
+async def test_after_close_refills_a_session_a_failed_refresh_left_out(tmp_path, mock_ib,
+                                                                       no_sleep, monkeypatch):
+    from spx_trade_desk.market import capture as cap
+    from spx_trade_desk.sim import library
+    root = tmp_path / "store"
+    monkeypatch.setattr(history, "HISTORY_DIR", root)
+    monkeypatch.setattr(library, "build_and_write", lambda *a, **k: {"days": 0})
+    jul28, jul29, jul30 = date(2026, 7, 28), date(2026, 7, 29), date(2026, 7, 30)
+    _store_days(root, [date(2026, 7, 27), jul28, jul30])               # Jul 29's step failed
+    mock_ib.historical_bars_responder = _responder()
+    now = lambda: datetime(2026, 7, 31, 17, 0, tzinfo=ET)
+    assert await cap.after_close(mock_ib, JUL31, clock=now, root=tmp_path / "library")
+    stored = history.trading_days(date(2026, 7, 27), JUL31, root)
+    assert jul29 in stored and JUL31 in stored

@@ -552,7 +552,7 @@
             <input id="simRuinPct" type="number" value="20" step="1"></label>
           <label>Stop slippage (pts)
             <span class="help" tabindex="0" aria-label="Stop slippage explanation">?
-              <span class="tooltip" role="tooltip">Added to the stop trigger price (you exit at trigger + this), modeling market-order slippage through the spread.</span>
+              <span class="tooltip" role="tooltip">Market-order slippage on a stop, in option points. A stop fills at the higher of the stop trigger and the spread's mark on the bar that tripped it (a gap fills at the gap), plus this, capped at the spread width. The fill calibration's slippage is not used here: it is measured against the replay model's prices, so it is the replay's default only.</span>
             </span>
             <input id="simStopExtra" type="number" value="0.10" step="0.05"></label>
           <h4>Stress dials</h4>

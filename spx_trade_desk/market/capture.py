@@ -182,8 +182,9 @@ def claim_after_close(day: date, root=None) -> bool:
 
 async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) -> bool:
     """Best effort, after ``day``'s close, run once per day across processes: once its bars
-    are settled, claim the step (``claim_after_close``), refresh the history store for ``day``
-    on this connection, then rebuild the pricing library. A refresh that fails or that IB
+    are settled, claim the step (``claim_after_close``), refresh the history store up to ``day``
+    on this connection (also refilling the sessions an earlier step missed, up to
+    ``history_fetch.CATCH_UP_SESSIONS`` back), then rebuild the pricing library. A refresh that fails or that IB
     refuses is logged and never stops the rebuild. Returns whether this process ran it."""
     try:
         from spx_trade_desk.sim import history_fetch      # sim stays off the capture path
@@ -200,7 +201,8 @@ async def after_close(ib, day, *, clock=now_et, sleep=asyncio.sleep, root=None) 
         return False
     if history_fetch is not None:
         try:
-            res = await history_fetch.refresh(ib, day, until=day)
+            # from a bounded look-back, so a session an earlier step missed heals today
+            res = await history_fetch.refresh(ib, history_fetch.catch_up_since(day), until=day)
             if "error" in res:
                 logger.warning(f"History refresh after the close: {res['error']}")
             else:

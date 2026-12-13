@@ -182,8 +182,8 @@ def test_mid_entry_fill_is_floored_at_one_tick():
 
 
 def test_calibrated_costs_fall_back_with_warning():
-    cfg = SimRunConfig(strategy_name="T")              # defaults: None / "calibrated"
-    assert cfg.commission_per_contract is None and cfg.stop_slippage == "calibrated"
+    cfg = SimRunConfig(strategy_name="T", stop_slippage="calibrated")
+    assert cfg.commission_per_contract is None
     c_open, c_close, slip, warnings = resolve_costs(cfg)
     assert (c_open, c_close) == (0.0, 0.0)
     assert slip == cfg.stop_extra
@@ -207,7 +207,8 @@ def test_calibrated_costs_use_the_open_and_close_medians(monkeypatch):
     cal = SimpleNamespace(commission_open=0.60, commission_close=0.45,
                           slippage_ticks={"median": 3.0, "p25": 1.0, "p75": 5.0, "n": 9})
     monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
-    c_open, c_close, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T"))
+    c_open, c_close, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T",
+                                                                 stop_slippage="calibrated"))
     assert (c_open, c_close) == (0.60, 0.45)
     assert slip == pytest.approx(0.15)                 # 3 ticks x 0.05
     assert warnings == []
@@ -219,7 +220,7 @@ def test_calibration_without_slippage_sample_falls_back_to_stop_extra(monkeypatc
                           slippage_ticks={"median": median, "p25": None, "p75": None,
                                           "p90": None, "n": 0})
     monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
-    cfg = SimRunConfig(strategy_name="T", stop_extra=0.20)
+    cfg = SimRunConfig(strategy_name="T", stop_extra=0.20, stop_slippage="calibrated")
     c_open, c_close, slip, warnings = resolve_costs(cfg)
     assert (c_open, c_close) == (0.60, 0.45)           # the commissions still apply
     assert slip == 0.20
@@ -237,7 +238,8 @@ def test_calibration_without_commission_sample_falls_back_to_zero(monkeypatch, c
     cal = SimpleNamespace(commission_open=c_open, commission_close=c_close,
                           slippage_ticks={"median": 2.0, "n": 9})
     monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
-    got_open, got_close, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T"))
+    got_open, got_close, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T"),
+                                                        replay=True)
     assert (got_open, got_close) == (want_open, want_close)
     assert slip == pytest.approx(0.10)                 # the slippage still applies
     assert len(warnings) == n_warn and all("commission" in w for w in warnings)
@@ -247,7 +249,8 @@ def test_calibrated_commission_charges_open_and_close_separately(monkeypatch):
     cal = SimpleNamespace(commission_open=0.60, commission_close=0.45,
                           slippage_ticks={"median": 0.0})
     monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: cal)
-    cfg = _cfg(stop_fill="trigger", stop_check="close", entry_fill="natural")
+    cfg = _cfg(stop_fill="trigger", stop_check="close", entry_fill="natural",
+               stop_slippage="calibrated")
     r = _exit(cfg, _gap, qty=1)
     assert r.exit_reason == "stop"
     assert r.commission == pytest.approx(0.60 * 2 + 0.45 * 2)
@@ -280,7 +283,7 @@ def test_the_test_session_never_sees_a_calibration_file():
 def test_realism_defaults():
     cfg = SimRunConfig(strategy_name="T")
     assert cfg.commission_per_contract is None
-    assert (cfg.stop_fill, cfg.stop_slippage, cfg.stop_check) == ("mark", "calibrated", "extreme")
+    assert (cfg.stop_fill, cfg.stop_slippage, cfg.stop_check) == ("mark", "auto", "extreme")
     assert (cfg.entry_fill, cfg.entry_concession, cfg.price_source) == ("mid", 0.0, "auto")
 
 
@@ -304,4 +307,47 @@ def test_realism_fields_round_trip():
     legacy = SimRunConfig.from_dict(SimRunConfig(strategy_name="T", **LEGACY).to_dict())
     assert legacy.stop_slippage is None and legacy.commission_per_contract == 0.0
     defaults = SimRunConfig.from_dict(SimRunConfig(strategy_name="T").to_dict())
-    assert defaults.stop_slippage == "calibrated" and defaults.commission_per_contract is None
+    assert defaults.stop_slippage == "auto" and defaults.commission_per_contract is None
+
+
+# ---------------------------------------------------------------- final review: MC vs replay slippage
+
+_CAL9 = SimpleNamespace(commission_open=0.60, commission_close=0.45,
+                         slippage_ticks={"median": 9.0, "p25": 4.0, "p75": 14.0, "n": 9})
+
+
+def test_monte_carlo_default_ignores_a_calibrated_slippage(monkeypatch):
+    """The calibrated median measures the replay model's stop error: the Monte Carlo default
+    (stop_slippage "auto") fills stops at stop_extra even with a calibration on disk."""
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: _CAL9)
+    cfg = SimRunConfig(strategy_name="T", stop_extra=0.15)
+    c_open, c_close, slip, warnings = resolve_costs(cfg)
+    assert slip == pytest.approx(0.15)                 # stop_extra, not 9 ticks
+    assert (c_open, c_close) == (0.60, 0.45)           # the commissions stay calibrated
+    assert warnings == []
+
+
+def test_replay_default_uses_the_calibrated_slippage(monkeypatch):
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: _CAL9)
+    _, _, slip, warnings = resolve_costs(SimRunConfig(strategy_name="T"), replay=True)
+    assert slip == pytest.approx(0.45)                 # 9 ticks x 0.05
+    assert warnings == []
+
+
+def test_monte_carlo_opts_in_to_the_calibrated_slippage_explicitly(monkeypatch):
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: _CAL9)
+    _, _, slip, _ = resolve_costs(SimRunConfig(strategy_name="T", stop_slippage="calibrated"))
+    assert slip == pytest.approx(0.45)
+    _, _, slip, _ = resolve_costs(SimRunConfig(strategy_name="T", stop_slippage=3))
+    assert slip == pytest.approx(0.15)
+
+
+def test_sim_tab_request_sets_the_monte_carlo_stop_slippage(monkeypatch):
+    """The Sim tab posts its "Stop slippage (pts)" field as stop_extra (static/js/sim-tab.js);
+    on the server that is the Monte Carlo stop slippage, calibration file or not."""
+    monkeypatch.setattr(fillcal, "load_calibration", lambda *a, **k: _CAL9)
+    body = {"strategy_name": "T", "mode": "single", "source": "csv", "csv_path": "x.csv",
+            "bar_size": "1m", "stop_extra": 0.35}
+    cfg = SimRunConfig.from_dict(body)
+    cfg.validate()
+    assert resolve_costs(cfg)[2] == pytest.approx(0.35)

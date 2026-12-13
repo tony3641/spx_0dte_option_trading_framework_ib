@@ -190,12 +190,14 @@ def test_degraded_calibration_is_not_cached_so_a_later_run_gets_vix1d(monkeypatc
 
 
 def test_pipeline_threads_cost_fallback_warnings_and_reports_costs():
-    """Default (calibrated) costs with no calibration file: two warnings in the run meta,
-    and the cell reports gross / commission / net."""
+    """Default costs with no calibration file: one warning (the calibrated commission; the
+    Monte Carlo stop slippage defaults to stop_extra, so it never warns), and the cell
+    reports gross / commission / net."""
     payload = jobs.execute_pipeline(_cfg(), load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)
     warns = payload["meta"]["garch_warnings"]
-    assert sum(w.startswith("costs: no fill calibration") for w in warns) == 2
+    assert sum(w.startswith("costs: no fill calibration") for w in warns) == 1
     assert payload["meta"]["costs"]["commission_open"] == 0.0
+    assert payload["meta"]["costs"]["stop_slippage"] == pytest.approx(_cfg().stop_extra)
     assert payload["meta"]["costs"]["stop_fill"] == "mark"
     explicit = jobs.execute_pipeline(_cfg(commission_per_contract=1.0, stop_slippage=1),
                                      load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)

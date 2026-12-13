@@ -10,6 +10,7 @@ _STOP_FILLS = ("trigger", "mark")
 _STOP_CHECKS = ("close", "extreme")
 _ENTRY_FILLS = ("natural", "mid")
 _PRICE_SOURCES = ("auto", "model", "recorded")
+_STOP_SLIPPAGE_MODES = ("calibrated", "auto")
 
 # Keys removed by the z-model pricer (SP2). A saved config or tuning spec that still
 # carries one loads; the key is dropped with a warning.
@@ -65,10 +66,14 @@ class SimRunConfig:
     budget_beta: float = 1.0            # level-link state sensitivity (1.0 = theory)
     n_workers: int = 0                  # worker processes; 0 = auto (SIM_WORKERS env, else CPU count)
     # Realism (shared by the Monte Carlo and the replay). The legacy values
-    # (0.0, "trigger", None, "close", "natural") reproduce the pre-realism results bit for bit.
+    # (0.0, "trigger", None, "close", "natural") reproduce the pre-realism results bit for bit,
+    # except that a stop debit is now capped at the spread width (trigger + stop_extra > width).
     commission_per_contract: Optional[float] = None   # $ per contract per leg, each way; None = calibrated
     stop_fill: str = "mark"             # "trigger": trigger + slippage | "mark": max(trigger, mark) + slippage
-    stop_slippage: Union[float, str, None] = "calibrated"   # ticks | "calibrated" | None = stop_extra dollars
+    # ticks | "calibrated" | None = stop_extra dollars | "auto": "calibrated" on a replay,
+    # stop_extra on the Monte Carlo (the calibrated median is measured against the replay
+    # model's mid, so it mostly carries that model's stop-pricing error)
+    stop_slippage: Union[float, str, None] = "auto"
     stop_check: str = "extreme"         # "close" | "extreme": also the mark at the bar's SPX low (when the paths carry lows)
     entry_fill: str = "mid"             # "natural": combo rule capped at the natural | "mid": tick-floored mid - concession
     entry_concession: float = 0.0       # ticks below the tick-floored mid (entry_fill="mid")
@@ -143,8 +148,10 @@ class SimRunConfig:
         if c is not None and (isinstance(c, (bool, str)) or not c >= 0):
             raise ValueError("commission_per_contract must be >= 0 (or None = calibrated)")
         s = self.stop_slippage
-        if s is not None and s != "calibrated" and (isinstance(s, (bool, str)) or not s >= 0):
-            raise ValueError("stop_slippage must be ticks >= 0, 'calibrated', "
+        if s is not None and s not in _STOP_SLIPPAGE_MODES and (isinstance(s, (bool, str))
+                                                                 or not s >= 0):
+            raise ValueError("stop_slippage must be ticks >= 0, 'calibrated', 'auto' "
+                             "(calibrated on a replay, stop_extra on the Monte Carlo), "
                              "or None (= stop_extra dollars)")
         if isinstance(self.entry_concession, (bool, str)) or not self.entry_concession >= 0:
             raise ValueError("entry_concession must be ticks >= 0")

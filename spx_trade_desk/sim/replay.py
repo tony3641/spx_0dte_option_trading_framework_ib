@@ -20,8 +20,9 @@ session), then the store's data exclusion (``history.exclusion_reason``). A stra
 VIX gate on a day without 1-minute VIX (the current store has none) runs with that gate off,
 counted in ``meta["vix_gate_unavailable_days"]``.
 
-Costs are resolved once in the parent (``engine.resolve_costs``), and so are the bars, the
-tables and the calibration: worker processes read no file except the chain library day
+Costs are resolved once in the parent (``engine.resolve_costs(cfg, replay=True)``: the
+default ``stop_slippage="auto"`` is the calibrated median here, unlike the Monte Carlo), and
+so are the bars, the tables and the calibration: worker processes read no file except the chain library day
 (recorded sources). Days run in chunks of ``CHUNK_DAYS`` on a spawn pool and reassemble by
 day index, so a parallel run equals the serial one.
 
@@ -111,7 +112,7 @@ def day_skip_reason(strategy: Strategy, day: DayBars) -> Optional[str]:
     return _gate_reason(strategy, day.day.weekday(), day.flags)
 
 
-def _has_vix_gate(strategy: Strategy) -> bool:
+def has_vix_gate(strategy: Strategy) -> bool:
     return any(c.enabled and c.kind == "volatility" and c.params.get("vix_enabled")
                for c in strategy.conditions)
 
@@ -186,9 +187,9 @@ def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
     # strategy, children included); a gated child does not run and keeps its reason.
     gated = {c.name: _gate_reason(c, day.day.weekday(), day.flags) for c in children}
     members = [strategy] + [c for c in children if gated[c.name] is None]
-    vix_unavailable = day.vix is None and any(_has_vix_gate(s) for s in members)
+    vix_unavailable = day.vix is None and any(has_vix_gate(s) for s in members)
     if vix_unavailable:
-        members = [_without_vix_gate(s) if _has_vix_gate(s) else s for s in members]
+        members = [_without_vix_gate(s) if has_vix_gate(s) else s for s in members]
     root, kids = members[0], members[1:]
     model = ReplayModel()
     if kids:
@@ -327,12 +328,21 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
     progress_cb = progress_cb or (lambda p, m: None)
     library_root = Path(library_root) if library_root is not None else library.CHAIN_LIBRARY_DIR
     warnings: List[str] = []
-    costs = resolve_costs(cfg)                    # once, in the parent
+    costs = resolve_costs(cfg, replay=True)       # once, in the parent
     warnings.extend(costs[3])
     cal, cal_info = _calibration(warnings)
     store = fillcal.Days(history_root)           # the tables fillcal fits against
 
-    all_days = history.trading_days(start, end, history_root)
+    stored = history.trading_days(start, end, history_root)
+    # a session with no SPX row at all is a day too (excluded as "spx bars 0/N"), not a gap
+    missing = (history.missing_sessions(stored[0], stored[-1], history_root) if stored else [])
+    all_days = sorted(set(stored) | set(missing))
+    if missing:
+        shown = ", ".join(d.isoformat() for d in missing[:10]) + (" ..." if len(missing) > 10
+                                                                 else "")
+        warnings.append(f"history: {len(missing)} session(s) have no SPX bars in the store and "
+                        f"are excluded ({shown}); fill them with 'python -m "
+                        f"spx_trade_desk.sim.history refresh --since {missing[0].isoformat()}'")
     members = [strategy] + children
     rows: List[Optional[List[tuple]]] = [None] * len(all_days)
     excluded: Dict[str, str] = {}
