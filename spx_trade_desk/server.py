@@ -600,7 +600,7 @@ async def api_sim_pricing_rebuild():
 # ---------------------------------------------------------------------------
 # Static files (must be after routes)
 # ---------------------------------------------------------------------------
-app.include_router(lab_routes.make_router(lambda: state, lambda: ib))
+app.include_router(lab_routes.make_router(lambda: state, lambda: ib, lambda: broadcast_fn))
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 

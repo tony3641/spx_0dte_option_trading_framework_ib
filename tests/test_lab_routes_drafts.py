@@ -111,3 +111,21 @@ def test_same_name_draft_does_not_touch_live(client):
     client.put("/api/lab/drafts/MyStrategy", json=changed)
     assert server.state.strategies["MyStrategy"] is live
     assert live.budget != 777
+
+
+def test_promote_broadcasts_strategy_list(client):
+    from fastapi import FastAPI
+    from spx_trade_desk.web import lab_routes
+    sent = []
+
+    async def fake_broadcast(msg):
+        sent.append(msg)
+
+    app = FastAPI()
+    app.include_router(lab_routes.make_router(lambda: server.state, lambda: None,
+                                              lambda: fake_broadcast))
+    c = TestClient(app)
+    c.put("/api/lab/drafts/MyStrategy", json=_strat())
+    assert c.post("/api/lab/drafts/MyStrategy/promote", json={}).status_code == 200
+    assert len(sent) == 1 and sent[0]["type"] == "strategy_list"
+    assert "MyStrategy" in [s["name"] for s in sent[0]["data"]["strategies"]]

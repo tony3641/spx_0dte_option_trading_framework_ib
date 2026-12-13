@@ -2,8 +2,6 @@
 
 Only ``promote`` touches the live set, and it always writes disarmed. Nothing here places an order.
 """
-from typing import Optional
-
 from fastapi import APIRouter, Body
 from fastapi.responses import JSONResponse
 
@@ -25,7 +23,7 @@ def _row(name: str, draft: lab_store.Draft, drafts: dict) -> dict:
             "hash": lab_store.rules_hash(s, children), "strategy": s.to_dict()}
 
 
-def make_router(get_state, get_ib) -> APIRouter:
+def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
     router = APIRouter(prefix="/api/lab")
 
     @router.get("/drafts")
@@ -96,8 +94,7 @@ def make_router(get_state, get_ib) -> APIRouter:
             state.strategies[s.name] = s
         drafts[name].promoted = strategies[0].name
         lab_store.save_drafts(None, drafts)
-        from spx_trade_desk import server   # late: server imports this module
-        fn: Optional[object] = server.broadcast_fn
+        fn = get_broadcast()
         if fn is not None:
             await fn(_strategy_list_payload(state))
         return {"promoted": [s.name for s in strategies]}
