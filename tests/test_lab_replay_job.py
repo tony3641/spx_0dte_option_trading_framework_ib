@@ -428,6 +428,35 @@ def test_a_child_of_another_parent_is_refused_plainly():
     assert status["message"] == "child 'MyChild' has parent 'SomeoneElse', not 'MyStrategy'"
 
 
+@pytest.mark.parametrize("with_children", [True, False])
+def test_a_child_is_not_replayed_on_its_own(monkeypatch, caplog, tmp_path, with_children):
+    """A child's entries depend on its parent. The replay command and tune refuse a child named on
+    its own; the Lab's picker lists child drafts, so the job refuses it too, in the command line's
+    own words, as a plain refusal before any replay starts."""
+    path = tmp_path / "strategies.json"
+    path.write_text(json.dumps({"MyStrategy": _strategy().to_dict(),
+                                "MyChild": _child().to_dict()}), encoding="utf-8")
+    with pytest.raises(SystemExit) as cli:
+        replay.main(["run", "--strategy", "MyChild", "--strategies", str(path)])
+
+    def not_called(*args, **kwargs):
+        raise AssertionError("the replay must not start for a child named on its own")
+
+    monkeypatch.setattr(replay, "run_replay", not_called)
+    caplog.set_level(logging.DEBUG, logger=lab_jobs.logger.name)
+    job_id, status = _run(_child(), with_children=with_children)
+    assert status["state"] == "error"
+    assert status["message"] == ("strategy 'MyChild' is a child of 'MyStrategy'; "
+                                 "replay its parent, which runs the whole family")
+    assert status["message"] == str(cli.value)               # the same words as the command line
+    records = [r for r in caplog.records if r.name == lab_jobs.logger.name]
+    assert [r.levelno for r in records] == [logging.WARNING]      # one line, no traceback
+    assert records[0].exc_info is None
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)                            # nothing was saved
+    assert _slot_is_free()
+
+
 def _bear_call():
     strategy = _strategy().to_dict()
     strategy["direction"] = "bear_call"

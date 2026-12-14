@@ -561,6 +561,32 @@ def test_run_is_off_with_a_reason_without_usable_history_or_a_draft(env):
         browser.close()
 
 
+def test_a_child_draft_is_not_replayed_on_its_own(env):
+    """A child's entries depend on its parent. The replay command and tune refuse a child named on its
+    own, so the page turns Run off with the same reason instead of showing numbers for it."""
+    browser, page, errors = _open(env, drafts=(_strategy(), _child()))
+    try:
+        _ready(page)
+        starts = []
+        page.on("request", lambda r: starts.append(r.url) if _job_post(r) else None)
+        page.select_option("#labPicker", "MyChild")
+        page.wait_for_function("() => document.getElementById('labRpRun').disabled")
+        why = _text(page, "#labRpWhy")
+        assert "'MyChild' is a child of 'MyStrategy'" in why
+        assert "replay its parent, which runs the whole family" in why
+        page.click("#labRpRun", force=True)                          # a disabled Run sends nothing
+        page.wait_for_timeout(300)
+        assert starts == []
+        # The parent is replayed with its children as before.
+        page.select_option("#labPicker", "MyStrategy")
+        page.wait_for_function("() => !document.getElementById('labRpRun').disabled")
+        assert _text(page, "#labRpWhy") == ""
+        assert page.is_visible("#labRpChildrenRow")
+        assert not errors
+    finally:
+        browser.close()
+
+
 def test_an_unreadable_store_status_turns_run_off_and_says_so(env):
     def down(page):
         page.route("**/api/lab/data", lambda route: route.fulfill(

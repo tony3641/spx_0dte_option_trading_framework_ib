@@ -455,8 +455,10 @@ It is read-only: nothing here touches IB orders.
   and does not count toward the 40-day minimum (a Monday-only strategy holds out its last
   Mondays); below 40 replayed days nothing is held out and the result says so. `holdout:
   false` turns the split off, and `with_children: false` ignores the children. The
-  engine's warnings and caveats always come with the result. A missing store or an
-  unreplayable strategy is a plain refusal that names the fix.
+  engine's warnings and caveats always come with the result. A missing store, an
+  unreplayable strategy or a child named on its own is a plain refusal that names the fix (a
+  child's entries depend on its parent, so the job says to replay the parent, which runs the
+  whole family; the command line and tune refuse it too).
   - **The Replay page** (`static/js/lab-replay.js`) runs the selected draft over a From/To range
     that starts as the first and last day in the store. **Run** and **Cancel** control the job; a
     reload in the middle of a run picks it up again. "With children" (shown when the draft has
@@ -471,7 +473,9 @@ It is read-only: nothing here touches IB orders.
     year and by VIX1D level, and the day table: one row for every session, skipped days with
     their reason, each with its price source. **Download CSV** saves that table (one row per day,
     plus the span) from the browser; nothing is stored on the server. Editing the draft after a
-    run marks the numbers as from the earlier version, like the Monte Carlo page.
+    run marks the numbers as from the earlier version, like the Monte Carlo page. A child draft is
+    not replayed on its own (its entries depend on its parent): Run is off, with the reason, until
+    its parent is selected.
 - **Realism fields** (shared with the Monte Carlo, in the run config):
   - `commission_per_contract`: dollars per contract per leg, each way; `null` (default) =
     the calibrated open and close medians. Expiry pays none.

@@ -117,6 +117,13 @@
     // ---- status and controls ----
     function blockedReason() {
         if (!draft.strategy) return 'Select or create a draft first (top left): there is nothing to replay yet.';
+        // A child's entries depend on its parent: the replay command and tune refuse a child named on its own, and so does
+        // the replay job (in the same words), so Run is off here with that reason.
+        const parent = draft.strategy.parent_name;
+        if (parent) {
+            return '\'' + draft.strategy.name + '\' is a child of \'' + parent + '\'; replay its parent, which runs the whole ' +
+                'family. Select or create \'' + parent + '\' (top left).';
+        }
         if (dataState === 'unknown') return 'Checking the price history...';
         if (dataState === 'error') return 'The price history status could not be read, so replay is off until the server answers.';
         if (!store || !store.usable) {

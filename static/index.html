@@ -722,7 +722,7 @@
                   </details>
                   <div class="lab-rp-row lab-rp-actions">
                     <button type="button" id="labRpRun" class="lab-primary" aria-describedby="labRpWhy">Run</button>
-                    <span class="help" tabindex="0" aria-label="Run explanation">?<span class="tooltip" role="tooltip">Replay the selected draft on the days from From to To, using the real prices in your history. It runs in the background and can be cancelled. The Lab runs one heavy job at a time, so a run is refused while a fetch, an import or another run is still going.</span></span>
+                    <span class="help" tabindex="0" aria-label="Run explanation">?<span class="tooltip" role="tooltip">Replay the selected draft on the days from From to To, using the real prices in your history. It runs in the background and can be cancelled. The Lab runs one heavy job at a time, so a run is refused while a fetch, an import or another run is still going. A child draft is not replayed on its own, because its entries depend on its parent: select the parent, which replays the whole family.</span></span>
                     <button type="button" id="labRpCancel" disabled>Cancel</button>
                     <span class="help" tabindex="0" aria-label="Cancel explanation">?<span class="tooltip" role="tooltip">Stop the running replay. It stops between chunks of 20 days, so it can take a moment. A cancelled replay saves nothing.</span></span>
                   </div>

@@ -766,7 +766,8 @@ def _run_replay(params: dict, ctx: JobContext) -> dict:
     ``from`` / ``to`` default to the store's first and last day, ``price_source`` to ``auto``
     (recorded chains where a day has enough of them, the model elsewhere: ``run_replay``'s own
     rule), ``with_children`` and ``holdout`` to true; a null option is the default. With
-    ``with_children`` false the ``children`` are not even read. A bad parameter, a strategy the
+    ``with_children`` false the ``children`` are not even read. A bad parameter, a child named on
+    its own (as the replay command and tune refuse it: replay its parent), a strategy the
     simulator refuses and a store with no day in range are plain refusals (``JobRefused``) before
     any compute. It reads the history store and the chain library and touches nothing else:
     no IB, no live strategy."""
@@ -776,6 +777,9 @@ def _run_replay(params: dict, ctx: JobContext) -> dict:
     if price_source not in _PRICE_SOURCES:
         raise JobRefused("price_source must be auto, model or recorded")
     strategy = _load_strategy(params.get("strategy"), "strategy")
+    if strategy.parent_name:          # the command line's refusal, word for word (sim/replay.py)
+        raise JobRefused(f"strategy {strategy.name!r} is a child of {strategy.parent_name!r}; "
+                         f"replay its parent, which runs the whole family")
     children: List[Strategy] = []
     if with_children:
         raw = _option(params, "children", [])
