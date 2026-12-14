@@ -3,7 +3,7 @@ import pytest
 from spx_trade_desk.strategy import lab_store, store
 from spx_trade_desk.strategy.lab_store import (
     Draft, PromoteError, copy_from_live, delete_draft, load_drafts, new_draft, promote,
-    rules_hash, save_drafts)
+    promote_check, rules_hash, save_drafts)
 from spx_trade_desk.strategy.models import (
     Condition, ExitRules, StopLoss, Strategy, TriggerSpec)
 
@@ -126,3 +126,113 @@ def test_rules_hash():
     assert rules_hash(a, [child]) != base
     child2 = _strategy("AChild", parent="MyStrategy")
     assert rules_hash(a, [child, child2]) == rules_hash(a, [child2, child])
+
+
+# ---- promote check (the over-tuning guard's cached-run warning) --------------------------
+
+def _stored_run(created="2031-01-01T00:00:00+00:00", kind="replay", hash_="hash-1",
+                holdout_active=True, evaluate_on="replay", result=None, params=None):
+    p = {"strategy": {"name": "MyStrategy"}, "children": []}
+    if evaluate_on is not None:
+        p["evaluate_on"] = evaluate_on
+    if params:
+        p.update(params)
+    return {"run_id": created, "kind": kind, "created": created, "params": p,
+            "strategy_hash": hash_, "holdout_active": holdout_active,
+            "result": result or {}}
+
+
+def _replay_result(total, dates=("2031-02-01",)):
+    return {"holdout": {"active": bool(dates), "held_out_dates": list(dates)},
+            "summary_held_out": {"total": total}}
+
+
+def _tune_result(rows, held_dates=("2031-02-01",), top_level=True):
+    """``rows`` is ``[(name, tuned_total, held_out_total)]``."""
+    result = {
+        "meta": {"holdout": {"held_out_dates": list(held_dates)}},
+        "variants": [{"name": n, "summary_tuned": {"total": t},
+                      "summary_held_out": {"total": h}} for n, t, h in rows],
+    }
+    if top_level:
+        result["holdout"] = {"active": bool(held_dates), "held_out_dates": list(held_dates)}
+    return result
+
+
+def test_promote_check_branches():
+    # replay: positive held-out net is ok, zero or negative warns with the number
+    out = promote_check("hash-1", [_stored_run(result=_replay_result(120.0))])
+    assert out["status"] == "ok" and out["held_out_net"] == 120.0
+    assert "120.00" in out["message"]
+    for total in (0.0, -250.5):
+        out = promote_check("hash-1", [_stored_run(result=_replay_result(total))])
+        assert out["status"] == "warn" and out["held_out_net"] == total
+        assert f"{total:.2f}" in out["message"]
+
+    # tune: the best non-baseline row on the tuned span is checked against baseline
+    ok_rows = [("baseline", 100.0, 80.0), ("credit.min=3", 200.0, 80.0)]
+    out = promote_check("hash-1", [_stored_run(kind="tune", result=_tune_result(ok_rows))])
+    assert out["status"] == "ok" and out["held_out_net"] == 80.0
+    worse_rows = [("baseline", 100.0, 80.0), ("credit.min=3", 200.0, 50.0),
+                  ("credit.min=4", 150.0, 90.0)]
+    out = promote_check("hash-1", [_stored_run(kind="tune", result=_tune_result(worse_rows))])
+    assert out["status"] == "warn" and out["held_out_net"] == 50.0
+    assert "50.00" in out["message"] and "80.00" in out["message"]
+    # a row whose held-out net is non-positive warns even when the baseline is worse
+    neg_rows = [("baseline", 100.0, -50.0), ("credit.min=3", 200.0, -10.0)]
+    out = promote_check("hash-1", [_stored_run(kind="tune", result=_tune_result(neg_rows))])
+    assert out["status"] == "warn" and out["held_out_net"] == -10.0
+    assert "-10.00" in out["message"] and "-50.00" in out["message"]
+    # the first non-baseline row on a tuned-span tie is the one checked
+    tie_rows = [("baseline", 100.0, 40.0), ("a", 200.0, 10.0), ("b", 200.0, 50.0)]
+    out = promote_check("hash-1", [_stored_run(kind="tune", result=_tune_result(tie_rows))])
+    assert out["status"] == "warn" and out["held_out_net"] == 10.0
+    # held-out dates in meta.holdout alone still count
+    meta_only = _tune_result(ok_rows, top_level=False)
+    out = promote_check("hash-1", [_stored_run(kind="tune", result=meta_only)])
+    assert out["status"] == "ok"
+
+    # no run, or a run on different rules: unchecked
+    out = promote_check("hash-1", [])
+    assert out["status"] == "unchecked" and out["held_out_net"] is None and out["message"]
+    out = promote_check("hash-1", [_stored_run(hash_="other", result=_replay_result(120.0))])
+    assert out["status"] == "unchecked" and out["held_out_net"] is None
+
+    # below the day threshold / no held-out span: unchecked
+    for run in (
+            _stored_run(holdout_active=False, result=_replay_result(120.0)),
+            _stored_run(result=_replay_result(120.0, dates=())),
+            _stored_run(result={"holdout": {"active": True, "held_out_dates": ["d"]}}),
+            _stored_run(result={"holdout": {"active": True, "held_out_dates": ["d"]},
+                                "summary_held_out": {"total": float("nan")}}),
+            _stored_run(kind="tune", result=_tune_result(ok_rows, held_dates=())),
+            _stored_run(kind="tune", result={"meta": {"holdout": {"held_out_dates": ["d"]}},
+                                             "variants": [{"name": "baseline",
+                                                           "summary_tuned": {"total": 1.0}}]})):
+        out = promote_check("hash-1", [run])
+        assert out["status"] == "unchecked" and out["held_out_net"] is None, run
+
+    # only replay or replay-tune runs are eligible; newest matching run wins
+    mc_tune = _stored_run(kind="tune", evaluate_on="mc", created="2031-06-01T00:00:00+00:00",
+                          result=_tune_result(ok_rows))
+    no_eval_tune = _stored_run(kind="tune", evaluate_on=None,
+                               created="2031-06-02T00:00:00+00:00",
+                               result=_tune_result(ok_rows))
+    other_kind = _stored_run(kind="replay", created="2031-06-03T00:00:00+00:00",
+                             result=_replay_result(-1.0))
+    other_kind["kind"] = "history_import"
+    inactive_new = _stored_run(created="2031-06-04T00:00:00+00:00", holdout_active=False,
+                               result=_replay_result(-1.0))
+    older_ok = _stored_run(created="2031-01-01T00:00:00+00:00", result=_replay_result(90.0))
+    newer_warn = _stored_run(created="2031-02-01T00:00:00+00:00", result=_replay_result(-5.0))
+    out = promote_check("hash-1", [older_ok, newer_warn, inactive_new, other_kind,
+                                   mc_tune, no_eval_tune])
+    assert out["status"] == "warn" and out["held_out_net"] == -5.0
+    # a replay run without evaluate_on is replay; a missing span on the newest eligible
+    # run is unchecked when no other eligible run has one
+    legacy = _stored_run(evaluate_on=None, result=_replay_result(30.0))
+    assert promote_check("hash-1", [legacy])["status"] == "ok"
+    spanless_newest = _stored_run(created="2031-02-01T00:00:00+00:00",
+                                  result=_replay_result(1.0, dates=()))
+    out = promote_check("hash-1", [spanless_newest])
+    assert out["status"] == "unchecked"

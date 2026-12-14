@@ -1,8 +1,10 @@
 """Strategy Lab draft routes: CRUD, copy, and the safe promote path (invented data only)."""
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
-from spx_trade_desk import server
+from spx_trade_desk import resources, server
 from spx_trade_desk.strategy import store
 from spx_trade_desk.strategy.models import Strategy
 
@@ -10,6 +12,7 @@ from spx_trade_desk.strategy.models import Strategy
 @pytest.fixture()
 def client(monkeypatch, tmp_path):
     monkeypatch.setattr("spx_trade_desk.resources.LAB_DRAFTS_PATH", tmp_path / "lab_drafts.json")
+    monkeypatch.setattr("spx_trade_desk.resources.LAB_RUNS_DIR", tmp_path / "lab_runs")
     monkeypatch.setattr(store, "STRATEGIES_PATH", tmp_path / "strategies.json")
     monkeypatch.setattr(server.state, "strategies", {})
     monkeypatch.setattr(server.state, "account_summary", {})
@@ -129,3 +132,63 @@ def test_promote_broadcasts_strategy_list(client):
     assert c.post("/api/lab/drafts/MyStrategy/promote", json={}).status_code == 200
     assert len(sent) == 1 and sent[0]["type"] == "strategy_list"
     assert "MyStrategy" in [s["name"] for s in sent[0]["data"]["strategies"]]
+
+
+def _write_run(run_id="r1", created="2031-01-01T00:00:00+00:00", draft_hash=None,
+               held_out_total=-250.5, held_out_dates=("2031-01-02",)):
+    runs_dir = resources.LAB_RUNS_DIR
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "run_id": run_id, "kind": "replay", "created": created,
+        "params": {"strategy": _strat(), "children": [], "evaluate_on": "replay"},
+        "strategy_hash": draft_hash, "holdout_active": True,
+        "result": {"holdout": {"active": True, "held_out_dates": list(held_out_dates)},
+                   "summary_held_out": {"total": held_out_total}},
+    }
+    (runs_dir / f"{run_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def _hash(client, name="MyStrategy"):
+    return [d["hash"] for d in client.get("/api/lab/drafts").json()["drafts"]
+            if d["name"] == name][0]
+
+
+def test_promote_check_route_unchecked_and_unknown_draft(client):
+    client.put("/api/lab/drafts/MyStrategy", json=_strat())
+    assert client.get("/api/lab/drafts/Nope/promote-check").status_code == 404
+    check = client.get("/api/lab/drafts/MyStrategy/promote-check").json()
+    assert check["status"] == "unchecked" and check["held_out_net"] is None
+    assert client.post("/api/lab/drafts/MyStrategy/promote", json={}).status_code == 200
+
+
+def test_promote_requires_ack_on_warn(client):
+    client.put("/api/lab/drafts/MyStrategy", json=_strat())
+    _write_run(draft_hash=_hash(client))
+    check = client.get("/api/lab/drafts/MyStrategy/promote-check").json()
+    assert check["status"] == "warn" and check["held_out_net"] == pytest.approx(-250.5)
+    assert "-250.50" in check["message"]
+
+    for body in ({}, {"acknowledged": False}, {"acknowledged": "true"},
+                 {"acknowledged": 1}):
+        r = client.post("/api/lab/drafts/MyStrategy/promote", json=body)
+        assert r.status_code == 409, body
+        assert "-250.50" in r.json()["detail"]
+        assert "MyStrategy" not in server.state.strategies
+        assert "MyStrategy" not in store.load_strategies(None)
+
+    r = client.post("/api/lab/drafts/MyStrategy/promote", json={"acknowledged": True})
+    assert r.status_code == 200 and r.json() == {"promoted": ["MyStrategy"]}
+    assert "MyStrategy" in server.state.strategies
+
+
+def test_promote_check_hashes_the_whole_family_tree(client):
+    child = _strat("MyChild")
+    child["parent_name"] = "MyStrategy"
+    child["subsequent_triggers"] = [{"kind": "parent_exit_reason",
+                                     "params": {"reason": "stop"}}]
+    client.put("/api/lab/drafts/MyStrategy", json=_strat())
+    client.put("/api/lab/drafts/MyChild", json=child)
+    _write_run(draft_hash=_hash(client, "MyStrategy"), held_out_total=42.0)
+    check = client.get("/api/lab/drafts/MyStrategy/promote-check").json()
+    assert check["status"] == "ok" and check["held_out_net"] == pytest.approx(42.0)
+    assert client.post("/api/lab/drafts/MyStrategy/promote", json={}).status_code == 200

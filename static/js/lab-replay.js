@@ -257,8 +257,12 @@
         setTile('worst_day', worst ? money(worst.net) : '-',
                 worst ? worst.date + (worst.exit_reason ? ' (' + words(worst.exit_reason) + ')' : '') : '', worst && worst.net);
         setTile('cvar5', money(s.cvar5), 'average of the worst 5%', s.cvar5);
-        const skipped = Math.max(0, (s.days || 0) - (s.traded || 0));
-        setTile('days', (s.traded == null ? '-' : s.traded) + ' of ' + (s.days == null ? '-' : s.days),
+        // summary_all counts the replayed days only; the tile's denominator is every session
+        // in the day table, so a schedule-skipped or excluded day still shows as skipped.
+        const dayRows = Array.isArray(result.days) ? result.days : null;
+        const totalDays = dayRows ? dayRows.length : (s.days == null ? null : s.days);
+        const skipped = totalDays == null ? 0 : Math.max(0, totalDays - (s.traded || 0));
+        setTile('days', (s.traded == null ? '-' : s.traded) + ' of ' + (totalDays == null ? '-' : totalDays),
                 skipped ? plural(skipped, 'day') + ' skipped' : 'no day skipped');
     }
 

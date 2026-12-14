@@ -234,6 +234,9 @@ def test_schedule_skipped_days_do_not_count_as_held_out(monkeypatch, store_days)
     # ... but no skipped day is in either span or in their numbers
     assert not set(skipped) & set(block["tuned_dates"] + block["held_out_dates"])
     assert (result["summary_tuned"]["days"], result["summary_held_out"]["days"]) == (9, 3)
+    assert result["summary_all"]["days"] == 12                 # only the replayed days
+    assert (result["summary_all"]["days"] == result["summary_tuned"]["days"]
+            + result["summary_held_out"]["days"])
     assert result["summary_all"]["total"] == pytest.approx(
         result["summary_tuned"]["total"] + result["summary_held_out"]["total"])
     assert result["summary_tuned"]["stops"] == 2 and result["summary_held_out"]["stops"] == 1
@@ -249,6 +252,7 @@ def test_schedule_skipped_days_do_not_count_toward_the_minimum():
     assert block["notice"] == TOO_FEW.format(n=12)
     assert len(block["tuned_dates"]) == 12 and block["held_out_dates"] == []
     assert block["fraction"] == 0.25                    # the guard was asked for
+    assert result["summary_all"]["days"] == 12          # skipped days are not counted
 
 
 def test_days_the_data_excludes_do_not_count_either(monkeypatch, store_days, tmp_path):
@@ -267,6 +271,25 @@ def test_days_the_data_excludes_do_not_count_either(monkeypatch, store_days, tmp
     block = result["holdout"]
     assert block["tuned_dates"] == [other.isoformat()] and block["held_out_dates"] == []
     assert block["active"] is False                      # one replayed day cannot be split
+
+
+def test_replay_job_refuses_when_no_day_was_replayed(monkeypatch, tmp_path, caplog):
+    # one session in the store, but it is excluded for its data (100 bars, not a session)
+    root = tmp_path / "gappy"
+    short = date(2031, 3, 3)
+    _import(tmp_path, root, "short", _stamps(short)[:100], np.full(100, SPOT),
+            np.full(100, 15.0))
+    monkeypatch.setattr(history, "HISTORY_DIR", root)
+    caplog.set_level(logging.DEBUG, logger=lab_jobs.logger.name)
+    job_id, status = _run()
+    assert status["state"] == "error"
+    assert "Data & costs" in status["message"] and "replayed" in status["message"]
+    records = [r for r in caplog.records if r.name == lab_jobs.logger.name]
+    assert [r.levelno for r in records] == [logging.WARNING]      # one line, no traceback
+    assert records[0].exc_info is None
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)                               # nothing was saved
+    assert _slot_is_free()
 
 
 def test_replay_job_below_the_minimum_runs_on_all_days(store_days):
@@ -320,6 +343,25 @@ def test_null_options_mean_their_defaults(store_days):
 
 
 # ---- families, price source, options -----------------------------------------------------
+
+def test_family_replay_with_an_active_split_counts_each_member():
+    """The by_strategy frame reaches every span summary: a family's member exit reasons and
+    stops come from the per-member rows, not the day's root row."""
+    result = _done(children=[_child().to_dict()])
+    block = result["holdout"]
+    assert block["active"] is True
+    assert (len(block["tuned_dates"]), len(block["held_out_dates"])) == (45, 15)
+    all_, tuned, held = (result["summary_all"], result["summary_tuned"],
+                         result["summary_held_out"])
+    assert all_["days"] == tuned["days"] + held["days"] == 60
+    assert all_["stops"] == tuned["stops"] + held["stops"]
+    assert all_["total"] == pytest.approx(tuned["total"] + held["total"])
+    # the crash day's worst-day reason joins the members ("stop+expired"); without the
+    # per-member frame it would be the root's "stop" alone
+    assert all_["worst_days"][0]["exit_reason"] == "stop+expired"
+    assert tuned["worst_days"][0]["exit_reason"] == "stop+expired"
+    assert held["worst_days"][0]["exit_reason"] == "stop+expired"
+
 
 def test_children_are_replayed_only_with_children_on(store_days):
     crash = store_days[10].isoformat()

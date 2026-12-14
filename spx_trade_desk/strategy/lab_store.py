@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -207,3 +208,170 @@ def promote(drafts: Dict[str, Draft], name: str, live: Dict[str, Strategy], *,
             + ", ".join(f"'{n}'" for n in dropped)
             + " (a child needs a parent and at least one enabled trigger).")
     return tree
+
+
+# ---------------------------------------------------------------------------
+# Promote check: the over-tuning guard applied to the draft's cached runs
+# ---------------------------------------------------------------------------
+
+_NO_ELIGIBLE = ("No replay or replay-tune run with the hold-out guard on matches this "
+                "draft's current rules.")
+_NO_HELD_OUT_SPAN = ("The newest eligible run has no held-out span to check (too few days "
+                     "to hold any out, or no held-out numbers).")
+
+
+def _number(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _span_total(summary) -> Optional[float]:
+    """The ``total`` of a span summary, or None when it is missing / NaN / not a number."""
+    return _number(summary.get("total")) if isinstance(summary, dict) else None
+
+
+def _held_out_dates(result: dict) -> List[str]:
+    """The held-out dates in a stored result: top-level ``holdout`` or ``meta.holdout``."""
+    blocks = [result.get("holdout")]
+    meta = result.get("meta")
+    if isinstance(meta, dict):
+        blocks.append(meta.get("holdout"))
+    for block in blocks:
+        if isinstance(block, dict):
+            dates = block.get("held_out_dates")
+            if isinstance(dates, list) and dates:
+                return dates
+    return []
+
+
+def _eligible(run: dict, draft_hash: str) -> bool:
+    """A stored replay or replay-tune run made on ``draft_hash`` with the guard on."""
+    if not isinstance(run, dict) or not isinstance(draft_hash, str) or not draft_hash:
+        return False
+    if run.get("strategy_hash") != draft_hash or not run.get("holdout_active"):
+        return False
+    params = run.get("params") if isinstance(run.get("params"), dict) else {}
+    kind = run.get("kind")
+    if kind == "replay":
+        return params.get("evaluate_on") in (None, "replay")
+    if kind == "tune":
+        return params.get("evaluate_on") == "replay"
+    return False
+
+
+def _replay_held_out_net(result) -> Optional[float]:
+    if not isinstance(result, dict) or not _held_out_dates(result):
+        return None
+    return _span_total(result.get("summary_held_out"))
+
+
+def _tune_numbers(result):
+    """``(best_variant_name, best_held_out_net, baseline_held_out_net)`` or None.
+
+    The row under check is the best non-baseline variant on the tuned span (highest
+    ``summary_tuned.total``, first on ties); missing/NaN totals mean no usable span."""
+    if not isinstance(result, dict) or not _held_out_dates(result):
+        return None
+    variants = result.get("variants")
+    if not isinstance(variants, list):
+        return None
+    baseline, candidates = None, []
+    for payload in variants:
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("name") == "baseline":
+            if baseline is None:
+                baseline = payload
+        else:
+            candidates.append(payload)
+    if baseline is None or not candidates:
+        return None
+    baseline_net = _span_total(baseline.get("summary_held_out"))
+    if baseline_net is None:
+        return None
+    best, best_tuned = None, None
+    for payload in candidates:
+        tuned = _span_total(payload.get("summary_tuned"))
+        if tuned is None:
+            return None
+        if best is None or tuned > best_tuned:
+            best, best_tuned = payload, tuned
+    best_net = _span_total(best.get("summary_held_out"))
+    if best_net is None:
+        return None
+    return best.get("name"), best_net, baseline_net
+
+
+def _fmt(value: float) -> str:
+    text = f"{value:.2f}"
+    return "0.00" if text == "-0.00" else text
+
+
+def _unchecked(message: str) -> dict:
+    return {"status": "unchecked", "message": message, "held_out_net": None}
+
+
+def promote_check(draft_hash: str, runs: Sequence[dict]) -> dict:
+    """The promote warning for a draft's cached runs (never starts a run).
+
+    ``runs`` are stored run records (any order). Eligible runs are replay or replay-tune
+    runs with the hold-out guard on, made on ``draft_hash`` (a replay without
+    ``params.evaluate_on`` counts as replay; a tune needs ``evaluate_on == "replay"``) and
+    with a held-out span to check. The newest by ``created`` is checked:
+
+    - a replay run warns when its held-out net is zero or negative;
+    - a tune run checks the best non-baseline variant on the tuned span (highest
+      ``summary_tuned.total``, first on ties) and warns when its held-out net is zero or
+      negative or strictly less than the baseline variant's held-out net.
+
+    No eligible run, or no held-out span, is ``unchecked`` (the promote route lets it
+    through without an acknowledgement). The message is plain English and a warning lists
+    the held-out net (and, for a tune, the baseline's).
+    """
+    runs = list(runs or [])
+    eligible = [run for run in runs if _eligible(run, draft_hash)]
+    if not eligible:
+        return _unchecked(_NO_ELIGIBLE)
+    usable = []
+    for run in eligible:
+        result = run.get("result")
+        if run.get("kind") == "replay":
+            net = _replay_held_out_net(result)
+            if net is not None:
+                usable.append((str(run.get("created") or ""), run, net, None))
+        else:
+            numbers = _tune_numbers(result)
+            if numbers is not None:
+                usable.append((str(run.get("created") or ""), run, numbers[1], numbers))
+    if not usable:
+        return _unchecked(_NO_HELD_OUT_SPAN)
+    _, run, net, tune_numbers = max(usable, key=lambda item: item[0])
+
+    if run.get("kind") == "replay":
+        if net <= 0:
+            return {"status": "warn", "held_out_net": net,
+                    "message": (f"The newest eligible replay run has a held-out net of "
+                                f"{_fmt(net)}, which is zero or negative. Promoting anyway "
+                                f"needs acknowledgement.")}
+        return {"status": "ok", "held_out_net": net,
+                "message": f"The newest eligible replay run has a held-out net of {_fmt(net)}."}
+
+    name, best_net, baseline_net = tune_numbers
+    label = name if isinstance(name, str) else "the best variant"
+    if best_net <= 0:
+        return {"status": "warn", "held_out_net": best_net,
+                "message": (f"The best variant on the tuned span ({label}) has a held-out "
+                            f"net of {_fmt(best_net)}, which is zero or negative; the "
+                            f"baseline held-out net is {_fmt(baseline_net)}. Promoting "
+                            f"anyway needs acknowledgement.")}
+    if best_net < baseline_net:
+        return {"status": "warn", "held_out_net": best_net,
+                "message": (f"The best variant on the tuned span ({label}) has a held-out "
+                            f"net of {_fmt(best_net)}, less than the baseline held-out net "
+                            f"of {_fmt(baseline_net)}. Promoting anyway needs "
+                            f"acknowledgement.")}
+    return {"status": "ok", "held_out_net": best_net,
+            "message": (f"The best variant on the tuned span ({label}) has a held-out net "
+                        f"of {_fmt(best_net)} (baseline {_fmt(baseline_net)}).")}

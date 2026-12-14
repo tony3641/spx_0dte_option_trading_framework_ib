@@ -26,7 +26,19 @@ the held-out span. ``run_replay`` has no cancel hook, so the runner's progress c
 private exception once Cancel was requested (it unwinds the replay and ends the job
 ``cancelled``). The result is ``{summary_all, summary_tuned, summary_held_out, holdout: {active,
 fraction, tuned_dates, held_out_dates, notice}, days, warnings, caveats, price_sources}``; the
-warnings and caveats are the engine's own, and always present.
+warnings and caveats are the engine's own, and always present. A range with no replayed day
+(all rows skipped by the strategy's schedule or excluded for their data) is refused naming
+the Data & costs drawer.
+
+And ``tune``: knob variants (``sim.tune_spec.build_spec`` from the page's tries) run through
+``tune.run_experiment`` in memory with the draft's strategy and children, on the store's days
+(with ``holdout.HOLDOUT_FRACTION`` in the dataset only when the guard is on) or on the
+Monte Carlo (one seed with the guard off, the ranking seed plus the next two with it on).
+The result is ``run_experiment``'s output plus ``parent_only`` and a top-level
+``holdout: {active, ...}`` block (``_persist`` reads ``holdout.active``). A ``ValueError``
+``tune`` raises (VIX refusal, child refusal, a bad spec) is the job's plain refusal, in the
+command line's own words. ``run_experiment`` has no cancel hook either; its ``log`` callback
+is where the runner reports each finished run and raises the shared cancel exception.
 
 How a failure reaches the client and the log: a ``JobRefused``, an ``UploadError`` or a
 ``HistoryLocked`` is an ordinary refusal (IB down, a bad date, a busy store, a bad file): its
@@ -61,7 +73,8 @@ import numpy as np
 import pandas as pd
 
 from spx_trade_desk import resources
-from spx_trade_desk.sim import history, history_fetch, history_lock, holdout, jobs, replay
+from spx_trade_desk.sim import (history, history_fetch, history_lock, holdout, jobs, replay,
+                                tune, tune_spec)
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
@@ -416,14 +429,15 @@ def _scrub(value):
 
 def _persist(job: dict, result) -> None:
     params = job.get("params") if isinstance(job.get("params"), dict) else {}
-    holdout = result.get("holdout") if isinstance(result, dict) else None
+    holdout_block = result.get("holdout") if isinstance(result, dict) else None
     record = {
         "run_id": job["job_id"],
         "kind": job["kind"],
         "created": job["created"],
         "params": _scrub(_strip_uploads_and_tmpdirs(params, job["tmpdir"])),
         "strategy_hash": _strategy_hash(params),
-        "holdout_active": bool(holdout.get("active")) if isinstance(holdout, dict) else False,
+        "holdout_active": (bool(holdout_block.get("active"))
+                           if isinstance(holdout_block, dict) else False),
         "result": _scrub(result),
     }
     runs = _runs_dir()
@@ -674,13 +688,20 @@ def _run_history_fetch(params: dict, ctx: JobContext) -> dict:
 _PRICE_SOURCES = ("auto", "model", "recorded")
 _NO_HISTORY = ("No price history for that range. Open Data & costs (top right) and fetch or "
                "import SPX and VIX1D history first.")
+_NO_REPLAY_DAYS = ("No days were replayed: every day in the range was skipped by the strategy's "
+                   "schedule or excluded for its data. Open Data & costs (top right) to check "
+                   "the history store.")
 
 
-class _ReplayCancelled(Exception):
-    """Raised from the replay's progress callback once Cancel was requested. ``run_replay``
-    has no cancel hook, but an exception out of its callback unwinds it (a process pool is
-    terminated in its ``finally``), and ``_execute`` ends a job that raises after Cancel as
-    ``cancelled``."""
+class _JobCancelled(Exception):
+    """Raised from a replay/tune callback once Cancel was requested. Neither ``run_replay``
+    nor ``run_experiment`` has a cancel hook, but an exception out of the callback unwinds
+    the run (a process pool is terminated in its ``finally``), and ``_execute`` ends a job
+    that raises after Cancel as ``cancelled``."""
+
+
+# The replay kind's old private name, kept as an alias for anything importing it.
+_ReplayCancelled = _JobCancelled
 
 
 def _option(params: dict, name: str, default):
@@ -728,22 +749,25 @@ def _replay_window(start: Optional[date], end: Optional[date]) -> tuple:
 def _replay_payload(res, use_holdout: bool) -> dict:
     """The replay as the page reads it. The spans split the days the replay ran
     (``holdout.replayed_dates``); the day table keeps every day, a skipped one with its reason.
-    With the guard off, or too few days to split, ``summary_tuned`` is the whole run and
-    ``summary_held_out`` the empty summary. The engine's warnings and caveat are always
-    included: the page shows them above the numbers and cannot dismiss them."""
+    Every summary (``summary_all`` included) counts only those replayed days, never the
+    skipped or excluded rows. With the guard off, or too few days to split,
+    ``summary_tuned`` is the whole run and ``summary_held_out`` the empty summary. A range
+    where no day was replayed is a plain refusal naming the Data & costs drawer. The
+    engine's warnings and caveat are always included: the page shows them above the numbers
+    and cannot dismiss them."""
     days, by_strategy = res.days, res.days_by_strategy
     replayed = holdout.replayed_dates(days)
+    if not replayed:
+        raise JobRefused(_NO_REPLAY_DAYS)
     if use_holdout:
         tuned, held_out, notice = holdout.split_days(replayed, holdout.HOLDOUT_FRACTION,
                                                       holdout.MIN_DAYS)
     else:
         tuned, held_out, notice = replayed, [], None
     active = bool(held_out)
-    summary_tuned = (holdout.summarize_span(days, tuned, by_strategy) if active
-                     else copy.deepcopy(res.summary))
     return _scrub({
-        "summary_all": res.summary,
-        "summary_tuned": summary_tuned,
+        "summary_all": holdout.summarize_span(days, replayed, by_strategy),
+        "summary_tuned": holdout.summarize_span(days, tuned, by_strategy),
         "summary_held_out": holdout.summarize_span(days, held_out, by_strategy),
         "holdout": {"active": active,
                     "fraction": holdout.HOLDOUT_FRACTION if use_holdout else 0.0,
@@ -801,7 +825,7 @@ def _run_replay(params: dict, ctx: JobContext) -> dict:
 
     def on_progress(fraction: float, message: str) -> None:
         if ctx.cancelled():
-            raise _ReplayCancelled()
+            raise _JobCancelled()
         ctx.progress(fraction, f"Replaying days: {message}")
 
     ctx.progress(0.0, "Loading days from the history store")
@@ -810,6 +834,172 @@ def _run_replay(params: dict, ctx: JobContext) -> dict:
     return _replay_payload(res, use_holdout)
 
 
+# ---------------------------------------------------------------------------
+# Tune kind: knob variants over replay days or the Monte Carlo
+# ---------------------------------------------------------------------------
+
+_TUNE_EVALUATIONS = ("replay", "mc")
+_MC_DATASET_KEYS = ("source", "csv_path", "bar_size", "lookback_days", "spot0")
+_MC_RUN_KEYS = ("chunk_size", "equity", "ruin_threshold_pct", "bootstrap_seqs",
+                "bootstrap_len")
+
+
+def _mc_options(mc) -> tuple:
+    """``(dataset, run, stress, seed, n_paths, smoke)`` from the tune job's ``mc`` object.
+
+    Recognised keys are tune's own dataset / run / stress keys, top-level in ``mc`` or
+    inside a nested ``dataset`` / ``run`` / ``stress`` object. ``seed`` defaults to 42 (the
+    CLI's default), ``n_paths`` and the seed are passed to ``run_experiment`` explicitly (as
+    the CLI does, so an explicit ``n_paths`` beats ``smoke``). Unknown keys are ignored.
+    """
+    if mc is None:
+        mc = {}
+    if not isinstance(mc, dict):
+        raise JobRefused("mc must be an object of Monte Carlo options")
+    nested_dataset = mc.get("dataset") if isinstance(mc.get("dataset"), dict) else {}
+    nested_run = mc.get("run") if isinstance(mc.get("run"), dict) else {}
+    nested_stress = mc.get("stress") if isinstance(mc.get("stress"), dict) else {}
+    dataset_src = {**nested_dataset, **mc}
+    run_src = {**nested_run, **mc}
+    source = dataset_src.get("source")
+    if source is None:
+        source = "csv" if dataset_src.get("csv_path") else "auto"
+    dataset = {"source": source}
+    for key in _MC_DATASET_KEYS:
+        if key != "source" and dataset_src.get(key) is not None:
+            dataset[key] = dataset_src[key]
+    run = {key: run_src[key] for key in _MC_RUN_KEYS if run_src.get(key) is not None}
+    stress = dict(nested_stress)
+    for key in tune._STRESS_KEYS:
+        if mc.get(key) is not None:
+            stress[key] = mc[key]
+    seed = run_src.get("seed", 42)
+    if seed is None:
+        seed = 42
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise JobRefused("mc.seed must be a whole number")
+    n_paths = run_src.get("n_paths")
+    if n_paths is not None and (isinstance(n_paths, bool) or not isinstance(n_paths, int)):
+        raise JobRefused("mc.n_paths must be a whole number")
+    smoke = mc.get("smoke", False)
+    if not isinstance(smoke, bool):
+        raise JobRefused("mc.smoke must be true or false")
+    return dataset, run, stress, seed, n_paths, smoke
+
+
+def _tune_replay_dataset(params: dict, use_holdout: bool) -> dict:
+    """The replay dataset for a tune: source, from/to only when given, and the hold-out
+    fraction only when the guard is on (the key is absent when it is off). Bad dates and a
+    range the store does not cover are refused like the replay kind."""
+    start = _parse_day(params.get("from"), "from")
+    end = _parse_day(params.get("to"), "to")
+    if start is not None and end is not None and start > end:
+        raise JobRefused("from must not be after to")
+    _replay_window(start, end)              # same Data & costs refusal as the replay kind
+    dataset = {"source": "replay"}
+    if start is not None:
+        dataset["from"] = start.isoformat()
+    if end is not None:
+        dataset["to"] = end.isoformat()
+    if use_holdout:
+        dataset["holdout"] = holdout.HOLDOUT_FRACTION
+    return dataset
+
+
+def _tune_holdout_block(evaluate_on: str, use_holdout: bool, seeds, out: dict) -> dict:
+    """The top-level ``holdout`` block ``_persist`` reads (``active``) and the page shows."""
+    if evaluate_on == "replay":
+        meta_holdout = (out.get("meta") or {}).get("holdout")
+        meta_holdout = meta_holdout if isinstance(meta_holdout, dict) else {}
+        held = list(meta_holdout.get("held_out_dates") or [])
+        return {"active": bool(held),
+                "fraction": meta_holdout.get(
+                    "fraction", holdout.HOLDOUT_FRACTION if use_holdout else 0.0),
+                "tuned_dates": list(meta_holdout.get("tuned_dates") or []),
+                "held_out_dates": held,
+                "notice": meta_holdout.get("notice")}
+    return {"active": len(seeds) > 1, "seeds": list(seeds), "ranking_seed": seeds[0],
+            "held_out_seeds": list(seeds[1:])}
+
+
+def _run_tune(params: dict, ctx: JobContext) -> dict:
+    """``{strategy, children, evaluate_on, tries, mode, from?, to?, holdout, mc?}``: build a
+    tune spec from the tries (``sim.tune_spec.build_spec``) and run it with
+    ``tune.run_experiment`` in memory over the draft's strategy and children (never the live
+    store).
+
+    Replay tunes over the store's days, with the hold-out fraction in the dataset only when
+    the guard is on. A Monte Carlo tune runs one seed with the guard off, or the seed and
+    the next two (the first ranks, the two after are held out) with it on. Tune is
+    parent-only: children are passed in the strategies (so the stored rules hash covers the
+    family) and ``parent_only`` is true when they were given. A ``ValueError`` from tune is
+    the job's plain refusal in the command line's own words. ``run_experiment`` has no
+    cancel hook, so its log callback is where Cancel is observed and progress reported.
+    """
+    evaluate_on = params.get("evaluate_on")
+    if evaluate_on not in _TUNE_EVALUATIONS:
+        raise JobRefused("evaluate_on must be replay or mc")
+    use_holdout = _flag(params, "holdout", True)
+    strategy = _load_strategy(params.get("strategy"), "strategy")
+    raw_children = _option(params, "children", [])
+    if not isinstance(raw_children, list):
+        raise JobRefused("children must be a list of strategies")
+    children = [_load_strategy(child, f"child {i}")
+                for i, child in enumerate(raw_children, 1)]
+    strategies = {strategy.name: strategy}
+    for child in children:
+        strategies[child.name] = child
+    parent_only = bool(children)
+
+    if evaluate_on == "replay":
+        dataset = _tune_replay_dataset(params, use_holdout)
+        run = stress = None
+        seeds = n_paths = None
+        smoke = False
+    else:
+        dataset, run, stress, seed, n_paths, smoke = _mc_options(_option(params, "mc", {}))
+        seeds = [seed, seed + 1, seed + 2] if use_holdout else [seed]
+
+    try:
+        spec = tune_spec.build_spec(strategy.name, params.get("tries"), params.get("mode"),
+                                    dataset, stress=stress, run=run)
+    except ValueError as e:
+        raise JobRefused(str(e)) from None
+    if ctx.cancelled():
+        return {}
+
+    variants = len(spec["variants"])
+    total_runs = (variants + 1) * (len(seeds) if seeds else 1)
+    finished = {"runs": 0}
+
+    def on_log(line: str) -> None:
+        # run_experiment's only per-run hook: one progress line per finished run (and one
+        # starting line per seed / experiment). Warnings and caveats are echoed separately.
+        if ctx.cancelled():
+            raise _JobCancelled()
+        if line.startswith("  ") and not line.startswith(("  warning:", "  caveat:")):
+            finished["runs"] += 1
+            fraction = min(finished["runs"] / max(total_runs, 1), 0.99)
+            ctx.progress(fraction, f"Tune: {min(finished['runs'], total_runs)} of "
+                                   f"{total_runs} runs done")
+
+    ctx.progress(0.0, f"Running {variants} variant(s) ({total_runs} runs)")
+    out_dir = str(Path(ctx.tmpdir) / "tune")
+    try:
+        out = tune.run_experiment(spec, out_dir, strategies=strategies, seeds=seeds,
+                                  n_paths=n_paths, smoke=smoke, log=on_log)
+    except (ValueError, FileNotFoundError) as e:
+        raise JobRefused(str(e)) from None
+    if ctx.cancelled():
+        return {}
+    result = _scrub(out)
+    result["parent_only"] = parent_only
+    result["holdout"] = _scrub(_tune_holdout_block(evaluate_on, use_holdout, seeds, out))
+    ctx.progress(1.0, "Tune finished")
+    return result
+
+
 register("history_import", _run_history_import)
 register("history_fetch", _run_history_fetch)
 register("replay", _run_replay)
+register("tune", _run_tune)

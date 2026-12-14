@@ -31,6 +31,25 @@ def _row(name: str, draft: lab_store.Draft, drafts: dict) -> dict:
             "hash": lab_store.rules_hash(s, children), "strategy": s.to_dict()}
 
 
+def _stored_runs(limit: int = 50) -> list:
+    """The full stored runs, newest first: the summaries carry no ``strategy_hash`` or
+    ``evaluate_on``, so the promote check loads each one."""
+    runs = []
+    for summary in lab_jobs.recent_runs(limit=limit):
+        try:
+            runs.append(lab_jobs.load_run(summary["run_id"]))
+        except KeyError:
+            continue
+    return runs
+
+
+def _promote_check(drafts: dict, name: str) -> dict:
+    """The promote check for draft ``name``: its rules hash is computed over its whole tree
+    (parent and child drafts, the same way the promote tree is built)."""
+    tree = lab_store._tree({n: d.strategy for n, d in drafts.items()}, name)
+    return lab_store.promote_check(lab_store.rules_hash(tree[0], tree[1:]), _stored_runs())
+
+
 def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
     router = APIRouter(prefix="/api/lab")
 
@@ -82,6 +101,13 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
             lab_store.save_drafts(None, drafts)
         return {"removed": removed}
 
+    @router.get("/drafts/{name}/promote-check")
+    def promote_check_route(name: str):
+        drafts = lab_store.load_drafts()
+        if name not in drafts:
+            return _err(404, f"No draft named '{name}'.")
+        return _promote_check(drafts, name)
+
     @router.post("/drafts/{name}/promote")
     async def promote_draft(name: str, body: dict = Body(default={})):
         state = get_state()
@@ -97,6 +123,9 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
             err = _budget_error(state, s.budget)
             if err:
                 return _err(409, f"'{s.name}': {err}")
+        check = _promote_check(drafts, name)
+        if check["status"] == "warn" and body.get("acknowledged") is not True:
+            return _err(409, check["message"])
         for s in strategies:
             save_strategy(None, s)
             state.strategies[s.name] = s
