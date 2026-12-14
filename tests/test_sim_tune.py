@@ -2,13 +2,13 @@
 """Tests for the strategy-tuning variant runner (tune.py)."""
 import copy
 import csv
+import hashlib
 import json
 import os
 
 import pytest
 
-from spx_trade_desk.sim import jobs
-from spx_trade_desk.sim import tune
+from spx_trade_desk.sim import holdout, jobs, replay, tune
 from spx_trade_desk.strategy.models import Condition, Strategy
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "SPX_1min_10d.csv")
@@ -417,3 +417,138 @@ def test_replay_refuses_bar_size_and_spot0_cli_overrides(tmp_path, monkeypatch, 
     assert tune.main(["--spec", str(spec_path), "--out", str(tmp_path / "cli")] + flag) == 2
     assert flag[0] in capsys.readouterr().err                     # names the flag, not a key
     assert not os.path.exists(tmp_path / "cli")
+
+
+# ---------------------------------------------------------------- hold-out spans
+# A replay dataset key "holdout" (a fraction between 0 and 1) splits each run's replayed days
+# into a tuned and a held-out span with sim.holdout: every variant then carries its per-day
+# rows and the two span summaries, and results.csv gains tuned_total and held_out_total.
+# Without the key nothing changes, down to the bytes of results.csv.
+
+# Captured BEFORE hold-out support was added, with the four invented days above: the exact
+# results.csv, and a hash of results.json after removing the two volatile meta fields
+# (generated_at, total_elapsed_s). Re-derive the hash by deleting those two keys and hashing
+# json.dumps(data, sort_keys=True) if the pinned output ever changes on purpose.
+_NO_HOLDOUT_CSV = (
+    "variant,total,y2027,win_rate,max_dd,worst_day,stops,cvar5,days_traded,knobs\n"
+    "baseline,800.0,800.0,1.0,0.0,200.0,0,200.0,4,{}\n"
+    'credit_floor,0.0,0.0,nan,0.0,,0,nan,0,"{""credit.min"": 99.0}"\n'
+    'stop_wide,800.0,800.0,1.0,0.0,200.0,0,200.0,4,"{""exit.stop_multiplier"": 4.0}"\n'
+)
+_NO_HOLDOUT_META_KEYS = ["slug", "strategy", "source", "dataset", "stress", "requested",
+                         "days", "same_days", "smoke", "cfg", "knob_whitelist",
+                         "generated_at", "total_elapsed_s"]
+_NO_HOLDOUT_VARIANT_KEYS = ["name", "knobs", "days", "summary", "replay_meta"]
+_NO_HOLDOUT_JSON_SHA256 = "d8b6360bca73c3fba11024f41ce395d4ce0b3111203d540b3e8b72e04b11c93e"
+
+
+def test_spec_without_holdout_output_unchanged(tmp_path):
+    root = tmp_path / "history"
+    _write_history(root)
+    tune.run_experiment(_replay_spec(), str(tmp_path / "out"),
+                        strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                        history_root=root, library_root=tmp_path / "no_library")
+    assert (tmp_path / "out" / "results.csv").read_bytes() == _NO_HOLDOUT_CSV.encode("utf-8")
+    data = json.loads((tmp_path / "out" / "results.json").read_text(encoding="utf-8"))
+    assert list(data["meta"]) == _NO_HOLDOUT_META_KEYS         # no held-out block appeared
+    assert [list(p) for p in data["variants"]] == [_NO_HOLDOUT_VARIANT_KEYS] * 3
+    assert data["meta"]["days"] == list(REPLAY_DAYS)
+    # volatile in every run, so they are not part of the pin
+    data["meta"].pop("generated_at")
+    data["meta"].pop("total_elapsed_s")
+    pinned = json.dumps(data, sort_keys=True)
+    assert hashlib.sha256(pinned.encode()).hexdigest() == _NO_HOLDOUT_JSON_SHA256
+
+
+def test_holdout_adds_spans_and_columns(tmp_path, monkeypatch):
+    # The tuner reads holdout.MIN_DAYS when it runs (not the default bound at import), so the
+    # four invented days can be split. The strategy skips Thursday: a skipped row stays in the
+    # day table but is not a day the split may hold out.
+    monkeypatch.setattr(holdout, "MIN_DAYS", 2)
+    root = tmp_path / "history"
+    _write_history(root)
+    strategy = _replay_strategy()
+    strategy.run_days = [0, 1, 2]                    # Mon-Wed; Thursday 2027-11-18 is skipped
+    results = tune.run_experiment(_replay_spec(holdout=0.25), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": strategy}, log=_QUIET,
+                                  history_root=root, library_root=tmp_path / "no_library")
+    assert results["meta"]["holdout"] == {
+        "fraction": 0.25,
+        "tuned_dates": list(REPLAY_DAYS[:2]),
+        "held_out_dates": [REPLAY_DAYS[2]],
+        "notice": None,
+    }
+    by_name = {p["name"]: p for p in results["variants"]}
+    assert list(by_name) == ["baseline", "credit_floor", "stop_wide"]
+    for payload in results["variants"]:
+        assert list(payload) == (_NO_HOLDOUT_VARIANT_KEYS
+                                 + ["days_rows", "summary_tuned", "summary_held_out"])
+        rows = payload["days_rows"]
+        assert [r["date"] for r in rows] == list(REPLAY_DAYS)      # skipped day included
+        assert all(tuple(r) == replay.DAY_COLUMNS for r in rows)
+        assert rows[3]["skip_reason"] == "run_days"
+        json.dumps(payload, allow_nan=False)             # plain JSON: no NaN, no numpy
+    base = by_name["baseline"]
+    assert (base["summary"]["days"], base["summary_tuned"]["days"],
+            base["summary_held_out"]["days"]) == (4, 2, 1)
+    assert (base["summary_tuned"]["traded"] + base["summary_held_out"]["traded"]
+            == base["summary"]["traded"])
+    assert (base["summary_tuned"]["total"] + base["summary_held_out"]["total"]
+            == pytest.approx(base["summary"]["total"]))
+
+    with open(tmp_path / "out" / "results.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert list(rows[0]) == ["variant", "total", "tuned_total", "held_out_total", "y2027",
+                             "win_rate", "max_dd", "worst_day", "stops", "cvar5",
+                             "days_traded", "knobs"]
+    for row in rows:
+        payload = by_name[row["variant"]]
+        assert float(row["tuned_total"]) == pytest.approx(payload["summary_tuned"]["total"])
+        assert float(row["held_out_total"]) == pytest.approx(
+            payload["summary_held_out"]["total"])
+
+
+def test_holdout_refused_for_mc_dataset():
+    dataset = {**_spec()["dataset"], "holdout": 0.25}
+    with pytest.raises(ValueError, match="replay"):
+        tune.validate_spec(_spec(dataset=dataset))
+    assert tune.validate_spec(_replay_spec(holdout=0.25))["dataset"]["holdout"] == 0.25
+
+
+@pytest.mark.parametrize("fraction", [True, False, "0.25", 0, 1, 0.0, 1.0, -0.25, 1.25,
+                                      float("nan"), float("inf")])
+def test_holdout_out_of_range_refused(fraction):
+    with pytest.raises(ValueError, match=r"dataset\.holdout"):
+        tune.validate_spec(_replay_spec(holdout=fraction))
+
+
+def test_holdout_below_min_days_notice(tmp_path):
+    root = tmp_path / "history"
+    _write_history(root)
+    results = tune.run_experiment(_replay_spec(holdout=0.25), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                                  history_root=root, library_root=tmp_path / "no_library")
+    assert holdout.MIN_DAYS == 40                    # the real minimum: 4 days cannot split
+    assert results["meta"]["holdout"] == {
+        "fraction": 0.25,
+        "tuned_dates": list(REPLAY_DAYS),
+        "held_out_dates": [],
+        "notice": ("Too few days to hold any out (4 < 40): all days are used and results "
+                   "are not held out."),
+    }
+    for payload in results["variants"]:
+        assert payload["summary_tuned"] == payload["summary"]
+        held = payload["summary_held_out"]
+        assert (held["days"], held["traded"], held["total"], held["stops"]) == (0, 0, 0.0, 0)
+        assert held["win_rate"] is None and held["cvar5"] is None
+        assert held["by_year"] == {} and held["worst_days"] == []
+
+    with open(tmp_path / "out" / "results.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    # the columns exist whenever the key is given, even when nothing is held out
+    assert list(rows[0])[1:4] == ["total", "tuned_total", "held_out_total"]
+    by_name = {p["name"]: p for p in results["variants"]}
+    for row in rows:
+        assert float(row["held_out_total"]) == 0.0
+        assert float(row["tuned_total"]) == pytest.approx(
+            by_name[row["variant"]]["summary"]["total"])

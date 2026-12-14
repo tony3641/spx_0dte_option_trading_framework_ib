@@ -31,7 +31,12 @@ sample. It is deterministic and has no seed: ``--seed`` / ``--seeds`` and ``--n-
 refused, and so are ``--bar-size`` / ``--spot0`` and, when a day in the window lacks 1-minute
 VIX, a ``volatility.*`` variant or a VIX-gated strategy (replay would run the gate off). It
 runs the named strategy without its children (``replay run`` replays the family). results.csv then holds REPLAY_COLUMNS (one ``y<YYYY>`` net column per year traded by
-any run), and results.json each run's summary and replay meta.
+any run), and results.json each run's summary and replay meta. A ``holdout`` key in the replay
+dataset (a fraction strictly between 0 and 1) splits each run's replayed days into the tuned
+and the held-out span with ``sim.holdout``: every variant then also carries its per-day rows
+(``days_rows``), ``summary_tuned`` and ``summary_held_out``, results.csv gains
+``tuned_total`` and ``held_out_total``, and the top-level meta gains a ``holdout`` block.
+Without the key the output is unchanged.
 """
 import argparse
 import copy
@@ -44,6 +49,9 @@ import time
 from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
 
 from spx_trade_desk.resources import EXPERIMENTS_DIR
 from spx_trade_desk.sim.config import REMOVED_KEYS, SimRunConfig, removed_key_warnings
@@ -68,8 +76,9 @@ KNOB_WHITELIST = (
     "budget",
 )
 
-_DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days", "from", "to")
-_REPLAY_DATASET_KEYS = ("source", "from", "to")
+_DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days", "from", "to",
+                 "holdout")
+_REPLAY_DATASET_KEYS = ("source", "from", "to", "holdout")
 # Replay prices from the real day (tables per day by tier "auto"): the path-model and pricer
 # dials have nothing to act on, so a replay spec refuses them rather than ignoring them.
 _REPLAY_STRESS_KEYS = ("stop_extra", "stop_slippage", "tick_size", "ladder_range_pct")
@@ -262,9 +271,10 @@ def _iso_date(name: str, v: Any) -> date:
 
 
 def _check_replay_dataset(dataset: dict) -> None:
-    """``from`` / ``to`` belong to the replay source; the replay source takes nothing else."""
+    """``from`` / ``to`` and ``holdout`` belong to the replay source; the replay source takes
+    nothing else. ``holdout`` is the held-out fraction: strictly between 0 and 1."""
     if dataset.get("source") != "replay":
-        for k in ("from", "to"):
+        for k in ("from", "to", "holdout"):
             if k in dataset:
                 raise ValueError(f"dataset.{k} applies to source 'replay' only")
         return
@@ -273,6 +283,12 @@ def _check_replay_dataset(dataset: dict) -> None:
             raise ValueError(f"dataset.{k} does not apply to source 'replay' (it replays the "
                              f"history store's 1-minute days); allowed: "
                              f"{', '.join(_REPLAY_DATASET_KEYS)}")
+    fraction = dataset.get("holdout")
+    if fraction is not None and (isinstance(fraction, bool)
+                                 or not isinstance(fraction, (int, float))
+                                 or not 0.0 < fraction < 1.0):
+        raise ValueError(f"dataset.holdout must be a number strictly between 0 and 1, "
+                         f"got {fraction!r}")
     start = _iso_date("from", dataset["from"]) if dataset.get("from") is not None else None
     end = _iso_date("to", dataset["to"]) if dataset.get("to") is not None else None
     if start is not None and end is not None and start > end:
@@ -468,9 +484,13 @@ def _replay_cfg(spec: dict, name: str) -> SimRunConfig:
     return cfg
 
 
-def _replay_row(name: str, summary: dict, knobs: dict, years: List[str]) -> dict:
+def _replay_row(name: str, summary: dict, knobs: dict, years: List[str],
+                span_summaries=None) -> dict:
     worst = summary["worst_days"]
     row = {"variant": name, "total": summary["total"]}
+    if span_summaries is not None:                 # (tuned summary, held-out summary)
+        row["tuned_total"] = span_summaries[0]["total"]
+        row["held_out_total"] = span_summaries[1]["total"]
     row.update({f"y{y}": (summary["by_year"][y]["net"] if y in summary["by_year"] else 0.0)
                 for y in years})
     row.update(win_rate=summary["win_rate"], max_dd=summary["max_dd"],
@@ -481,10 +501,15 @@ def _replay_row(name: str, summary: dict, knobs: dict, years: List[str]) -> dict
 
 
 def _json_safe(v):
+    """JSON-safe copy: NaN -> null, numpy scalars -> Python scalars, Timestamps -> ISO."""
     if isinstance(v, dict):
         return {str(k): _json_safe(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [_json_safe(x) for x in v]
+    if isinstance(v, np.generic):                 # numpy.int64 / bool_ / float64, ...
+        return _json_safe(v.item())
+    if isinstance(v, pd.Timestamp):
+        return v.isoformat()
     if isinstance(v, float) and v != v:          # NaN -> null
         return None
     return v
@@ -493,8 +518,10 @@ def _json_safe(v):
 def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strategy], *,
                            seeds, n_paths, smoke, log, history_root, library_root) -> dict:
     """Baseline first, then every variant, each through ``replay.run_replay`` on the same
-    days. Refused before any compute: seeds and n_paths (a replay has neither)."""
-    from spx_trade_desk.sim import replay
+    days. Refused before any compute: seeds and n_paths (a replay has neither). With a
+    ``dataset.holdout`` fraction every variant additionally gets its per-day rows and the
+    tuned / held-out summaries, and the top-level meta gets the split block."""
+    from spx_trade_desk.sim import holdout, replay
     if seeds is not None:
         raise ValueError("replay is deterministic and has no seed: drop --seed / --seeds "
                          "(the store's days are the sample)")
@@ -541,12 +568,39 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
     same_days = all(list(r.days["date"]) == days for _, _, r in results)
     if not same_days:                       # pragma: no cover - one store, one window
         log("WARNING: the runs saw different days; the comparison is not paired")
+    # Hold-out spans: split the days the baseline replayed (``replayed_dates``: a
+    # schedule-skipped or excluded row is not a day to hold out, and never by row position).
+    # Knobs do not change that set, so one split serves every variant. The tunables are read
+    # here, not taken from ``split_days``' import-time defaults.
+    fraction = (spec.get("dataset") or {}).get("holdout")
+    span = None
+    holdout_block = None
+    if fraction is not None:
+        tuned, held_out, notice = holdout.split_days(
+            holdout.replayed_dates(results[0][2].days), fraction, min_days=holdout.MIN_DAYS)
+        span = (tuned, held_out)
+        holdout_block = {"fraction": fraction,
+                         "tuned_dates": [d.isoformat() for d in tuned],
+                         "held_out_dates": [d.isoformat() for d in held_out],
+                         "notice": notice}
+    span_summaries = ([None] * len(results) if span is None
+                      else [(holdout.summarize_span(r.days, span[0]),
+                             holdout.summarize_span(r.days, span[1]))
+                            for _, _, r in results])
     years = sorted({y for _, _, r in results for y in r.summary["by_year"]})
-    rows = [_replay_row(v, r.summary, k, years) for v, k, r in results]
-    payloads = [dict(name=v, knobs=k, days=list(r.days["date"]), summary=_json_safe(r.summary),
-                     replay_meta=_json_safe({key: val for key, val in r.meta.items()
-                                             if key != "cfg"}))
-                for v, k, r in results]
+    rows = [_replay_row(v, r.summary, k, years, sums)
+            for (v, k, r), sums in zip(results, span_summaries)]
+    payloads = []
+    for (v, k, r), sums in zip(results, span_summaries):
+        payload = dict(name=v, knobs=k, days=list(r.days["date"]),
+                       summary=_json_safe(r.summary),
+                       replay_meta=_json_safe({key: val for key, val in r.meta.items()
+                                               if key != "cfg"}))
+        if sums is not None:
+            payload.update(
+                days_rows=_json_safe(r.days[list(replay.DAY_COLUMNS)].to_dict("records")),
+                summary_tuned=_json_safe(sums[0]), summary_held_out=_json_safe(sums[1]))
+        payloads.append(payload)
 
     os.makedirs(out_dir, exist_ok=True)
     out = dict(
@@ -558,8 +612,12 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
                   generated_at=datetime.now().isoformat(timespec="seconds"),
                   total_elapsed_s=round(time.time() - t_start, 1)),
         variants=payloads)
-    columns = [REPLAY_COLUMNS[0], REPLAY_COLUMNS[1]] + [f"y{y}" for y in years] \
-        + list(REPLAY_COLUMNS[2:])
+    if holdout_block is not None:
+        out["meta"]["holdout"] = holdout_block
+    columns = [REPLAY_COLUMNS[0], REPLAY_COLUMNS[1]]
+    if span is not None:
+        columns += ["tuned_total", "held_out_total"]
+    columns += [f"y{y}" for y in years] + list(REPLAY_COLUMNS[2:])
     csv_path = os.path.join(out_dir, "results.csv")
     json_path = os.path.join(out_dir, "results.json")
     with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
