@@ -579,14 +579,34 @@ const RuleEditor = (function () {
         return instance;
     }
 
+    // Knobs from sim.tune.KNOB_WHITELIST by condition kind and param key, so the rules column can
+    // put a Try... control on each tunable rule. Non-whitelisted rules get nothing.
+    const COND_KNOBS = {
+        short_delta: { min: 'short_delta.min', max: 'short_delta.max' },
+        spread_width: { min: 'spread_width.min', max: 'spread_width.max' },
+        credit: { min: 'credit.min', max: 'credit.max' },
+        entry_window: { start: 'entry_window.start', end: 'entry_window.end' },
+        volatility: { vix_enabled: 'volatility.vix_enabled', vix_op: 'volatility.vix_op',
+                      vix_value: 'volatility.vix_value' },
+    };
+
     // Read-only compact summary of a strategy (pure: no DOM, every text escaped). `children` is an
-    // optional list of child strategies to list underneath. Used by the Lab rules column.
-    function summaryHtml(strategy, children) {
+    // optional list of child strategies to list underneath. Used by the Lab rules column and the
+    // Strategies tab. With `opts.knobs` (a map of knob name -> {html, tried}) the Tune-enabled Lab
+    // rules column adds a Try... control to each tunable rule and highlights tried rules.
+    function summaryHtml(strategy, children, opts) {
         const s = strategy || {};
+        const K = (opts && opts.knobs) ? opts.knobs : null;
+        const slot = (knob) => (K && knob && K[knob]) ? K[knob] : null;
         const fmtParams = (p) => Object.entries(p || {})
             .filter(([, v]) => v !== null && v !== undefined && v !== '')
             .map(([k, v]) => `${k}=${v}`).join(', ');
-        const row = (k, v) => `<div class="rs-row"><span class="rs-k">${esc(k)}</span><span class="rs-v">${v}</span></div>`;
+        const row = (k, v, knob) => {
+            const sp = slot(knob);
+            if (!sp) return `<div class="rs-row"><span class="rs-k">${esc(k)}</span><span class="rs-v">${v}</span></div>`;
+            return `<div class="rs-row${sp.tried ? ' trying' : ''}" data-knob="${esc(knob)}">` +
+                `<span class="rs-k">${esc(k)}</span><span class="rs-v">${v}${sp.html || ''}</span></div>`;
+        };
         const list = (items) => items.length
             ? `<ul class="rs-list">${items.map(i => `<li>${i}</li>`).join('')}</ul>` : '<span class="rs-none">none</span>';
         const exit = s.exit_rules || {};
@@ -597,12 +617,39 @@ const RuleEditor = (function () {
         let html = '<div class="rule-summary">';
         html += row('Direction', esc(s.direction === 'bear_call' ? 'Bear call' : 'Bull put'));
         html += row('Run days', esc(days || 'none') + (gates ? ' (' + esc(gates) + ')' : ''));
-        html += row('Budget', s.budget != null ? '$' + esc(Number(s.budget).toLocaleString()) : 'n/a');
-        html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' (% of credit)' : '') : 'none');
-        html += row('Stop loss', sl ? esc(sl.multiplier) + 'x credit' : 'none');
+        html += row('Budget', s.budget != null ? '$' + esc(Number(s.budget).toLocaleString()) : 'n/a', 'budget');
+        html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' (% of credit)' : '') : 'none',
+                    'take_profit.pct');
+        html += row('Stop loss', sl ? esc(sl.multiplier) + 'x credit' : 'none', 'exit.stop_multiplier');
         html += `<div class="rs-h">Conditions</div>` + list((s.conditions || []).map(c => {
-            const p = fmtParams(c.params);
-            return `${c.enabled ? '' : '(disabled) '}${esc(c.kind)}${p ? ': ' + esc(p) : ''}`;
+            if (!K) {
+                const p = fmtParams(c.params);
+                return `${c.enabled ? '' : '(disabled) '}${esc(c.kind)}${p ? ': ' + esc(p) : ''}`;
+            }
+            const knobs = COND_KNOBS[c.kind] || {};
+            const entries = Object.entries(c.params || {})
+                .filter(([, v]) => v !== null && v !== undefined && v !== '');
+            // A tunable optional bound that is not set yet is still a rule worth trying.
+            const present = new Set(entries.map(([k]) => k));
+            Object.keys(knobs).forEach(k => {
+                if (!present.has(k)) entries.push([k, null]);
+            });
+            const slots = entries.map(([k]) => slot(knobs[k])).filter(Boolean);
+            if (!slots.length) {
+                const p = fmtParams(c.params);
+                return `${c.enabled ? '' : '(disabled) '}${esc(c.kind)}${p ? ': ' + esc(p) : ''}`;
+            }
+            const tried = slots.some(sp => sp.tried);
+            const inner = entries.map(([k, v]) => {
+                const knob = knobs[k];
+                const sp = slot(knob);
+                const text = `${k}=${v === null || v === undefined ? 'unset' : v}`;
+                if (!sp) return `<span class="rs-param">${esc(text)}</span>`;
+                return `<span class="rs-param-wrap${sp.tried ? ' trying' : ''}" data-knob="${esc(knob)}">` +
+                    `<span class="rs-param">${esc(text)}</span>${sp.html || ''}</span>`;
+            }).join('');
+            return `<span class="rs-cond${tried ? ' trying' : ''}">${c.enabled ? '' : '(disabled) '}${esc(c.kind)}</span>` +
+                `<span class="rs-params">${inner}</span>`;
         }));
         if (s.parent_name || (s.subsequent_triggers || []).length) {
             html += `<div class="rs-h">Triggers${s.parent_name ? ' (after ' + esc(s.parent_name) + ', ' + esc(s.trigger_logic || 'any') + ')' : ''}</div>`

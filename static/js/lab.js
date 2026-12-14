@@ -25,6 +25,11 @@ const StrategyLab = (function () {
     let activePage = null;
     const mounted = {};
     const listeners = [];
+    let tryOpen = new Set();       // Try... editors open in the rules column (Tune page)
+    const tryErrors = {};          // knob -> inline error text of its Try... editor
+    let promoteCheck = null;       // the last promote-check answer for promoteCheckKey
+    let promoteCheckKey = '';
+    let promoteCheckSeq = 0;
 
     async function api(path, method, body) {
         const resp = await fetch('/api/lab' + path, {
@@ -71,14 +76,146 @@ const StrategyLab = (function () {
         $('labDelete').disabled = !r;
         $('labPromote').disabled = !r;
         $('labEditRules').disabled = !r;
+        updatePromoteLabel();
+    }
+
+    // ---- rules column (with Try... controls while the Tune page is open) ----
+    function tuneActive() {
+        return activePage === 'tune' && typeof LabTune !== 'undefined' && typeof LabTune.getKnobValues === 'function';
+    }
+
+    function tryControlHtml(knob) {
+        const info = LabTune.knobInfo ? LabTune.knobInfo(knob) : null;
+        if (!info) return null;
+        const values = LabTune.getKnobValues(knob);
+        const tried = values.length > 0;
+        const open = tryOpen.has(knob);
+        const label = info.label || knob;
+        let input;
+        if (info.kind === 'time') {
+            input = `<input type="time" class="lab-try-input" data-try-input="${esc(knob)}" aria-label="Value for ${esc(label)}">`;
+        } else if (info.kind === 'bool') {
+            input = `<select class="lab-try-input" data-try-input="${esc(knob)}" aria-label="Value for ${esc(label)}">` +
+                '<option value="true">true</option><option value="false">false</option></select>';
+        } else if (info.kind === 'op') {
+            input = `<select class="lab-try-input" data-try-input="${esc(knob)}" aria-label="Value for ${esc(label)}">` +
+                (info.options || []).map(o => `<option value="${esc(o)}">${esc(o)}</option>`).join('') + '</select>';
+        } else {
+            input = `<input type="text" class="lab-try-input" data-try-input="${esc(knob)}" inputmode="decimal" ` +
+                `placeholder="value or value, value" aria-label="Values for ${esc(label)}">`;
+        }
+        const hint = info.kind === 'time' ? 'a time (HH:MM)'
+            : (info.kind === 'bool' ? 'true or false'
+            : (info.kind === 'op' ? (info.options || []).join(', ')
+            : 'one or more numbers, separated by commas'));
+        const chips = values.map((v, i) =>
+            `<span class="lab-try-chip" data-try-chip="${esc(knob)}" data-value="${esc(String(v))}">` +
+            `${esc(String(v))}<button type="button" class="lab-try-chip-x" data-try-remove="${esc(knob)}" data-index="${i}" ` +
+            `aria-label="Remove ${esc(String(v))}">\u00D7</button>` +
+            `<span class="help" tabindex="0" aria-label="Remove value explanation">?<span class="tooltip" role="tooltip">` +
+            `Remove this value from the values being tried for ${esc(label)}.</span></span></span>`).join('');
+        const err = tryErrors[knob]
+            ? `<span class="lab-try-err" data-try-err="${esc(knob)}">${esc(tryErrors[knob])}</span>` : '';
+        const box = open
+            ? `<span class="lab-try-box" data-try-box="${esc(knob)}">` +
+              `<span class="lab-try-chips">${chips || '<span class="lab-try-none">No values yet.</span>'}</span>` +
+              `<span class="lab-try-addrow">${input}` +
+              `<span class="help" tabindex="0" aria-label="Add value explanation">?<span class="tooltip" role="tooltip">` +
+              `Add ${esc(hint)} for ${esc(label)}. Press Enter or click Add; several values become several variants on the Tune page.` +
+              `</span></span>` +
+              `<button type="button" class="lab-try-add-btn" data-try-add="${esc(knob)}">Add</button>` +
+              `<span class="help" tabindex="0" aria-label="Add button explanation">?<span class="tooltip" role="tooltip">` +
+              `Add the value in the field to the list being tried for ${esc(label)}.</span></span>` +
+              `</span>${err}</span>` : '';
+        return {
+            tried: tried,
+            html: `<span class="lab-try${tried ? ' has-values' : ''}" data-knob="${esc(knob)}">` +
+                `<button type="button" class="lab-try-btn" data-try-toggle="${esc(knob)}" aria-expanded="${open ? 'true' : 'false'}">Try...</button>` +
+                `<span class="help" tabindex="0" aria-label="Try explanation">?<span class="tooltip" role="tooltip">` +
+                `Try values for ${esc(label)}: click Try..., then add ${esc(hint)}. Each value runs as a variant on the Tune page, ` +
+                `and tried rules are highlighted here.</span></span>` + box + '</span>',
+        };
+    }
+
+    function summaryKnobs() {
+        if (!tuneActive()) return null;
+        const r = row(current);
+        if (!r || !r.strategy || r.strategy.parent_name) return null;   // Try only on a parent's own rules
+        const knobs = {};
+        LabTune.KNOB_ORDER.forEach(k => {
+            const control = tryControlHtml(k);
+            if (control) knobs[k] = control;
+        });
+        return knobs;
     }
 
     function renderSummary() {
         const r = row(current);
         $('labRuleName').textContent = r ? r.name : 'No draft selected';
-        $('labSummary').innerHTML = r
-            ? RuleEditor.summaryHtml(r.strategy, descendants(r.name).map(c => c.strategy))
-            : '<div class="lab-empty">Create a draft with New, or copy a live strategy, to see its rules here.</div>';
+        if (!r) {
+            $('labSummary').innerHTML = '<div class="lab-empty">Create a draft with New, or copy a live strategy, to see its rules here.</div>';
+            return;
+        }
+        const knobs = summaryKnobs();
+        $('labSummary').innerHTML = RuleEditor.summaryHtml(
+            r.strategy, descendants(r.name).map(c => c.strategy), knobs ? { knobs: knobs } : undefined);
+    }
+
+    function focusTryInput(knob) {
+        const box = $('labSummary').querySelector('[data-try-box="' + knob + '"]');
+        const input = box && box.querySelector('[data-try-input="' + knob + '"]');
+        if (input && typeof input.focus === 'function') input.focus();
+    }
+
+    function addTryValue(knob) {
+        const box = $('labSummary').querySelector('[data-try-box="' + knob + '"]');
+        if (!box) return;
+        const input = box.querySelector('[data-try-input="' + knob + '"]');
+        if (!input) return;
+        const parsed = LabTune.parseValues(knob, input.value);
+        if (parsed.error) {
+            tryErrors[knob] = parsed.error;
+            renderSummary();
+            focusTryInput(knob);
+            return;
+        }
+        delete tryErrors[knob];
+        LabTune.setKnobValues(knob, LabTune.getKnobValues(knob).concat(parsed.values));
+        renderSummary();
+        focusTryInput(knob);
+    }
+
+    function onSummaryClick(e) {
+        const toggle = e.target.closest('[data-try-toggle]');
+        if (toggle) {
+            const knob = toggle.dataset.tryToggle;
+            if (tryOpen.has(knob)) tryOpen.delete(knob); else tryOpen.add(knob);
+            renderSummary();
+            if (tryOpen.has(knob)) focusTryInput(knob);
+            return;
+        }
+        const remove = e.target.closest('[data-try-remove]');
+        if (remove) {
+            const knob = remove.dataset.tryRemove;
+            delete tryErrors[knob];
+            LabTune.removeKnobValue(knob, Number(remove.dataset.index));
+            renderSummary();
+            return;
+        }
+        const add = e.target.closest('[data-try-add]');
+        if (add) addTryValue(add.dataset.tryAdd);
+    }
+
+    function onSummaryKey(e) {
+        if (!e.target || !e.target.matches || !e.target.matches('[data-try-input]')) return;
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            addTryValue(e.target.dataset.tryInput);
+        } else if (e.key === ',' && e.target.tagName === 'INPUT' && e.target.type === 'text'
+                   && e.target.value.trim() !== '') {
+            e.preventDefault();
+            addTryValue(e.target.dataset.tryInput);
+        }
     }
 
     function fillCopySelect() {
@@ -114,6 +251,7 @@ const StrategyLab = (function () {
             try { saved = localStorage.getItem(DRAFT_KEY); } catch (e) { /* storage blocked */ }
             current = row(saved) ? saved : (rows[0] ? rows[0].name : null);
         }
+        await refreshPromoteCheck();
         renderAll();
         syncEditor();
         emit();
@@ -125,6 +263,16 @@ const StrategyLab = (function () {
         renderAll();
         syncEditor();
         emit();
+        refreshPromoteCheck();
+    }
+
+    // The normal draft edit path (the rule editor and Apply to draft both use it): save the
+    // strategy dict, re-read the drafts, repaint and tell every page the draft changed.
+    async function saveDraft(strategy) {
+        const r = row(current);
+        if (!r) throw new Error('No draft selected.');
+        await api('/drafts/' + encodeURIComponent(r.name), 'PUT', strategy);
+        await refresh();
     }
 
     function toast(msg, kind) {
@@ -176,6 +324,7 @@ const StrategyLab = (function () {
                 rows = data.drafts || [];
                 renderAll();
                 emit();
+                refreshPromoteCheck();
             } catch (e) {
                 $('labRuleErrors').innerHTML = `<div>${esc(e.message)}</div>`;
             }
@@ -233,7 +382,37 @@ const StrategyLab = (function () {
     // ---- promote ----
     function liveNames() { return ((typeof state !== 'undefined' && state.strategies) || []).map(s => s.name); }
 
-    function openPromote() {
+    function promoteKey(r) { return r ? r.name + ':' + r.hash : ''; }
+
+    function updatePromoteLabel() {
+        const btn = $('labPromote');
+        if (!btn) return;
+        const r = row(current);
+        const unchecked = r && promoteCheckKey === promoteKey(r) && promoteCheck && promoteCheck.status === 'unchecked';
+        btn.textContent = unchecked ? 'Promote (unchecked)' : 'Promote to live';
+    }
+
+    async function refreshPromoteCheck() {
+        const r = row(current);
+        const seq = ++promoteCheckSeq;
+        if (!r) { promoteCheck = null; promoteCheckKey = ''; updatePromoteLabel(); return; }
+        const key = promoteKey(r);
+        try {
+            const chk = await api('/drafts/' + encodeURIComponent(r.name) + '/promote-check');
+            if (seq !== promoteCheckSeq) return;
+            if (promoteKey(row(current)) !== key) return;      // the draft or its rules changed meantime
+            promoteCheck = chk;
+            promoteCheckKey = key;
+        } catch (e) {
+            if (seq !== promoteCheckSeq) return;
+            if (promoteKey(row(current)) !== key) return;
+            promoteCheck = null;
+            promoteCheckKey = key;
+        }
+        updatePromoteLabel();
+    }
+
+    async function openPromote() {
         const r = row(current);
         if (!r) return;
         const names = [r.name].concat(descendants(r.name).map(c => c.name));
@@ -247,21 +426,62 @@ const StrategyLab = (function () {
                 '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteOverwrite" value="overwrite"> Overwrite the live strategy (only allowed while it is disarmed)</label>' +
                 `<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteRename" value="rename" checked> Rename the promoted draft <input type="text" id="labPromoteName" value="${esc(r.name + '-live')}"></label>`;
         }
+        let check;
+        try {
+            check = await api('/drafts/' + encodeURIComponent(r.name) + '/promote-check');
+        } catch (e) {
+            check = { status: 'error', message: 'The promote check could not be read: ' + e.message, held_out_net: null };
+        }
+        const key = promoteKey(r);
+        if (promoteKey(row(current)) === key) {
+            promoteCheck = check;
+            promoteCheckKey = key;
+            updatePromoteLabel();
+        }
+        if (check.status === 'warn') {
+            html += `<div class="lab-promote-check lab-promote-warn" id="labPromoteWarn">` +
+                `<strong>Held-out check warning</strong><div>${esc(check.message)}</div></div>` +
+                '<label class="lab-choice lab-promote-ack"><input type="checkbox" id="labPromoteAck"> ' +
+                'I understand the held-out warning and want to promote anyway</label>' +
+                '<span class="help" tabindex="0" aria-label="Acknowledgement explanation">?<span class="tooltip" role="tooltip">' +
+                'The newest eligible replay or replay-tune run on these rules did badly on its held-out span (see the message ' +
+                'above). Promote stays off until you tick this box; it is a warning the server also enforces, not a hard stop.</span></span>';
+        } else if (check.status === 'unchecked') {
+            html += `<div class="lab-promote-check" id="labPromoteUnchecked">Promote (unchecked): ${esc(check.message)}</div>`;
+        } else if (check.status === 'ok') {
+            html += `<div class="lab-promote-check" id="labPromoteOk">${esc(check.message)}</div>`;
+        } else if (check.status === 'error') {
+            html += `<div class="lab-promote-check lab-error" id="labPromoteCheckError">${esc(check.message)}</div>`;
+        }
         html += '<div class="lab-error" id="labPromoteError"></div>';
-        $('labPromoteBody').dataset.clash = clashes.length ? '1' : '';
-        $('labPromoteBody').innerHTML = html;
+        const modalBody = $('labPromoteBody');
+        modalBody.dataset.clash = clashes.length ? '1' : '';
+        modalBody.dataset.check = check.status || 'unchecked';
+        modalBody.innerHTML = html;
+        const confirm = $('labPromoteConfirm');
+        confirm.textContent = check.status === 'unchecked' ? 'Promote (unchecked)' : 'Promote (disarmed)';
+        confirm.disabled = check.status === 'warn';
+        const ack = $('labPromoteAck');
+        if (ack) ack.addEventListener('change', () => { confirm.disabled = !ack.checked; });
         $('labPromoteModal').classList.remove('hidden');
     }
 
     async function doPromote() {
         const r = row(current);
         if (!r) return;
+        const status = $('labPromoteBody').dataset.check || '';
+        const ack = $('labPromoteAck');
+        if (status === 'warn' && !(ack && ack.checked)) {
+            $('labPromoteError').textContent = 'Tick the acknowledgement to promote despite the held-out warning.';
+            return;
+        }
         const body = { on_clash: 'refuse' };
         if ($('labPromoteBody').dataset.clash) {
             const mode = document.querySelector('input[name="labClash"]:checked');
             body.on_clash = mode ? mode.value : 'refuse';
             if (body.on_clash === 'rename') body.new_name = $('labPromoteName').value.trim();
         }
+        if (status === 'warn' && ack && ack.checked) body.acknowledged = true;
         try {
             const out = await api('/drafts/' + encodeURIComponent(r.name) + '/promote', 'POST', body);
             $('labPromoteModal').classList.add('hidden');
@@ -290,10 +510,11 @@ const StrategyLab = (function () {
             host.dataset.pageHost = id;
             $('labPages').appendChild(host);
             mounted[id] = host;
-            p.mount(host, { getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale });
+            p.mount(host, { getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale, saveDraft });
             if (p.onDraftChanged) p.onDraftChanged(getDraft());
         }
         renderSeg();
+        renderSummary();
     }
 
     function registerPage(page) {
@@ -348,11 +569,16 @@ const StrategyLab = (function () {
             const b = e.target.closest('button[data-page]');
             if (b) showPage(b.dataset.page);
         });
+        $('labSummary').addEventListener('click', onSummaryClick);
+        $('labSummary').addEventListener('keydown', onSummaryKey);
+        if (typeof LabTune !== 'undefined' && typeof LabTune.onTriesChange === 'function') {
+            LabTune.onTriesChange(() => { if (tuneActive()) renderSummary(); });
+        }
         renderAll();
         fillCopySelect();
     }
 
     document.addEventListener('DOMContentLoaded', init);
 
-    return { registerPage, getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale, onShow };
+    return { registerPage, getDraft, onDraftChange, openDraft, editCopyOf, markRun, isStale, onShow, saveDraft };
 })();

@@ -797,6 +797,110 @@
                 </div>
               </div>
             </div>
+            <!-- Tune page (static/js/lab-tune.js): this markup is moved into the Lab's page area when the page first opens. -->
+            <div id="labTunePage" style="display:none;">
+              <div class="lab-tn" data-run="idle">
+                <div class="lab-tn-panel">
+                  <h3>Tune</h3>
+                  <p class="lab-tn-intro">Try a few values for the rules you picked with Try... in the Rules column. Each value is a variant compared with the baseline. Nothing here trades, and nothing changes the draft until you Apply to draft.</p>
+                  <div class="lab-tn-notice" id="labTnFamilyNotice" role="status" hidden>Family draft: tuning runs the parent without its children. The variants compare the parent's rules alone.</div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-field">Evaluate on
+                      <select id="labTnEvaluateOn">
+                        <option value="replay">Replay (real days in your price history)</option>
+                        <option value="mc">Monte Carlo (simulated paths)</option>
+                      </select>
+                    </label>
+                    <span class="help" tabindex="0" aria-label="Evaluate on explanation">?<span class="tooltip" role="tooltip">Replay runs every variant on the real days in your price history, the same way the Replay page does. Monte Carlo runs the simulator, one seed to rank and (with the hold-out on) two more seeds kept apart to check the winner. The rules always come from the selected draft.</span></span>
+                  </div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-field">Mode
+                      <select id="labTnMode">
+                        <option value="one_at_a_time">One at a time</option>
+                        <option value="combine">Combine</option>
+                      </select>
+                    </label>
+                    <span class="help" tabindex="0" aria-label="Mode explanation">?<span class="tooltip" role="tooltip">One at a time changes each tried value on its own against the baseline (sum of the value counts: the usual choice). Combine changes every tried rule together, one variant for every combination (product of the value counts) &mdash; handy for two rules that interact, but the count grows fast.</span></span>
+                  </div>
+                  <div id="labTnReplayRange">
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">From <input type="date" id="labTnFrom"></label>
+                      <span class="help" tabindex="0" aria-label="From date explanation">?<span class="tooltip" role="tooltip">The first day to replay every variant on. It starts as the first day in your price history; leave it empty to start at the first day.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">To <input type="date" id="labTnTo"></label>
+                      <span class="help" tabindex="0" aria-label="To date explanation">?<span class="tooltip" role="tooltip">The last day to replay every variant on. It starts as the last day in your price history. A range with fewer than 40 replayed days is too short to hold any days out.</span></span>
+                    </div>
+                  </div>
+                  <div id="labTnMcRows" hidden>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Data source
+                        <select id="labTnMcSource">
+                          <option value="auto">Auto (CSV &rarr; yfinance &rarr; IB)</option>
+                          <option value="csv">CSV</option>
+                          <option value="yfinance">yfinance</option>
+                        </select>
+                      </label>
+                      <span class="help" tabindex="0" aria-label="Data source explanation">?<span class="tooltip" role="tooltip">Where the Monte Carlo gets its daily bars for calibration, the same choices as the Monte Carlo page. Auto tries the CSV path first, then yfinance, then IB.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">CSV path <input id="labTnMcCsv" placeholder="tests/fixtures/SPX_1min_10d.csv"></label>
+                      <span class="help" tabindex="0" aria-label="CSV path explanation">?<span class="tooltip" role="tooltip">Timestamped OHLC file (ET) used when the source is CSV or Auto finds it. Leave blank to let Auto use yfinance or IB as the Monte Carlo page does.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Paths <input id="labTnMcPaths" type="number" value="10000" min="10" step="100"></label>
+                      <span class="help" tabindex="0" aria-label="Paths explanation">?<span class="tooltip" role="tooltip">Monte Carlo paths per run. More paths give steadier estimates and take longer; the default is the Monte Carlo page's 10,000.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Seed <input id="labTnMcSeed" type="number" value="42"></label>
+                      <span class="help" tabindex="0" aria-label="Seed explanation">?<span class="tooltip" role="tooltip">Ranking seed (the Monte Carlo page's default is 42). With the hold-out on, the next two seeds run too and are shown as held-out columns; with it off, only this seed runs.</span></span>
+                    </div>
+                  </div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-check"><input type="checkbox" id="labTnAllDays"> Use all days for ranking</label>
+                    <span class="help" tabindex="0" aria-label="Use all days explanation">?<span class="tooltip" role="tooltip">Turn the hold-out off: for Replay every day counts as tuned; for Monte Carlo only the ranking seed runs. No days or seeds are kept apart to check the result, so the results are labeled not held out. Leave it unticked unless you have a reason: a hold-out reduces, but does not remove, over-fitting.</span></span>
+                  </div>
+                  <div class="lab-tn-row lab-tn-actions">
+                    <button type="button" id="labTnRun" class="lab-primary" aria-describedby="labTnWhy" disabled>Run</button>
+                    <span class="help" tabindex="0" aria-label="Run tune explanation">?<span class="tooltip" role="tooltip">Run the tried values against the baseline on the chosen evaluation, using the selected draft's rules. The button shows how many variants the tries make; over 60 variants it is off with the reason. The job runs in the background and can be cancelled. The Lab runs one heavy job at a time.</span></span>
+                    <button type="button" id="labTnCancel" disabled>Cancel</button>
+                    <span class="help" tabindex="0" aria-label="Cancel tune explanation">?<span class="tooltip" role="tooltip">Stop the running tune. It stops after the variant in progress, saves nothing, and frees the Lab for the next job.</span></span>
+                  </div>
+                  <div class="lab-why" id="labTnWhy" role="status"></div>
+                  <div class="lab-tn-tries" id="labTnTries"></div>
+                  <div class="lab-job" id="labTnJob" hidden>
+                    <div class="lab-job-line"><span id="labTnJobTitle">Tuning the draft</span><span id="labTnJobPct" class="lab-faint"></span></div>
+                    <div class="lab-progress" id="labTnJobBar" role="progressbar" aria-label="Tune progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labTnJobFill"></div></div>
+                    <div class="lab-job-msg" id="labTnJobMsg"></div>
+                  </div>
+                  <div class="lab-outcome" id="labTnStatus" role="status" data-tone="" hidden></div>
+                </div>
+                <div class="lab-tn-results">
+                  <div class="lab-stale" id="labTnStale" role="status" hidden>Draft changed since this run; numbers below are from the earlier version.</div>
+                  <p class="lab-tn-empty" id="labTnEmpty">Add values with Try... on a rule in the Rules column, then run a tune to see the variants here: one row per variant, the change versus baseline, the held-out columns, and a curve when one rule has three or more values.</p>
+                  <div class="lab-tn-out" id="labTnResults" hidden>
+                    <div class="lab-tn-banner" id="labTnBanner" role="note" aria-label="Warnings and caveats for these numbers">
+                      <strong>Read this before trusting the numbers</strong>
+                      <ul id="labTnBannerList"></ul>
+                    </div>
+                    <div class="lab-tn-notice" id="labTnNotice" role="status" hidden></div>
+                    <section class="lab-tn-block" id="labTnCurveBlock" hidden>
+                      <div class="lab-tn-head">Curve view <span class="lab-tn-sub" id="labTnCurveTitle"></span><span class="help" tabindex="0" aria-label="Curve view explanation">?<span class="tooltip" role="tooltip">Shown when one rule has three or more values tried one at a time. One line is the tuned span (or all days when not held out); the other is the held-out span, plotted separately so a plateau and a spike look different.</span></span></div>
+                      <div class="lab-tn-chart" id="labTnCurve" role="img" aria-label="Curve view of the tune results"></div>
+                    </section>
+                    <section class="lab-tn-block">
+                      <div class="lab-tn-head">Results <span class="lab-tn-sub" id="labTnInfo"></span><span class="help" tabindex="0" aria-label="Results table explanation">?<span class="tooltip" role="tooltip">One row per variant with its changed rule(s). The baseline (labeled parent only for a family draft) is pinned first; the rest start sorted by the tuned span. The change versus baseline sits beside each number, and the held-out columns are shown beside the tuned ones but never used for ranking or the best mark. Click a column heading to sort by that tuned-span figure. Apply to draft copies a row's values into the draft as a normal edit; it never promotes.</span></span></div>
+                      <div class="lab-tn-scroll">
+                        <table class="lab-rp-table lab-tn-table" id="labTnTable">
+                          <thead></thead>
+                          <tbody></tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
           <aside class="lab-rules" id="labRules">
             <div class="lab-rules-head">
@@ -1092,6 +1196,7 @@
     <script src="/static/js/lab-mc.js"></script>
     <script src="/static/js/lab-data.js"></script>
     <script src="/static/js/lab-replay.js"></script>
+    <script src="/static/js/lab-tune.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

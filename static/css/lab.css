@@ -250,6 +250,133 @@
   .lab-rp-panel { flex-basis: 100%; }
 }
 
+/* ---- Tune page (static/js/lab-tune.js) ----
+   The run form on the left, the results on the right: the banner, the curve view and the results table.
+   Colors come from tokens only. A "?" chip anchors its tooltip to its row (or block head). */
+.lab-tn { display: flex; gap: var(--s-4); align-items: flex-start; flex-wrap: wrap; font-size: 12px; color: var(--text); }
+.lab-tn [hidden] { display: none !important; }
+.lab-tn-panel { flex: 0 0 300px; max-width: 100%; display: flex; flex-direction: column; gap: var(--s-2);
+  padding: var(--s-3); background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--r-lg); }
+.lab-tn-panel h3 { margin: 0; font-size: 14px; color: var(--text-strong); }
+.lab-tn-intro { margin: 0; color: var(--text-muted); line-height: 1.4; }
+.lab-tn-row { position: relative; display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.lab-tn-field, .lab-tn-check { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text-muted); }
+.lab-tn-field input, .lab-tn-field select { flex: 1; min-width: 0; background: var(--bg-input); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-sm); padding: 5px 7px; font-size: 12px; font-family: var(--font-ui); }
+.lab-tn button { background: var(--bg-raised); color: var(--text-strong); border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm); padding: 5px 12px; font-size: 12px; font-family: var(--font-ui); cursor: pointer; }
+.lab-tn button.lab-primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.lab-tn button:disabled { opacity: 0.4; cursor: default; }
+.lab-tn-actions { gap: 6px; }
+.lab-tn-tries { color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+.lab-tn-tries:empty { display: none; }
+
+.lab-tn-results { flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: var(--s-3); }
+.lab-tn-results .lab-stale { margin-bottom: 0; }
+.lab-tn-out { display: flex; flex-direction: column; gap: var(--s-3); }
+.lab-tn-empty { margin: 0; padding: var(--s-4); color: var(--text-muted); line-height: 1.5;
+  background: var(--bg-panel); border: 1px dashed var(--border-strong); border-radius: var(--r-lg); }
+
+/* The banner above the numbers: the engine's warnings/caveats and the over-tuning caveat. No control. */
+.lab-tn-banner { padding: var(--s-3); color: var(--text-strong); background: var(--accent-bg);
+  border: 1px solid var(--accent); border-radius: var(--r-md); }
+.lab-tn-banner ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.45; }
+.lab-tn-banner li { overflow-wrap: anywhere; padding: 1px 0; }
+.lab-tn-banner li::marker { color: var(--accent); }
+.lab-tn-banner li[data-kind="caveat"]::before { content: "Caveat: "; font-weight: 700; }
+.lab-tn-banner li[data-kind="warning"]::before { content: "Warning: "; font-weight: 700; }
+.lab-tn-banner li[data-kind="guard"]::before { content: "Over-fitting: "; font-weight: 700; }
+.lab-tn-notice { padding: var(--s-2) var(--s-3); color: var(--text-strong); line-height: 1.4;
+  background: var(--info-bg); border: 1px solid var(--info); border-radius: var(--r-md); }
+
+.lab-tn-block { min-width: 0; }
+.lab-tn-head { position: relative; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px;
+  font-size: 13px; font-weight: 600; color: var(--text-strong); }
+.lab-tn-sub { font-weight: 400; color: var(--text-muted); font-size: 12px; }
+.lab-tn-chart { height: 280px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--r-lg);
+  color: var(--text-muted); }
+.lab-tn-scroll { overflow-x: auto; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--r-md); }
+.lab-tn-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.lab-tn-table th, .lab-tn-table td { padding: 4px 8px; text-align: right; white-space: nowrap;
+  border-bottom: 1px solid var(--border); }
+.lab-tn-table th:first-child, .lab-tn-table td:first-child { text-align: left; }
+.lab-tn-table th { color: var(--text-muted); font-weight: 600; background: var(--bg-panel); }
+.lab-tn-table th.sortable { cursor: pointer; }
+.lab-tn-table th.sortable:hover { color: var(--text-strong); }
+.lab-tn-table th[aria-sort="ascending"]::after { content: " \2191"; color: var(--accent); }
+.lab-tn-table th[aria-sort="descending"]::after { content: " \2193"; color: var(--accent); }
+.lab-tn-table td { font-family: var(--font-num); color: var(--text); }
+.lab-tn-table td .d { margin-left: 5px; font-size: 11px; color: var(--text-faint); }
+.lab-tn-table td .d.pos, .lab-tn-table td .v.pos { color: var(--up); }
+.lab-tn-table td .d.neg, .lab-tn-table td .v.neg { color: var(--down); }
+.lab-tn-table td[data-col="variant"], .lab-tn-table td[data-col="apply"] { font-family: var(--font-ui); }
+.lab-tn-table td[data-col="apply"] { text-align: left; }
+.lab-tn-table tbody tr[data-baseline="1"] td { background: var(--bg-raised); }
+.lab-tn-name { color: var(--text-strong); font-weight: 600; }
+.lab-tn-tag, .lab-tn-best { font-family: var(--font-ui); font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
+  text-transform: uppercase; border-radius: 3px; padding: 1px 5px; margin-left: 4px; }
+.lab-tn-tag { color: var(--text-muted); border: 1px solid var(--border-strong); }
+.lab-tn-best { color: var(--accent-fg); background: var(--accent); border: 1px solid var(--accent); }
+.lab-tn-apply { padding: 2px 8px; font-size: 11px; }
+
+/* "?" chips on the Tune page. */
+.lab-tn .help { flex: none; display: inline-block; width: 18px; height: 18px; line-height: 18px; text-align: center;
+  font-size: 12px; font-weight: 400; cursor: default; pointer-events: auto; background: var(--bg-raised);
+  color: var(--text-muted); border-radius: 50%; margin-left: 4px; vertical-align: middle; }
+.lab-tn .help:focus { outline: 2px solid var(--border-strong); }
+.lab-tn .help .tooltip { display: none; position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 20;
+  padding: 8px 10px; text-align: left; line-height: 1.3; font-weight: 400; white-space: normal;
+  background: var(--bg-overlay); color: var(--text-strong); border: 1px solid var(--border-strong);
+  border-radius: 6px; box-shadow: var(--shadow-float); }
+.lab-tn .help:hover .tooltip, .lab-tn .help:focus .tooltip { display: block; }
+.lab-tn-table .help .tooltip { left: auto; right: 0; width: 240px; }
+
+/* Try... controls in the rules column (lab.js / lab-tune.js), shown only while the Tune page is open. */
+.lab-summary .rs-row.trying .rs-k, .lab-summary .rs-row.trying .rs-v { color: var(--accent); }
+.lab-summary .rs-params { display: block; margin-left: 8px; }
+.lab-summary .rs-param-wrap { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 2px 0; }
+.lab-summary .rs-param { color: var(--text-strong); }
+.lab-summary .rs-param-wrap.trying .rs-param, .lab-summary .rs-cond.trying { color: var(--accent); }
+.lab-summary .rs-cond.trying { font-weight: 600; }
+.lab-summary .lab-try { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+.lab-rules .lab-try-btn { padding: 1px 6px; font-size: 11px; border-radius: 3px; color: var(--accent);
+  border: 1px solid var(--accent); background: var(--bg-raised); }
+.lab-summary .lab-try.has-values .lab-try-btn { background: var(--accent-bg); }
+.lab-summary .lab-try-box { display: flex; flex-direction: column; gap: 4px; width: 100%; margin-top: 4px; padding: 6px;
+  background: var(--bg-canvas); border: 1px solid var(--border-strong); border-radius: var(--r-sm); }
+.lab-summary .lab-try-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.lab-summary .lab-try-none { color: var(--text-faint); font-size: 11px; }
+.lab-summary .lab-try-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 5px; border-radius: 10px;
+  background: var(--accent-bg); color: var(--text-strong); border: 1px solid var(--accent);
+  font-family: var(--font-num); font-size: 11px; }
+.lab-summary .lab-try-chip .help { width: 13px; height: 13px; line-height: 13px; font-size: 10px; margin-left: 0; }
+.lab-rules .lab-try-chip-x { padding: 0 3px; font-size: 11px; line-height: 14px; border: 0; background: transparent;
+  color: var(--text-muted); cursor: pointer; }
+.lab-summary .lab-try-addrow { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.lab-summary .lab-try-input { flex: 1; min-width: 60px; max-width: 120px; background: var(--bg-input); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-sm); padding: 3px 5px; font-size: 11px; font-family: var(--font-ui); }
+.lab-rules .lab-try-add-btn { padding: 2px 7px; font-size: 11px; }
+.lab-summary .lab-try-err { color: var(--down); font-size: 11px; }
+
+/* Promote check block in the promote dialog. */
+.lab-promote-check { margin-top: 8px; padding: 8px 10px; color: var(--text); background: var(--bg-panel);
+  border: 1px solid var(--border); border-radius: var(--r-md); line-height: 1.4; }
+.lab-promote-warn { background: var(--accent-bg); border-color: var(--accent); color: var(--text-strong); }
+.lab-promote-check strong { display: block; margin-bottom: 2px; }
+.lab-promote-ack { margin-top: 6px; }
+.lab-promote-ack + .help { pointer-events: auto; display: inline-block; margin-left: 6px; width: 18px; height: 18px;
+  line-height: 18px; text-align: center; background: var(--bg-raised); color: var(--text-muted); border-radius: 50%;
+  font-size: 12px; cursor: default; position: relative; }
+.lab-promote-ack + .help .tooltip { display: none; position: absolute; top: 24px; right: 0; z-index: 520; width: 260px;
+  padding: 8px 10px; background: var(--bg-overlay); color: var(--text-strong); border: 1px solid var(--border-strong);
+  border-radius: 6px; text-align: left; line-height: 1.3; white-space: normal; }
+.lab-promote-ack + .help:hover .tooltip, .lab-promote-ack + .help:focus .tooltip { display: block; }
+#labPromoteModal .order-modal-confirm:disabled { opacity: 0.4; cursor: default; }
+
+@media (max-width: 900px) {
+  .lab-tn-panel { flex-basis: 100%; }
+}
+
 /* Narrow window: the rules column becomes a drawer opened from the header. */
 @media (max-width: 1100px) {
   .lab-rules { display: none; }
