@@ -3,20 +3,29 @@
 Only ``promote`` touches the live set, and it always writes disarmed. Nothing here places an order.
 The job routes run a registered sim kind on a daemon thread and share the Monte Carlo's slot.
 ``/uploads`` takes multipart CSVs into a short-lived temp store (``web/uploads.py``) that a job
-consumes; ``/data`` reports what the Data chip needs (history coverage, IB state).
+consumes; ``/data`` reports what the Data chip needs (history coverage, calibration summary, IB
+state). ``/reports/{name}`` serves only an HTML file directly inside ``REPORT_OUTPUT_DIR`` (the
+validation report, built from private fills and kept out of the repo); ``DELETE /calibration``
+removes the stored fill calibration (idempotent).
 """
 import asyncio
+import re
+from pathlib import Path
 from typing import List
 
 from fastapi import APIRouter, Body, File, Form, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
-from spx_trade_desk.sim import history, lab_jobs
+from spx_trade_desk import resources
+from spx_trade_desk.sim import fillcal, history, lab_jobs
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.strategy.store import save_strategy
 from spx_trade_desk.web import uploads
 from spx_trade_desk.web.ws import _budget_error, _strategy_list_payload
+
+
+_REPORT_NAME = re.compile(r"[A-Za-z0-9_.-]+\.html")
 
 
 def _err(status: int, message: str) -> JSONResponse:
@@ -153,6 +162,9 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
         uploads.purge_expired()
         coverage = history.coverage()          # the store root is resolved on every call
         first, last = coverage["first"], coverage["last"]
+        cal = fillcal.load_calibration()       # the calibration path is resolved on every call
+        calibration = ({"present": True, **lab_jobs.calibration_summary(cal)}
+                       if cal is not None else {"present": False})
         return {
             "history": {
                 "days": coverage["days"], "usable": coverage["usable"],
@@ -162,9 +174,32 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
                 "excluded": [{"date": day.isoformat(), "reason": reason}
                              for day, reason in sorted(coverage["excluded"].items())],
             },
-            "calibration": {"present": False},      # filled in with the Costs box
+            "calibration": calibration,
             "ib_connected": lab_jobs.ib_connected(get_ib()),
         }
+
+    @router.delete("/calibration")
+    def delete_calibration():
+        path = Path(fillcal.FILL_CALIBRATION_PATH)   # resolved at call time
+        try:
+            path.unlink()
+            return {"removed": True}
+        except FileNotFoundError:
+            return {"removed": False}
+
+    @router.get("/reports/{name}")
+    def lab_report(name: str):
+        if not _REPORT_NAME.fullmatch(name):
+            return _err(404, "unknown report")
+        out_dir = Path(resources.REPORT_OUTPUT_DIR).resolve()   # resolved at call time
+        try:
+            path = (out_dir / name).resolve()
+        except OSError:
+            return _err(404, "unknown report")
+        # Only a regular file directly inside the output directory (no symlink escape).
+        if path.parent != out_dir or not path.is_file():
+            return _err(404, "unknown report")
+        return FileResponse(path, media_type="text/html")
 
     # -- Jobs (heavy work runs on a daemon thread; one at a time, shared with the MC) -----
 

@@ -30,6 +30,16 @@ warnings and caveats are the engine's own, and always present. A range with no r
 (all rows skipped by the strategy's schedule or excluded for their data) is refused naming
 the Data & costs drawer.
 
+And ``fillcal`` / ``validate``: both read a ``statements`` upload, which is moved into the
+job's temp dir and deleted again in a ``finally`` (on success and failure; a bad parameter
+or a missing calibration is refused before the upload is touched). ``fillcal`` fits
+``sim.fillcal.build`` (writing its ``FILL_CALIBRATION_PATH`` resolved at call time) and
+returns the summary ``{commission_open, commission_close, slippage_ticks, months_fit,
+months_held_out}``. ``validate`` runs ``sim.replay_report.validate`` against the stored
+calibration (none: a plain refusal in ``validate``'s own words) and writes its HTML report
+under ``resources.REPORT_OUTPUT_DIR`` (resolved at call time), returning ``{pills, report}``
+with a small flat dict of headline numbers and the report's file name.
+
 And ``tune``: knob variants (``sim.tune_spec.build_spec`` from the page's tries) run through
 ``tune.run_experiment`` in memory with the draft's strategy and children, on the store's days
 (with ``holdout.HOLDOUT_FRACTION`` in the dataset only when the guard is on) or on the
@@ -73,8 +83,8 @@ import numpy as np
 import pandas as pd
 
 from spx_trade_desk import resources
-from spx_trade_desk.sim import (history, history_fetch, history_lock, holdout, jobs, replay,
-                                tune, tune_spec)
+from spx_trade_desk.sim import (fillcal, history, history_fetch, history_lock, holdout, jobs,
+                                replay, replay_report, tune, tune_spec)
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.strategy import lab_store
 from spx_trade_desk.strategy.models import Strategy
@@ -999,7 +1009,106 @@ def _run_tune(params: dict, ctx: JobContext) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Calibration and validation kinds: statements in, a fitted calibration / report out
+# ---------------------------------------------------------------------------
+
+_NO_FILL_CALIBRATION = ("no fill calibration: run 'python -m spx_trade_desk.sim.fillcal "
+                        "build --statement ...' first")
+_STATEMENT_PURPOSE = "statements"
+
+
+def calibration_summary(cal) -> dict:
+    """The calibration summary the Lab shows: the ``fillcal`` job's result and the
+    ``calibration`` block of ``GET /api/lab/data``. Floats are JSON-safe (NaN -> None) and
+    the month counts come from the provenance's train / holdout month lists."""
+    provenance = cal.provenance if isinstance(cal.provenance, dict) else {}
+    slip = cal.slippage_ticks if isinstance(cal.slippage_ticks, dict) else {}
+    return _scrub({
+        "commission_open": cal.commission_open,
+        "commission_close": cal.commission_close,
+        "slippage_ticks": slip.get("median"),
+        "months_fit": len(provenance.get("train_months") or []),
+        "months_held_out": len(provenance.get("holdout_months") or []),
+    })
+
+
+def _file_count(n: int) -> str:
+    return f"{n} statement file{'' if n == 1 else 's'}"
+
+
+def _run_fillcal(params: dict, ctx: JobContext) -> dict:
+    """``{upload_id, holdout?: "odd-months"|"none"}``: fit the fill calibration from the
+    uploaded IBKR Activity Statement CSVs with ``sim.fillcal.build`` and return its summary.
+
+    ``holdout`` defaults to ``odd-months``; anything outside ``fillcal.HOLDOUTS`` is refused
+    before the upload is consumed, so the files wait for a corrected retry. The upload is
+    moved into the job's temp dir and removed however the job ends; nothing names the files
+    in progress, logs or the persisted run."""
+    holdout = _option(params, "holdout", "odd-months")
+    if not isinstance(holdout, str) or holdout not in fillcal.HOLDOUTS:
+        raise JobRefused(f"holdout must be one of: {', '.join(fillcal.HOLDOUTS)}")
+    if ctx.cancelled():
+        return {}
+    with consumed_upload(params, ctx, _STATEMENT_PURPOSE) as files:
+        ctx.progress(0.0, f"Fitting fill calibration from {_file_count(len(files))}")
+        cal = fillcal.build([str(p) for p in files], holdout=holdout)
+    ctx.progress(1.0, "Fill calibration written")
+    return calibration_summary(cal)
+
+
+def _validate_pills(result: dict) -> dict:
+    """The validate job's headline numbers (the four report KPI cards plus their counts),
+    as a flat JSON-safe dict: no dollar amounts, file names or account ids."""
+    meta, oos = result["meta"], result["out_of_sample"]
+    credit = oos["credit"]
+    stop = oos["stop"]["model_plus_slippage"]
+    return _scrub({
+        "tries": meta["tries"],
+        "tries_in_sample": meta["tries_by_sample"]["in_sample"],
+        "tries_held_out": meta["tries_by_sample"]["out_of_sample"],
+        "credit_buckets_passing": sum(1 for st in credit.values() if st["pass"]),
+        "credit_buckets_held_out": len(credit),
+        "stop_error_held_out": stop["median_err"],
+        "stop_error_held_out_n": stop["n"],
+        "stop_error_pass": bool(stop["pass"]),
+        "slippage_ticks": meta["slippage_ticks"],
+        "stress_beta": meta["stress"]["beta"],
+        "stress_gamma": meta["stress"]["gamma"],
+    })
+
+
+def _run_validate(params: dict, ctx: JobContext) -> dict:
+    """``{upload_id}``: validate replay's modeled prices against the uploaded IBKR Activity
+    Statement CSVs with ``sim.replay_report.validate`` and write its HTML report under
+    ``resources.REPORT_OUTPUT_DIR`` (resolved at call time), returning ``{pills, report}``.
+
+    With no stored calibration the job is a plain refusal in ``validate``'s own words, checked
+    before the upload is consumed so the files wait for a retry after ``fillcal`` runs. The
+    upload is moved into the job's temp dir and removed however the job ends; progress,
+    logs and the persisted run carry no statement text."""
+    if ctx.cancelled():
+        return {}
+    if fillcal.load_calibration() is None:
+        raise JobRefused(_NO_FILL_CALIBRATION)
+    with consumed_upload(params, ctx, _STATEMENT_PURPOSE) as files:
+        ctx.progress(0.0, f"Validating {_file_count(len(files))} against the fill calibration")
+        try:
+            result = replay_report.validate([str(p) for p in files])
+        except ValueError as e:
+            if str(e).startswith("no fill calibration"):
+                raise JobRefused(_NO_FILL_CALIBRATION) from None
+            raise                           # unexpected: _failure_message hides it (upload job)
+        ctx.progress(0.9, "Writing the validation report")
+        out_dir = Path(resources.REPORT_OUTPUT_DIR)      # resolved at call time
+        report = replay_report.write_report(result, out_dir=out_dir)
+    ctx.progress(1.0, "Validation finished")
+    return {"pills": _validate_pills(result), "report": report.name}
+
+
 register("history_import", _run_history_import)
 register("history_fetch", _run_history_fetch)
 register("replay", _run_replay)
 register("tune", _run_tune)
+register("fillcal", _run_fillcal)
+register("validate", _run_validate)
