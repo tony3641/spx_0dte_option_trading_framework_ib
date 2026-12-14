@@ -60,6 +60,8 @@
     let result = null;                    // the tune payload on screen
     let shownJob = '';                    // the job id of that payload
     let shownParams = null;               // the params that produced it (evaluate_on / mode / tries)
+    let shownHash = null;                 // the draft hash the displayed result answers to
+    let shownDraftName = '';              // the draft the displayed result was run on
     let drawPending = false;              // the curve could not be drawn (hidden) and is drawn when it shows
     let sort = null;                      // {job, kind, key, dir} of the results table
 
@@ -421,6 +423,7 @@
         renderFamilyNotice();
         renderControls();
         renderStale();
+        updateApplyButtons();
     }
 
     function paramsFromResult(res) {
@@ -561,16 +564,26 @@
         return td;
     }
 
-    function numberCell(col, value, fmt, deltaValue, deltaFmt, colorSign) {
+    // opts.valueColor: 'sign' (positive good, negative bad), 'neg' (a loss/drawdown magnitude,
+    // never green) or 'none'; opts.better: 'higher' or 'lower' - the direction that is better,
+    // so the delta is painted green when it moves the right way (more net good; more stops or a
+    // larger drawdown bad).
+    function numberCell(col, value, fmt, deltaValue, deltaFmt, opts) {
+        const o = opts || {};
         const td = document.createElement('td');
         td.dataset.col = col;
         const v = document.createElement('span');
-        v.className = 'v' + (colorSign ? ' ' + signClass(value) : '');
+        let vCls = '';
+        if (o.valueColor === 'sign') vCls = signClass(value);
+        else if (o.valueColor === 'neg') vCls = (value != null && value > 0) ? 'neg' : '';
+        v.className = 'v' + (vCls ? ' ' + vCls : '');
         v.textContent = value == null ? '-' : fmt(value);
         td.appendChild(v);
         if (deltaValue != null && Number.isFinite(deltaValue)) {
             const d = document.createElement('span');
-            d.className = 'd ' + signClass(deltaValue);
+            const good = o.better === 'lower' ? -deltaValue : deltaValue;
+            const dCls = signClass(good);
+            d.className = 'd' + (dCls ? ' ' + dCls : '');
             d.textContent = deltaFmt(deltaValue);
             td.appendChild(d);
         }
@@ -591,6 +604,35 @@
                 'the results above become stale, and nothing is promoted or armed.'));
         }
         return td;
+    }
+
+    // A result may only be applied to the draft (at the same rules) it was run on: switching the
+    // draft picker or editing the draft's rules leaves the table visible (stale), never a live
+    // Apply button that would write this run's knobs into a different draft.
+    function applyBlockedMessage() {
+        if (!result) return '';
+        if (!draft.strategy) return 'Select a draft first.';
+        if (shownDraftName && draft.strategy.name !== shownDraftName) {
+            return 'These results are from draft \'' + shownDraftName + '\'; select it again to apply a variant.';
+        }
+        return 'These results are from an earlier version of this draft\'s rules; select the draft unchanged or run the tune again to apply a variant.';
+    }
+
+    function applyAllowed() {
+        if (!result || !ctx || typeof ctx.getDraft !== 'function') return false;
+        const d = ctx.getDraft();
+        if (!d.strategy || !d.hash) return false;
+        if (shownDraftName && d.strategy.name !== shownDraftName) return false;
+        if (!shownHash || d.hash !== shownHash) return false;
+        return true;
+    }
+
+    function updateApplyButtons() {
+        const ok = applyAllowed();
+        document.querySelectorAll('#labTnTable button.lab-tn-apply').forEach(btn => {
+            btn.disabled = !ok;
+            if (ok) btn.removeAttribute('title'); else btn.title = applyBlockedMessage();
+        });
     }
 
     function buildHead(cols, state) {
@@ -681,11 +723,16 @@
                 const a = numOrNull(s[metric]), b = numOrNull(baseTuned[metric]);
                 return (a != null && b != null) ? a - b : null;
             };
-            tr.appendChild(numberCell('tuned_net', numOrNull(s.total), money, diff('total'), signedMoney, true));
-            tr.appendChild(numberCell('tuned_win', numOrNull(s.win_rate), pct, diff('win_rate'), pctDelta, false));
-            tr.appendChild(numberCell('tuned_stops', numOrNull(s.stops), intText, diff('stops'), intDelta, false));
-            tr.appendChild(numberCell('tuned_dd', numOrNull(s.max_dd), money, diff('max_dd'), signedMoney, true));
-            tr.appendChild(numberCell('tuned_cvar', numOrNull(s.cvar5), money, diff('cvar5'), signedMoney, true));
+            tr.appendChild(numberCell('tuned_net', numOrNull(s.total), money, diff('total'), signedMoney,
+                { valueColor: 'sign', better: 'higher' }));
+            tr.appendChild(numberCell('tuned_win', numOrNull(s.win_rate), pct, diff('win_rate'), pctDelta,
+                { valueColor: 'none', better: 'higher' }));
+            tr.appendChild(numberCell('tuned_stops', numOrNull(s.stops), intText, diff('stops'), intDelta,
+                { valueColor: 'none', better: 'lower' }));
+            tr.appendChild(numberCell('tuned_dd', numOrNull(s.max_dd), money, diff('max_dd'), signedMoney,
+                { valueColor: 'neg', better: 'lower' }));
+            tr.appendChild(numberCell('tuned_cvar', numOrNull(s.cvar5), money, diff('cvar5'), signedMoney,
+                { valueColor: 'sign', better: 'higher' }));
             if (guarded) {
                 const hs = heldStats(v);
                 const hdiff = (metric) => {
@@ -693,8 +740,10 @@
                     const a = numOrNull(hs[metric]), b = numOrNull(baseHeld[metric]);
                     return (a != null && b != null) ? a - b : null;
                 };
-                tr.appendChild(numberCell('held_net', numOrNull(hs.total), money, hdiff('total'), signedMoney, true));
-                tr.appendChild(numberCell('held_win', numOrNull(hs.win_rate), pct, hdiff('win_rate'), pctDelta, false));
+                tr.appendChild(numberCell('held_net', numOrNull(hs.total), money, hdiff('total'), signedMoney,
+                    { valueColor: 'sign', better: 'higher' }));
+                tr.appendChild(numberCell('held_win', numOrNull(hs.win_rate), pct, hdiff('win_rate'), pctDelta,
+                    { valueColor: 'none', better: 'higher' }));
             }
             tr.appendChild(applyCell(v.name));
             tbody.appendChild(tr);
@@ -774,22 +823,29 @@
                 const a = mcMetric(p, key), b = mcMetric(baseRank, key);
                 return (a != null && b != null) ? a - b : null;
             };
-            tr.appendChild(numberCell('mean', mcMetric(p, 'mean'), money, diff('mean'), signedMoney, true));
-            tr.appendChild(numberCell('win', mcMetric(p, 'win'), pct, diff('win'), pctDelta, false));
-            tr.appendChild(numberCell('stops', mcMetric(p, 'stops'), intText, diff('stops'), intDelta, false));
-            tr.appendChild(numberCell('dd', mcMetric(p, 'dd'), money, diff('dd'), signedMoney, true));
-            tr.appendChild(numberCell('cvar', mcMetric(p, 'cvar'), money, diff('cvar'), signedMoney, true));
+            tr.appendChild(numberCell('mean', mcMetric(p, 'mean'), money, diff('mean'), signedMoney,
+                { valueColor: 'sign', better: 'higher' }));
+            tr.appendChild(numberCell('win', mcMetric(p, 'win'), pct, diff('win'), pctDelta,
+                { valueColor: 'none', better: 'higher' }));
+            tr.appendChild(numberCell('stops', mcMetric(p, 'stops'), intText, diff('stops'), intDelta,
+                { valueColor: 'none', better: 'lower' }));
+            tr.appendChild(numberCell('dd', mcMetric(p, 'dd'), money, diff('dd'), signedMoney,
+                { valueColor: 'neg', better: 'lower' }));
+            tr.appendChild(numberCell('cvar', mcMetric(p, 'cvar'), money, diff('cvar'), signedMoney,
+                { valueColor: 'sign', better: 'higher' }));
             heldSeeds.forEach(seed => {
                 const hp = g.bySeed[seed];
                 const baseHp = baseline ? baseline.bySeed[seed] : null;
                 const mean = mcMetric(hp, 'mean');
                 const baseMean = mcMetric(baseHp, 'mean');
                 tr.appendChild(numberCell('held_mean_' + seed, mean, money,
-                    isBase || mean == null || baseMean == null ? null : mean - baseMean, signedMoney, true));
+                    isBase || mean == null || baseMean == null ? null : mean - baseMean, signedMoney,
+                    { valueColor: 'sign', better: 'higher' }));
                 const win = mcMetric(hp, 'win');
                 const baseWin = mcMetric(baseHp, 'win');
                 tr.appendChild(numberCell('held_win_' + seed, win, pct,
-                    isBase || win == null || baseWin == null ? null : win - baseWin, pctDelta, false));
+                    isBase || win == null || baseWin == null ? null : win - baseWin, pctDelta,
+                    { valueColor: 'none', better: 'higher' }));
             });
             tr.appendChild(applyCell(g.name));
             tbody.appendChild(tr);
@@ -803,6 +859,7 @@
             sort = { job: shownJob, kind: kind, key: kind === 'mc' ? 'mean' : 'tuned_net', dir: -1 };
         }
         if (kind === 'mc') renderMcTable(); else renderReplayTable();
+        updateApplyButtons();
     }
 
     function toggleSort(key) {
@@ -998,18 +1055,27 @@
     // ---- Apply to draft ----
     async function applyVariant(name) {
         if (!result || !ctx || !ctx.getDraft) return;
+        if (!applyAllowed()) { showStatus('err', applyBlockedMessage()); return; }
         const variant = (result.variants || []).find(v => v.name === name);
         if (!variant) return;
         const d = ctx.getDraft();
-        if (!d.strategy) { showStatus('err', 'Select a draft before applying a variant.'); return; }
         const updated = applyKnobs(clone(d.strategy), variant.knobs || {});
         try {
             await ctx.saveDraft(updated);
             showStatus('ok', 'Applied ' + name + ' to the draft. It is a normal draft edit: the results above are now stale. Nothing was promoted.');
             renderStale();
+            updateApplyButtons();
         } catch (e) {
             showStatus('err', e.message);
         }
+    }
+
+    // A failed/cancelled/lost run leaves the old result on screen: markRun must go back to the hash
+    // that old result answers to, so its stale banner stays truthful.
+    function restoreShownMark() {
+        if (!ctx) return;
+        ctx.markRun(PAGE_ID, result ? shownHash : null);
+        renderStale();
     }
 
     // ---- running and following a job ----
@@ -1017,7 +1083,12 @@
         follower = LabJobs.follow(info, {
             onUpdate: renderJob,
             onEnd: (f, status, res) => ended(f, status, res, runInfo),
-            onLost: (f, text) => { follower = null; showStatus('err', text); renderJob(); },
+            onLost: (f, text) => {
+                follower = null;
+                showStatus('err', text);
+                restoreShownMark();
+                renderJob();
+            },
         });
         renderJob();
     }
@@ -1041,6 +1112,9 @@
                 result = res;
                 shownJob = f.id;
                 shownParams = params;
+                shownHash = hash;
+                shownDraftName = (params && params.strategy && params.strategy.name)
+                    || (draft.strategy && draft.strategy.name) || '';
                 sort = null;
                 if (ctx) ctx.markRun(PAGE_ID, hash);
                 renderResult();
@@ -1061,13 +1135,16 @@
             } else {
                 follower = null;
                 showStatus('err', 'The tune finished, but its result could not be read. Run it again.');
+                restoreShownMark();
             }
         } else if (status.state === 'cancelled') {
             follower = null;
             showStatus('note', result ? 'Cancelled. The numbers below are from the earlier run.' : 'Cancelled. Nothing was saved.');
+            restoreShownMark();
         } else {
             follower = null;
             showStatus('err', status.message || 'The tune failed.');
+            restoreShownMark();
         }
         renderJob();
     }

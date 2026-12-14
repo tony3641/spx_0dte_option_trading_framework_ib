@@ -336,6 +336,24 @@ def test_try_values_runs_variants_and_pins_baseline(env):
             .map(el => el.outerHTML.slice(0, 80))""")
         assert bare == []
 
+        # The Apply-column "?" tooltip is positioned relative to its chip and stays on screen.
+        tip = page.evaluate("""() => {
+            const btn = document.querySelector('#labTnTable button.lab-tn-apply');
+            const help = btn && btn.nextElementSibling;
+            if (!help || !help.classList.contains('help')) return null;
+            help.focus();
+            const hr = help.getBoundingClientRect();
+            const el = help.querySelector('.tooltip');
+            const tr = el.getBoundingClientRect();
+            return {display: getComputedStyle(el).display,
+                    hr: {left: hr.left, right: hr.right, bottom: hr.bottom},
+                    tr: {left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom},
+                    vw: window.innerWidth}; }""")
+        assert tip and tip["display"] != "none"
+        assert tip["tr"]["left"] >= -1 and tip["tr"]["right"] <= tip["vw"] + 1
+        assert abs(tip["tr"]["right"] - tip["hr"]["right"]) <= 2
+        assert 0 <= tip["tr"]["top"] - tip["hr"]["bottom"] <= 8
+
         # The banner script has no hide path: one assignment to hidden, no listener on the banner.
         with urllib.request.urlopen(env.url + "/static/js/lab-tune.js", timeout=10) as r:
             source = r.read().decode("utf-8")
@@ -537,6 +555,91 @@ def test_apply_to_draft_marks_stale_and_does_not_promote(env):
         browser.close()
 
 
+def test_apply_is_off_for_a_result_from_another_draft_or_earlier_rules(env):
+    """A result may only be applied to the draft (at the same rules) it was run on: switching
+    drafts leaves the stale table visible but disables Apply, and editing the draft after an
+    Apply disables it again. Selecting the run's unchanged draft re-enables it."""
+    other = _strategy(name="OtherDraft")
+    browser, page, errors = _open_tune(env, drafts=(_strategy(), other))
+    try:
+        _add_try(page, "exit.stop_multiplier", [4])
+        _, payload = _run_tune(page)
+        variant = next(v["name"] for v in payload["variants"] if v["name"] != "baseline")
+        btn = page.locator(f'#labTnTable button.lab-tn-apply[data-apply-variant="{variant}"]')
+        assert not btn.is_disabled()
+        puts = []
+        page.on("request", lambda r: puts.append(r.url)
+                if r.method == "PUT" and "/api/lab/drafts/" in r.url else None)
+
+        page.select_option("#labPicker", "OtherDraft")
+        page.wait_for_selector("#labTnStale", state="visible")
+        assert btn.is_disabled()
+        assert page.locator("#labTnTable tbody tr").count() == 2
+        btn.click(force=True)
+        page.wait_for_timeout(300)
+        assert puts == []                                               # nothing written to any draft
+        drafts = {d["name"]: d for d in _api(env.url, "/api/lab/drafts")["drafts"]}
+        assert drafts["OtherDraft"]["strategy"]["exit_rules"]["stop_loss"]["multiplier"] == 2
+        assert drafts["MyStrategy"]["strategy"]["exit_rules"]["stop_loss"]["multiplier"] == 2
+
+        page.select_option("#labPicker", "MyStrategy")
+        page.wait_for_function("() => !document.querySelector('#labTnTable button.lab-tn-apply').disabled")
+        assert not page.is_visible("#labTnStale")
+        with page.expect_response(lambda r: r.request.method == "PUT"
+                                  and "/api/lab/drafts/" in r.url) as put:
+            btn.click()
+        assert put.value.ok
+        page.wait_for_selector("#labTnStale", state="visible", timeout=10000)
+        assert btn.is_disabled()                                         # the applied edit changed the hash
+        drafts = {d["name"]: d for d in _api(env.url, "/api/lab/drafts")["drafts"]}
+        assert drafts["MyStrategy"]["strategy"]["exit_rules"]["stop_loss"]["multiplier"] == 4
+        assert drafts["OtherDraft"]["strategy"]["exit_rules"]["stop_loss"]["multiplier"] == 2
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_failed_run_keeps_the_old_result_stale(env):
+    """A new run that fails leaves the old result on screen; it must keep answering to its own
+    draft hash, so the stale banner stays truthful after the draft was edited before the run."""
+    browser, page, errors = _open_tune(env)
+    try:
+        _add_try(page, "exit.stop_multiplier", [4])
+        _run_tune(page)
+        rows_before = page.locator("#labTnTable tbody tr").count()
+        assert rows_before == 2
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #slMultiplier", state="visible")
+        page.fill("#labRulePanel #slMultiplier", "3")
+        page.press("#labRulePanel #slMultiplier", "Tab")
+        page.wait_for_selector("#labTnStale", state="visible", timeout=10000)
+        page.click("#labRuleDone")
+
+        def on_jobs(route):
+            if route.request.method != "POST":
+                route.continue_()
+                return
+            route.fulfill(json={"job_id": "err123"})
+
+        page.route(re.compile(r"/api/lab/jobs$"), on_jobs)
+        page.route(re.compile(r"/api/lab/jobs/err123$"),
+                   lambda route: route.fulfill(json={"state": "error", "progress": 0.0,
+                                                     "message": "invented tune failure"}))
+        page.click("#labTnRun")
+        page.wait_for_function(
+            "() => /invented tune failure/.test(document.getElementById('labTnStatus').innerText)",
+            timeout=15000)
+        page.wait_for_selector("#labTnJob", state="hidden")
+        assert page.get_attribute("#labTnStatus", "data-tone") == "err"
+        assert page.is_visible("#labTnResults")
+        assert page.locator("#labTnTable tbody tr").count() == rows_before
+        assert page.is_visible("#labTnStale")
+        assert "earlier version" in _text(page, "#labTnStale")
+        assert not errors
+    finally:
+        browser.close()
+
+
 def test_family_notice(env):
     browser, page, errors = _open_tune(env, drafts=(_strategy(), _child()))
     try:
@@ -590,6 +693,7 @@ def test_promote_warns_and_needs_ack_after_bad_held_out(env):
 
     browser, page, errors = _open_lab(env, drafts=(_strategy(),))
     try:
+        assert page.evaluate("() => !(state.strategies || []).some(s => s.name === 'MyStrategy')")
         page.click("#labPromote")
         page.wait_for_selector("#labPromoteModal", state="visible")
         body_text = page.inner_text("#labPromoteBody")
@@ -614,22 +718,30 @@ def test_promote_warns_and_needs_ack_after_bad_held_out(env):
 
 
 def test_promote_unchecked_label_with_no_run(env):
-    browser, page, errors = _open_lab(env)
+    fresh = _strategy(name="MyStrategyFresh")        # no clash with a live strategy left by another test
+    browser, page, errors = _open_lab(env, drafts=(fresh,))
     try:
+        assert page.evaluate("() => !(state.strategies || []).some(s => s.name === 'MyStrategyFresh')")
         page.wait_for_function(
             "() => document.getElementById('labPromote').textContent.trim() === 'Promote (unchecked)'")
         page.click("#labPromote")
         page.wait_for_selector("#labPromoteModal", state="visible")
-        assert "unchecked" in page.inner_text("#labPromoteBody").lower()
+        body_text = page.inner_text("#labPromoteBody")
+        assert "unchecked" in body_text.lower()
+        assert "already exists" not in body_text
         assert page.locator("#labPromoteAck").count() == 0
         assert not page.is_disabled("#labPromoteConfirm")
         assert "unchecked" in page.inner_text("#labPromoteConfirm").lower()
         with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/promote")) as req:
-            page.click("#labPromoteConfirm")
-        assert req.value.post_data_json.get("acknowledged") is None
-        page.wait_for_function("() => (state.strategies || []).some(s => s.name === 'MyStrategy')",
-                               timeout=10000)
-        promoted = page.evaluate("() => state.strategies.find(s => s.name === 'MyStrategy')")
+            with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/promote")) as resp:
+                page.click("#labPromoteConfirm")
+        sent = req.value.post_data_json
+        assert sent.get("acknowledged") is None and sent.get("on_clash") == "refuse"
+        assert resp.value.json() == {"promoted": ["MyStrategyFresh"]}
+        page.wait_for_selector("#labPromoteModal", state="hidden", timeout=10000)
+        page.wait_for_function(
+            "() => (state.strategies || []).some(s => s.name === 'MyStrategyFresh')", timeout=10000)
+        promoted = page.evaluate("() => state.strategies.find(s => s.name === 'MyStrategyFresh')")
         assert promoted["armed"] is False and promoted["auto_execute"] is False
         assert not errors
     finally:
@@ -751,7 +863,129 @@ def test_mc_evaluate_sends_mc_options_and_shows_seed_columns(env):
         browser.close()
 
 
+def test_table_coloring_treats_more_stops_and_larger_drawdown_as_worse(env):
+    """Green means better: for stops and max drawdown a lower number is better, drawdown magnitudes
+    are never painted green, and net/mean keeps its higher-is-better sign. Checked in both tables."""
+    def replay_stats(total, win, stops, dd, cvar):
+        return {"total": total, "win_rate": win, "stops": stops, "max_dd": dd, "cvar5": cvar}
+    replay_variants = [
+        {"name": "baseline", "knobs": {}, "summary": replay_stats(100, 0.5, 5, 200, -50),
+         "summary_tuned": replay_stats(100, 0.5, 5, 200, -50),
+         "summary_held_out": replay_stats(10, 0.5, 1, 20, -10),
+         "replay_meta": {"warnings": [], "caveats": []}},
+        {"name": "exit.stop_multiplier=1", "knobs": {"exit.stop_multiplier": 1},
+         "summary": replay_stats(300, 0.6, 2, 100, -10),
+         "summary_tuned": replay_stats(300, 0.6, 2, 100, -10),
+         "summary_held_out": replay_stats(20, 0.6, 1, 10, -5),
+         "replay_meta": {"warnings": [], "caveats": []}},
+        {"name": "exit.stop_multiplier=4", "knobs": {"exit.stop_multiplier": 4},
+         "summary": replay_stats(-50, 0.4, 9, 350, -90),
+         "summary_tuned": replay_stats(-50, 0.4, 9, 350, -90),
+         "summary_held_out": replay_stats(-10, 0.4, 2, 40, -20),
+         "replay_meta": {"warnings": [], "caveats": []}},
+    ]
+    replay_payload = {
+        "meta": {"strategy": "MyStrategy", "source": "replay",
+                 "knob_whitelist": ["exit.stop_multiplier"]},
+        "variants": replay_variants, "parent_only": False,
+        "holdout": {"active": True, "fraction": 0.25,
+                    "tuned_dates": [FIRST_DAY.isoformat()],
+                    "held_out_dates": [FIRST_HELD_OUT], "notice": None}}
+
+    def mc_cell(mean, win, stop, dd, cvar):
+        return {"stats": {"mean": mean, "win_rate": win, "cvar5": cvar},
+                "breakdown": {"stop": stop}, "dd": {"p95": dd}}
+    mc_spec = [
+        ("baseline", {},
+         {41: (100.0, 0.5, 2, 50.0, -50.0), 42: (90.0, 0.5, 2, 50.0, -50.0),
+          43: (80.0, 0.5, 2, 50.0, -50.0)}),
+        ("exit.stop_multiplier=1", {"exit.stop_multiplier": 1},
+         {41: (300.0, 0.6, 1, 30.0, -10.0), 42: (10.0, 0.5, 1, 30.0, -10.0),
+          43: (5.0, 0.5, 1, 30.0, -10.0)}),
+        ("exit.stop_multiplier=4", {"exit.stop_multiplier": 4},
+         {41: (-10.0, 0.4, 6, 90.0, -90.0), 42: (-10.0, 0.5, 6, 90.0, -90.0),
+          43: (-10.0, 0.5, 6, 90.0, -90.0)}),
+    ]
+    mc_variants = []
+    for name, knobs, by_seed in mc_spec:
+        for seed, vals in by_seed.items():
+            mc_variants.append({"name": name, "seed": seed, "knobs": knobs,
+                                "cell": mc_cell(*vals),
+                                "run_meta": {"warnings": [], "garch_warnings": [],
+                                             "data_warnings": [], "config_warnings": []}})
+    mc_payload = {
+        "meta": {"strategy": "MyStrategy", "seeds": [41, 42, 43]},
+        "variants": mc_variants, "parent_only": False,
+        "holdout": {"active": True, "seeds": [41, 42, 43], "ranking_seed": 41,
+                    "held_out_seeds": [42, 43]}}
+
+    browser, page, errors = _open_tune(env)
+    try:
+        bodies = []
+        _route_synthetic_jobs(page, {"replay": replay_payload, "mc": mc_payload}, bodies)
+        _add_try(page, "exit.stop_multiplier", [1, 4])
+        page.click("#labTnRun")
+        page.wait_for_function(
+            "() => document.getElementById('labTnResults').dataset.job === 'abc123'", timeout=15000)
+
+        def classes(selector):
+            return page.get_attribute(selector, "class").split()
+
+        good = '#labTnTable tbody tr[data-variant="exit.stop_multiplier=1"] '
+        bad = '#labTnTable tbody tr[data-variant="exit.stop_multiplier=4"] '
+        for row, delta_cls in ((good, "pos"), (bad, "neg")):
+            assert delta_cls in classes(row + 'td[data-col="tuned_net"] .d')
+            assert delta_cls in classes(row + 'td[data-col="tuned_net"] .v')
+            assert delta_cls in classes(row + 'td[data-col="tuned_stops"] .d')
+            assert delta_cls in classes(row + 'td[data-col="tuned_dd"] .d')
+            assert "neg" in classes(row + 'td[data-col="tuned_dd"] .v')
+            assert "pos" not in classes(row + 'td[data-col="tuned_dd"] .v')
+            assert "pos" not in classes(row + 'td[data-col="tuned_stops"] .v')
+
+        page.select_option("#labTnEvaluateOn", "mc")
+        page.click("#labTnRun")
+        page.wait_for_function(
+            "() => { const r = document.getElementById('labTnResults'); "
+            "return r.dataset.job === 'abc123' && r.dataset.evaluate === 'mc'; }", timeout=15000)
+        assert len(bodies) == 2
+        assert [b["params"]["evaluate_on"] for b in bodies] == ["replay", "mc"]
+        for row, delta_cls in ((good, "pos"), (bad, "neg")):
+            assert delta_cls in classes(row + 'td[data-col="mean"] .d')
+            assert delta_cls in classes(row + 'td[data-col="mean"] .v')
+            assert delta_cls in classes(row + 'td[data-col="stops"] .d')
+            assert delta_cls in classes(row + 'td[data-col="dd"] .d')
+            assert "neg" in classes(row + 'td[data-col="dd"] .v')
+            assert "pos" not in classes(row + 'td[data-col="dd"] .v')
+            assert "pos" not in classes(row + 'td[data-col="stops"] .v')
+        assert not errors
+    finally:
+        browser.close()
+
+
 # ---- small helpers ---------------------------------------------------------------------------
+
+def _route_synthetic_jobs(page, payloads, bodies):
+    """Answer the Lab job endpoints in the browser: POST /jobs -> id abc123, status done, and the
+    result payload chosen by the request's evaluate_on. Lets a test drive the result table in
+    either evaluation without calibration or replay compute."""
+    current = {"payload": None}
+
+    def on_jobs(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        body = json.loads(route.request.post_data)
+        bodies.append(body)
+        current["payload"] = payloads[body["params"]["evaluate_on"]]
+        route.fulfill(json={"job_id": "abc123"})
+
+    page.route(re.compile(r"/api/lab/jobs$"), on_jobs)
+    page.route(re.compile(r"/api/lab/jobs/abc123$"),
+               lambda route: route.fulfill(json={"state": "done", "progress": 1.0,
+                                                 "message": "Tune finished"}))
+    page.route(re.compile(r"/api/lab/jobs/abc123/result$"),
+               lambda route: route.fulfill(json=current["payload"]))
+
 
 def _text(page, selector):
     return page.inner_text(selector).strip()
