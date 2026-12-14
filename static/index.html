@@ -695,6 +695,108 @@
         </div>
       </div>
             </div>
+            <!-- Replay page (static/js/lab-replay.js): this markup is moved into the Lab's page area when the page first opens. -->
+            <div id="labReplayPage" style="display:none;">
+              <div class="lab-rp" data-run="idle">
+                <div class="lab-rp-panel">
+                  <h3>Replay</h3>
+                  <p class="lab-rp-intro">Re-run the selected draft on the real days in your price history. It only reads the price store: nothing is sent to IB and nothing is traded.</p>
+                  <div class="lab-rp-row">
+                    <label class="lab-rp-field">From <input type="date" id="labRpFrom"></label>
+                    <span class="help" tabindex="0" aria-label="From date explanation">?<span class="tooltip" role="tooltip">The first day to replay. It starts as the first day in your price history; pick a later day to replay a shorter range. Leave it empty to start at the first day.</span></span>
+                  </div>
+                  <div class="lab-rp-row">
+                    <label class="lab-rp-field">To <input type="date" id="labRpTo"></label>
+                    <span class="help" tabindex="0" aria-label="To date explanation">?<span class="tooltip" role="tooltip">The last day to replay. It starts as the last day in your price history. Leave it empty to run to the last day. A range with fewer than 40 replayed days is too short to hold any days out.</span></span>
+                  </div>
+                  <div class="lab-rp-row" id="labRpChildrenRow" hidden>
+                    <label class="lab-rp-check"><input type="checkbox" id="labRpChildren" checked> With children</label>
+                    <span class="help" tabindex="0" aria-label="With children explanation">?<span class="tooltip" role="tooltip">Replay the draft together with the child drafts that depend on it (the parent plus its follow-up entries) instead of the parent alone. Shown only when the selected draft has children.</span></span>
+                  </div>
+                  <details class="lab-rp-settings" id="labRpSettings">
+                    <summary>Run settings <span class="help" tabindex="0" aria-label="Run settings explanation">?<span class="tooltip" role="tooltip">Options for this replay. The rules always come from the selected draft; nothing here changes them.</span></span></summary>
+                    <div class="lab-rp-row">
+                      <label class="lab-rp-check"><input type="checkbox" id="labRpAllDays"> Use all days for ranking</label>
+                      <span class="help" tabindex="0" aria-label="Use all days explanation">?<span class="tooltip" role="tooltip">Turn the hold-out off: every replayed day counts as tuned and no days are kept apart to check the rules on, so the result is labeled not held out. Leave it unticked unless you have a reason: a hold-out lowers the risk of fitting noise but does not remove it.</span></span>
+                    </div>
+                  </details>
+                  <div class="lab-rp-row lab-rp-actions">
+                    <button type="button" id="labRpRun" class="lab-primary" aria-describedby="labRpWhy">Run</button>
+                    <span class="help" tabindex="0" aria-label="Run explanation">?<span class="tooltip" role="tooltip">Replay the selected draft on the days from From to To, using the real prices in your history. It runs in the background and can be cancelled. The Lab runs one heavy job at a time, so a run is refused while a fetch, an import or another run is still going.</span></span>
+                    <button type="button" id="labRpCancel" disabled>Cancel</button>
+                    <span class="help" tabindex="0" aria-label="Cancel explanation">?<span class="tooltip" role="tooltip">Stop the running replay. It stops between chunks of 20 days, so it can take a moment. A cancelled replay saves nothing.</span></span>
+                  </div>
+                  <div class="lab-why" id="labRpWhy" role="status"></div>
+                  <div class="lab-job" id="labRpJob" hidden>
+                    <div class="lab-job-line"><span id="labRpJobTitle">Replaying the draft</span><span id="labRpJobPct" class="lab-faint"></span></div>
+                    <div class="lab-progress" id="labRpJobBar" role="progressbar" aria-label="Replay progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labRpJobFill"></div></div>
+                    <div class="lab-job-msg" id="labRpJobMsg"></div>
+                  </div>
+                  <div class="lab-outcome" id="labRpStatus" role="status" data-tone="" hidden></div>
+                </div>
+                <div class="lab-rp-results">
+                  <div class="lab-stale" id="labRpStale" role="status" hidden>Draft changed since this run; numbers below are from the earlier version.</div>
+                  <p class="lab-rp-empty" id="labRpEmpty">Run a replay to see its results here: the numbers, an equity curve, results by year and by VIX1D level, and one row for every day.</p>
+                  <div class="lab-rp-out" id="labRpResults" hidden>
+                    <div class="lab-rp-banner" id="labRpBanner" role="note" aria-label="Warnings and caveats for these numbers">
+                      <strong>Read this before trusting the numbers</strong>
+                      <ul id="labRpBannerList"></ul>
+                    </div>
+                    <div class="lab-rp-mix" id="labRpMix"></div>
+                    <div class="lab-rp-notice" id="labRpNotice" role="status" hidden></div>
+                    <div class="lab-rp-tiles" id="labRpTiles">
+                      <div class="lab-rp-tile" data-tile="net"><div class="k">Net P&amp;L<span class="help" tabindex="0" aria-label="Net explanation">?<span class="tooltip" role="tooltip">Total profit or loss of every replayed day, after the commissions and stop slippage the engine used. The banner says whether those costs were calibrated.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="win_rate"><div class="k">Win rate<span class="help" tabindex="0" aria-label="Win rate explanation">?<span class="tooltip" role="tooltip">The share of traded days that ended with a profit.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="max_dd"><div class="k">Max drawdown<span class="help" tabindex="0" aria-label="Max drawdown explanation">?<span class="tooltip" role="tooltip">The largest fall of the running total from a peak to a later low, in dollars. It is the worst stretch you would have had to sit through.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="stops"><div class="k">Stops<span class="help" tabindex="0" aria-label="Stops explanation">?<span class="tooltip" role="tooltip">How many trades were closed by the stop loss. On model-priced days replay finds stops less often and later than real trading would (the banner says when that applies), so treat the count as a floor.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="worst_day"><div class="k">Worst day<span class="help" tabindex="0" aria-label="Worst day explanation">?<span class="tooltip" role="tooltip">The single worst day of the replay, with its date and how the trade ended.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="cvar5"><div class="k">CVaR 5%<span class="help" tabindex="0" aria-label="CVaR explanation">?<span class="tooltip" role="tooltip">The average result of the worst 5% of traded days: how bad the bad days are on average, not only the single worst one.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="days"><div class="k">Days traded<span class="help" tabindex="0" aria-label="Days traded explanation">?<span class="tooltip" role="tooltip">Days with a trade, out of all the sessions in the range. The other days were skipped; the day table says why for each one.</span></span></div><div class="v"></div><div class="s"></div></div>
+                    </div>
+                    <section class="lab-rp-block" id="labRpSpansBlock" hidden>
+                      <div class="lab-rp-head">Tuned span and held-out span<span class="help" tabindex="0" aria-label="Held-out span explanation">?<span class="tooltip" role="tooltip">The replayed days are split in time: the first 75% are the tuned span (the days to tune and rank rules on), the last 25% the held-out span (days kept apart to check them). A held-out result far below the tuned one is a sign the rules fit the tuned days by chance. The split reduces over-tuning; it does not remove it.</span></span></div>
+                      <table class="lab-rp-table" id="labRpSpans">
+                        <thead><tr><th>Span</th><th>Days traded</th><th>Net</th><th>Win rate</th><th>Max drawdown</th><th>Stops</th><th>CVaR 5%</th></tr></thead>
+                        <tbody></tbody>
+                      </table>
+                    </section>
+                    <section class="lab-rp-block">
+                      <div class="lab-rp-head">Equity curve<span class="help" tabindex="0" aria-label="Equity curve explanation">?<span class="tooltip" role="tooltip">The running total of net profit and loss, day by day; skipped days stay flat. The shaded band, when there is one, is the held-out span.</span></span></div>
+                      <div class="lab-rp-chart" id="labRpChart" role="img" aria-label="Equity curve of the replay"></div>
+                      <div class="lab-rp-note" id="labRpSpanNote" hidden></div>
+                    </section>
+                    <div class="lab-rp-two">
+                      <section class="lab-rp-block">
+                        <div class="lab-rp-head">By year<span class="help" tabindex="0" aria-label="By year explanation">?<span class="tooltip" role="tooltip">Trades, net profit and loss and win rate for each calendar year in the range.</span></span></div>
+                        <table class="lab-rp-table" id="labRpYears">
+                          <thead><tr><th>Year</th><th>Trades</th><th>Net</th><th>Win rate</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </section>
+                      <section class="lab-rp-block">
+                        <div class="lab-rp-head">By VIX1D at entry<span class="help" tabindex="0" aria-label="By VIX1D explanation">?<span class="tooltip" role="tooltip">The same figures grouped by the VIX1D level when the trade was entered. VIX1D is the market's own estimate of the day's expected move; a higher level means a more volatile day.</span></span></div>
+                        <table class="lab-rp-table" id="labRpRegimes">
+                          <thead><tr><th>VIX1D</th><th>Trades</th><th>Net</th><th>Win rate</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </section>
+                    </div>
+                    <section class="lab-rp-block">
+                      <div class="lab-rp-head">Day table <span class="lab-faint" id="labRpDayCount"></span><span class="help" tabindex="0" aria-label="Day table explanation">?<span class="tooltip" role="tooltip">One row for every session in the range. A skipped day shows why: the strategy's own schedule, a half day, an FOMC or NFP day, or too little price data. Price source says how the day's option prices were made: from recorded option chains, or from the model.</span></span>
+                        <span class="lab-spacer"></span>
+                        <button type="button" id="labRpCsv">Download CSV</button><span class="help" tabindex="0" aria-label="Download CSV explanation">?<span class="tooltip" role="tooltip">Save the day table as a CSV file: one row per day, with the span (tuned or held out) and the price source. The file is made in your browser and is not stored on the server.</span></span>
+                      </div>
+                      <div class="lab-rp-scroll">
+                        <table class="lab-rp-table" id="labRpDays">
+                          <thead><tr><th>Date</th><th>Result</th><th>Entry</th><th>Short / long</th><th>Qty</th><th>Credit</th><th>Exit</th><th>Net</th><th>Price source</th><th>Span</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
           <aside class="lab-rules" id="labRules">
             <div class="lab-rules-head">
@@ -774,6 +876,7 @@
               <div class="lab-faint" id="labJobHint"></div>
             </div>
             <div class="lab-outcome" id="labOutcome" role="status" data-tone="" hidden></div>
+            <div class="lab-why" id="labBusyWhy" role="status"></div>
 
             <div class="lab-row">
               <label class="lab-field">From (optional) <input type="date" id="labFetchSince"></label>
@@ -985,8 +1088,10 @@
     <script src="/static/js/log-console.js"></script>
     <script src="/static/js/sim-tab.js"></script>
     <script src="/static/js/lab.js"></script>
+    <script src="/static/js/lab-jobs.js"></script>
     <script src="/static/js/lab-mc.js"></script>
     <script src="/static/js/lab-data.js"></script>
+    <script src="/static/js/lab-replay.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

@@ -4,31 +4,36 @@
 //   LabData.open()          -> slide the drawer in from the right and re-read what it shows. Box 1 is the only
 //                              box built so far; boxes 2 and 3 are empty, hidden containers in index.html
 //   LabData.close()
-//   LabData.refreshChips()  -> Promise: re-read GET /api/lab/data and repaint the Data chip and box 1
+//   LabData.refreshChips()  -> Promise of the GET /api/lab/data payload (null when it cannot be read): re-read it and
+//                              repaint the Data chip and box 1
+//   LabData.onData(cb)      -> cb(payload) now (once a read has finished; null when it failed) and after every later
+//                              read, so a page that needs the store's first and last day (the Replay page) never reads the
+//                              endpoint itself and never waits for an answer that is not coming
 //   LabData.onShow()        -> called by lab.js whenever the Lab tab is shown: refresh, pick up a job that is
 //                              already running, and open the drawer by itself when it is needed (maybeAutoOpen)
 //
 // Box 1 shows the history store's status and its excluded days, Fetch from IB (the history_fetch job) and
-// Import CSV (an upload, then the history_import job). Both run as Lab jobs on the shared heavy-job slot: the
-// page follows one job at a time by polling GET /api/lab/jobs/{id}, and finds a job that was already running
-// when the page loaded through GET /api/lab/jobs/active. Nothing here places an order; Fetch only reads
+// Import CSV (an upload, then the history_import job). Both run as Lab jobs on the shared heavy-job slot, followed
+// through LabJobs (lab-jobs.js): one job at a time, and a job that was already running when the page loaded is found
+// through GET /api/lab/jobs/active. Only the two history kinds belong to this drawer: it opens for them, shows their
+// progress and Cancel, and ends them with a toast. Any other Lab job (a replay) is only noticed, so Fetch and Import
+// wait and say why; it is shown and cancelled on its own page. Nothing here places an order; Fetch only reads
 // market data, on the server's paced data lane.
 const LabData = (function () {
     'use strict';
     const SEEN_KEY = 'spx0dte.labDataSeen';       // sessionStorage: this tab has had the drawer open
-    const POLL_MS = 600;
-    const POLL_FAILURES = 3;                      // consecutive failed status reads before the page gives up
-    const TERMINAL = ['done', 'error', 'cancelled'];
     const SERIES = ['SPX', 'VIX1D', 'VIX'];
+    const HISTORY_KINDS = ['history_fetch', 'history_import'];
     const JOB_TITLES = { history_fetch: 'Fetching history from IB', history_import: 'Importing price files' };
 
     const $ = (id) => document.getElementById(id);
 
     let data = null;            // the last GET /api/lab/data answer; null until the first one arrives
     let dataError = false;      // the last read failed
-    let job = null;             // the job this page follows: {id, kind, state, progress, message, cancelling}
-    let pollTimer = null;
-    let pollFailures = 0;
+    let job = null;             // the history job this drawer follows (a LabJobs follower), or null
+    let foreign = null;         // {id, kind} of a running job that is not a history job: noticed, never followed
+    let watch = null;           // the quiet follower that clears `foreign` when that job ends
+    const dataListeners = [];
     let staged = [];            // File objects chosen for the next import
     let sending = false;        // an upload or a job request is in flight
     let outcome = null;         // {tone: ok|err|note, text}: how the last action ended
@@ -39,39 +44,14 @@ const LabData = (function () {
 
     function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
 
-    function detailText(detail) {
-        if (Array.isArray(detail)) return detail.map(d => (d && d.msg) ? d.msg : String(d)).join('; ');
-        return detail ? String(detail) : '';
-    }
-
-    async function api(path, method, body) {
-        const resp = await fetch('/api/lab' + path, {
-            method: method || 'GET',
-            cache: 'no-store',
-            headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-            body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        const payload = await resp.json().catch(() => null);
-        if (!resp.ok) {
-            const err = new Error(detailText(payload && payload.detail) || ('Request failed (' + resp.status + ')'));
-            err.status = resp.status;
-            throw err;
-        }
-        return payload;
-    }
-
     async function uploadFiles(files) {
         const form = new FormData();
         files.forEach(f => form.append('files', f, f.name));
         form.append('purpose', 'history');
         const resp = await fetch('/api/lab/uploads', { method: 'POST', body: form });
         const payload = await resp.json().catch(() => null);
-        if (!resp.ok) throw new Error(detailText(payload && payload.detail) || ('Upload failed (' + resp.status + ')'));
+        if (!resp.ok) throw new Error(LabJobs.detailText(payload && payload.detail) || ('Upload failed (' + resp.status + ')'));
         return payload.upload_id;
-    }
-
-    function toast(msg, kind) {
-        if (typeof showOrderToast === 'function') showOrderToast(msg, kind || 'info');
     }
 
     function seenFirstRun() {
@@ -83,9 +63,10 @@ const LabData = (function () {
         try { sessionStorage.setItem(SEEN_KEY, '1'); } catch (e) { /* blocked: the in-memory flag lasts until a reload */ }
     }
 
-    const busyJob = () => !!job && !TERMINAL.includes(job.state);
+    const busyJob = () => !!job && !LabJobs.TERMINAL.includes(job.state);
     const labShown = () => typeof state !== 'undefined' && state.activeTab === 'lab';
-    const jobTitle = (kind) => JOB_TITLES[kind] || ('Job running: ' + String(kind || 'unknown').replace(/_/g, ' '));
+    const jobTitle = (kind) => JOB_TITLES[kind] || 'History job';
+    const kindName = (kind) => String(kind || 'unknown').replace(/_/g, ' ');
 
     // ---- what the store holds -> text ----
     function reasonText(reason) {
@@ -164,6 +145,14 @@ const LabData = (function () {
         $('labJobHint').textContent = 'The Lab runs one heavy job at a time, so replays and tunes wait until this one ends.';
     }
 
+    // Another Lab job (not a history one) holds the shared slot: say so, so Fetch and Import being off is explained.
+    function renderBusy() {
+        $('labBusyWhy').textContent = foreign
+            ? 'Another Lab job (' + kindName(foreign.kind) + ') is running, so Fetch and Import wait for it. ' +
+              'It is shown, and can be cancelled, on its own page.'
+            : '';
+    }
+
     function renderOutcome() {
         const el = $('labOutcome');
         el.hidden = !outcome;
@@ -192,6 +181,7 @@ const LabData = (function () {
             return 'IB is not connected, so there is nothing to fetch from. Connect TWS or Gateway, then open this panel again.';
         }
         if (busyJob()) return 'Another job is running (see above); fetching waits for it.';
+        if (foreign) return 'Another job is running (' + kindName(foreign.kind) + '); fetching waits for it.';
         if (!data.history.days && !$('labFetchSince').value) return 'The store is empty: choose the first day to fetch.';
         return '';
     }
@@ -200,7 +190,7 @@ const LabData = (function () {
         const why = fetchReason();
         $('labFetch').disabled = !!why || sending;
         $('labFetchWhy').textContent = why;
-        $('labImport').disabled = !staged.length || busyJob() || sending;
+        $('labImport').disabled = !staged.length || busyJob() || !!foreign || sending;
     }
 
     function render() {
@@ -208,6 +198,7 @@ const LabData = (function () {
         $('labHistStatus').textContent = statusText();
         renderCoverage();
         renderJob();
+        renderBusy();
         renderOutcome();
         renderStaged();
         renderControls();
@@ -217,23 +208,56 @@ const LabData = (function () {
     function clearOutcome() { outcome = null; renderOutcome(); }
 
     // ---- data ----
+    // Re-read the status, repaint, tell the listeners, and resolve with the payload (null when it cannot be read).
     async function loadData() {
         try {
-            data = await api('/data');
+            data = await LabJobs.api('/data');
             dataError = false;
         } catch (e) {
             dataError = true;
         }
         render();
+        const payload = dataError ? null : data;
+        dataListeners.slice().forEach(cb => { try { cb(payload); } catch (e) { console.error(e); } });
+        return payload;
     }
 
-    // A job that was already running when the page loaded (a reload mid-fetch, say): follow it again.
+    function onData(cb) {
+        if (typeof cb !== 'function') return;
+        dataListeners.push(cb);
+        if (dataError || data) { try { cb(dataError ? null : data); } catch (e) { console.error(e); } }
+    }
+
+    // A job that was already running when the page loaded (a reload mid-fetch, say). A history job is followed
+    // again; any other kind is only noticed, so the drawer never opens for it, shows no Cancel for it and says
+    // nothing when it ends.
     async function recover() {
         if (job) return;
+        let active = null;
         try {
-            const active = await api('/jobs/active');
-            if (active && active.job_id && !job) { attention = !isOpen; follow(active); }
-        } catch (e) { /* the server is not answering yet; the next time the Lab is shown asks again */ }
+            active = await LabJobs.active();
+        } catch (e) { return; }                       // the server is not answering yet; the next show asks again
+        if (job) return;
+        if (active && active.job_id && HISTORY_KINDS.includes(active.kind)) {
+            noticeForeign(null);
+            attention = !isOpen;
+            follow(active);
+        } else {
+            noticeForeign(active && active.job_id ? active : null);
+        }
+    }
+
+    // Remember the running job that is not ours (or forget it), and watch it so the controls come back when it ends.
+    function noticeForeign(active) {
+        if (active && foreign && foreign.id === active.job_id) return;       // already watching this one
+        if (watch) { watch.stop(); watch = null; }
+        const changed = !!foreign !== !!active || (foreign && active && foreign.id !== active.job_id);
+        foreign = active ? { id: active.job_id, kind: active.kind } : null;
+        if (active) {
+            const ended = () => { watch = null; foreign = null; render(); loadData(); };
+            watch = LabJobs.follow(active, { readResult: false, onEnd: ended, onLost: ended });
+        }
+        if (changed) render();
     }
 
     function sync() {
@@ -297,49 +321,15 @@ const LabData = (function () {
 
     // ---- following a job ----
     function follow(info) {
-        job = {
-            id: info.job_id, kind: info.kind || '', state: info.state || 'queued',
-            progress: info.progress || 0, message: info.message || '', cancelling: false,
-        };
-        pollFailures = 0;
         clearOutcome();
+        job = LabJobs.follow(info, { onUpdate: onJobUpdate, onEnd: onJobEnd, onLost: onJobLost });
         render();
-        schedulePoll();
     }
 
-    function schedulePoll() {
-        clearTimeout(pollTimer);
-        pollTimer = setTimeout(poll, POLL_MS);
-    }
+    function onJobUpdate(f) { if (job === f) renderJob(); }
 
-    async function poll() {
-        const mine = job;
-        if (!mine) return;
-        let status;
-        try {
-            status = await api('/jobs/' + encodeURIComponent(mine.id));
-        } catch (e) {
-            if (job !== mine) return;
-            if (e.status === 404) { lost(mine, 'The server no longer knows this job (it may have restarted).'); return; }
-            pollFailures += 1;
-            if (pollFailures >= POLL_FAILURES) {
-                lost(mine, 'Lost contact with the server while the job was running. Reload the page to check on it.');
-                return;
-            }
-            schedulePoll();
-            return;
-        }
-        if (job !== mine) return;
-        pollFailures = 0;
-        mine.state = status.state;
-        mine.progress = status.progress;
-        mine.message = status.message;
-        if (TERMINAL.includes(status.state)) { await finish(mine, status); return; }
-        renderJob();
-        schedulePoll();
-    }
-
-    function lost(mine, text) {
+    function onJobLost(f, text) {
+        if (job !== f) return;
         job = null;
         attention = false;
         showOutcome('err', text);
@@ -367,35 +357,22 @@ const LabData = (function () {
         return { tone: 'ok', text: jobTitle(kind) + ': finished.' };
     }
 
-    // The job is over: read its result and the store's new numbers first, then show the outcome, so the status
-    // line, the chip and the outcome change together (a cancelled or failed job may have saved something too).
-    async function finish(mine, status) {
-        let result = null;
-        if (status.state === 'done') {
-            try { result = await api('/jobs/' + encodeURIComponent(mine.id) + '/result'); } catch (e) { /* the job itself succeeded */ }
-        }
+    // The job is over: read the store's new numbers first (LabJobs has already read the result), then show the outcome,
+    // so the status line, the chip and the outcome change together (a cancelled or failed job may have saved something too).
+    async function onJobEnd(f, status, result) {
         await loadData();
-        if (job !== mine) return;
+        if (job !== f) return;
         job = null;
         attention = false;
-        const end = describeEnd(mine.kind, status, result);
+        const end = describeEnd(f.kind, status, result);
         showOutcome(end.tone, end.text);
         render();
-        if (!isOpen) toast(end.text, end.tone === 'err' ? 'err' : (end.tone === 'ok' ? 'ok' : 'info'));
+        if (!isOpen) LabJobs.toast(end.text, end.tone === 'err' ? 'err' : (end.tone === 'ok' ? 'ok' : 'info'));
     }
 
-    async function cancelJob() {
-        const mine = job;
-        if (!mine || mine.cancelling) return;
-        mine.cancelling = true;
-        renderJob();
-        try {
-            await api('/jobs/' + encodeURIComponent(mine.id) + '/cancel', 'POST');
-        } catch (e) {
-            mine.cancelling = false;
-            renderJob();
-            showOutcome('err', e.message);
-        }
+    function cancelJob() {
+        if (!job) return;
+        job.cancel().catch(e => showOutcome('err', e.message));
     }
 
     // ---- actions ----
@@ -416,7 +393,7 @@ const LabData = (function () {
         sending = true;
         renderControls();
         try {
-            const started = await api('/jobs', 'POST', { kind: kind, params: params });
+            const started = await LabJobs.start(kind, params);
             if (used) used();
             sending = false;
             follow({ job_id: started.job_id, kind: kind, state: 'queued' });
@@ -493,5 +470,5 @@ const LabData = (function () {
 
     document.addEventListener('DOMContentLoaded', init);
 
-    return { open: open, close: close, refreshChips: loadData, onShow: sync };
+    return { open: open, close: close, refreshChips: loadData, onData: onData, onShow: sync };
 })();

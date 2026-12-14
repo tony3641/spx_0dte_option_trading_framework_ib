@@ -31,14 +31,17 @@ def _free_port() -> int:
 
 @contextmanager
 def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = None, *,
-                    history_dir: str | None = None, module: str = "spx_trade_desk.server"):
+                    history_dir: str | None = None, module: str = "spx_trade_desk.server",
+                    extra_env: dict | None = None):
     """``seed_strategies`` ({name: strategy dict}) is written to the child's strategies file before
     boot. Strategy saves and Lab drafts go to a temp dir, never to the repo's config/.
 
     ``history_dir`` is the 1-minute history store the Lab reads and imports into (``HISTORY_DIR``);
     None gives an empty temp dir, so a developer's real store never reaches a test. Saved Lab runs
     (``LAB_RUNS_DIR``) always go to a temp dir. ``module`` is the ``python -m`` entry point, for a
-    launcher that adds test-only pieces before it runs the server (``tests/e2e/lab_test_server.py``)."""
+    launcher that adds test-only pieces before it runs the server (``tests/e2e/lab_test_server.py``).
+    ``extra_env`` is added to the child's environment last (a replay test points ``CHAIN_LIBRARY_DIR``
+    at a folder that does not exist and sets ``SIM_WORKERS=1`` so a run needs no process pool)."""
     port = _free_port()
     cfg_dir = tempfile.mkdtemp(prefix="spx-e2e-config-")
     strategies_path = os.path.join(cfg_dir, "strategies.json")
@@ -62,6 +65,7 @@ def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = Non
     env["HISTORY_DIR"] = str(history)
     env["IB_HOST"] = "127.0.0.1"
     env["IB_PORT"] = str(_free_port())          # nothing listens there: connect fails fast
+    env.update({k: str(v) for k, v in (extra_env or {}).items()})
     # cwd=ROOT so ``-m`` imports this checkout's package (a worktree), not the editable install.
     proc = subprocess.Popen([sys.executable, "-m", module], env=env, cwd=ROOT,
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)

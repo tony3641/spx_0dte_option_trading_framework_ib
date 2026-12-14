@@ -24,7 +24,7 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
   - **Take-profit** (idempotent close loop, per-leg limit prices) and **stop-loss** as a single credit multiplier.
   - One-shot eval loop with re-entry guards, margin checks, and a kill switch.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
-- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the full rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics. The **Data chip** in the Lab header (green with the day count, amber when there are no usable days) opens the **Data & costs** drawer, whose first box holds the 1-minute price history Replay needs: its coverage and excluded days, **Fetch from IB** and **Import CSV**.
+- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the full rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics. The **Data chip** in the Lab header (green with the day count, amber when there are no usable days) opens the **Data & costs** drawer, whose first box holds the 1-minute price history Replay needs: its coverage and excluded days, **Fetch from IB** and **Import CSV**. The **Replay** page re-runs the selected draft on those real days and shows the net, win rate, drawdown, an equity curve with the held-out days shaded, results by year and by VIX1D level, and a row for every day, with a CSV download.
 - **Logging tab** — server-side framework log streamed to the browser.
 - **Light and dark themes** — a terminal-style dense layout with an amber accent and tabular monospace numerals; see Themes below.
 
@@ -104,7 +104,7 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
 - **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls.
-- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report. The Data chip opens the Data & costs drawer: price-history status, Fetch from IB and Import CSV.
+- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report. The Data chip opens the Data & costs drawer: price-history status, Fetch from IB and Import CSV. The Replay page runs the draft through the real days in that history, with the last quarter of them held out.
 - **Log** — real-time framework log.
 
 ## Simulation
@@ -444,8 +444,8 @@ It is read-only: nothing here touches IB orders.
     excluded for their data.
   - Days run in chunks on the simulator's process pool; a parallel run equals the serial
     one.
-- **In the Strategy Lab** (job kind `replay`, `sim/lab_jobs.py`; no Lab page uses it yet): the
-  same replay as a cancellable job, `{strategy, children, from?, to?, price_source,
+- **In the Strategy Lab** (job kind `replay`, `sim/lab_jobs.py`; the Lab's **Replay** page runs it,
+  see below): the same replay as a cancellable job, `{strategy, children, from?, to?, price_source,
   with_children, holdout}`. Besides the whole run it reports the same days split in time:
   the first 75% of the replayed days are the **tuned span** and the last 25% the
   **held-out span** (`sim/holdout.py`), so a rule that only fits the days it was tuned on
@@ -457,6 +457,21 @@ It is read-only: nothing here touches IB orders.
   false` turns the split off, and `with_children: false` ignores the children. The
   engine's warnings and caveats always come with the result. A missing store or an
   unreplayable strategy is a plain refusal that names the fix.
+  - **The Replay page** (`static/js/lab-replay.js`) runs the selected draft over a From/To range
+    that starts as the first and last day in the store. **Run** and **Cancel** control the job; a
+    reload in the middle of a run picks it up again. "With children" (shown when the draft has
+    children) replays the family; with it off the run sends no children, so its saved hash covers
+    exactly what was replayed. "Use all days for ranking" under Run settings turns the hold-out
+    off. The result shows a banner above the numbers with the engine's warnings and caveats (and
+    the hold-out guard's own caveat while a hold-out is active): it has no close control and
+    cannot be hidden. Below it come the price-source mix (days and bars priced by the model or
+    taken from recorded chains), a notice when there were too few days to hold any out, tiles
+    (net, win rate, max drawdown, stops, worst day, CVaR 5%, days traded), the tuned and
+    held-out spans side by side, the equity curve with the held-out span shaded, results by
+    year and by VIX1D level, and the day table: one row for every session, skipped days with
+    their reason, each with its price source. **Download CSV** saves that table (one row per day,
+    plus the span) from the browser; nothing is stored on the server. Editing the draft after a
+    run marks the numbers as from the earlier version, like the Monte Carlo page.
 - **Realism fields** (shared with the Monte Carlo, in the run config):
   - `commission_per_contract`: dollars per contract per leg, each way; `null` (default) =
     the calibrated open and close medians. Expiry pays none.

@@ -4,9 +4,11 @@ still running when the page is reloaded.
 
 Hermetic server (tests/e2e/hermetic_server.py): the history store is a temp dir these tests empty and
 fill, saved Lab runs go to another, and IB is down. The server is started through
-tests/e2e/lab_test_server.py, which adds the test-only job kind ``e2e_hold`` (a job that waits for
-Cancel) so a reload can be tested under a running job. All data is invented: flat made-up prices on
-2099 weekdays, far past the exchange calendar."""
+tests/e2e/lab_test_server.py, which adds test-only jobs that wait for Cancel: ``history_import`` with
+``"e2e_hold": true`` (a history job, which the drawer follows) and the kinds ``e2e_hold`` and
+``replay`` with that param (jobs that are not history jobs, which the drawer must leave alone), so a
+reload can be tested under a running job. All data is invented: flat made-up prices on 2099 weekdays,
+far past the exchange calendar."""
 import asyncio
 import json
 import time
@@ -23,6 +25,7 @@ from tests.e2e.hermetic_server import hermetic_server            # noqa: E402
 from tests.e2e.render_bench import _proactor_policy              # noqa: E402
 
 DAY1, DAY2, DAY3 = date(2099, 1, 5), date(2099, 1, 6), date(2099, 1, 7)
+HELD_IMPORT = {"kind": "history_import", "params": {"e2e_hold": True}}    # a history job that waits for Cancel
 FRAMES = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
 
 
@@ -424,13 +427,13 @@ def _wait_idle(env, seconds=10):
 def test_active_job_recovered_after_reload(env, tmp_path):
     _reset_store(env.history, DAY1)
     staged = _csv(tmp_path / "acme_waiting.csv", DAY1, 4100.0)
-    job_id = _api(env.url, "/api/lab/jobs", "POST", {"kind": "e2e_hold", "params": {}})["job_id"]
+    job_id = _api(env.url, "/api/lab/jobs", "POST", HELD_IMPORT)["job_id"]
     browser, page, errors = _open(env, tab="lab")
     try:
         # The Lab opens on the running job: the drawer shows its progress with Cancel.
         _drawer_open(page)
         page.wait_for_selector("#labJob", state="visible")
-        assert "e2e hold" in page.inner_text("#labJobTitle")
+        assert "Importing price files" in page.inner_text("#labJobTitle")
         page.wait_for_function(
             "() => /Holding for the test/.test(document.getElementById('labJobMsg').innerText)")
         assert page.get_attribute("#labJobBar", "aria-valuenow") == "40"
@@ -456,7 +459,7 @@ def test_active_job_recovered_after_reload(env, tmp_path):
 
 def test_job_found_when_the_lab_is_opened_later_and_a_toast_when_it_ends(env):
     _reset_store(env.history, DAY1)
-    job_id = _api(env.url, "/api/lab/jobs", "POST", {"kind": "e2e_hold", "params": {}})["job_id"]
+    job_id = _api(env.url, "/api/lab/jobs", "POST", HELD_IMPORT)["job_id"]
     browser, page, errors = _open(env)                    # the dashboard: the Lab has not been shown yet
     try:
         assert not page.is_visible("#labDataDrawer")
@@ -473,6 +476,90 @@ def test_job_found_when_the_lab_is_opened_later_and_a_toast_when_it_ends(env):
     finally:
         _api(env.url, f"/api/lab/jobs/{job_id}/cancel", "POST")
         _wait_idle(env)
+        browser.close()
+
+
+@pytest.mark.parametrize("kind", ["e2e_hold", "replay"])
+def test_a_job_that_is_not_a_history_job_leaves_the_drawer_alone(env, kind, tmp_path):
+    """The drawer follows history jobs only. Another Lab job (a replay, say) never opens it, never shows
+    a Cancel in it, never ends with a toast from it; Fetch and Import just wait, and say why."""
+    _reset_store(env.history, DAY1)
+    staged = _csv(tmp_path / "acme_staged.csv", DAY1, 4100.0)
+    job_id = _api(env.url, "/api/lab/jobs", "POST", {"kind": kind, "params": {"e2e_hold": True}})["job_id"]
+
+    def ib_up(route):
+        response = route.fetch()
+        body = response.json()
+        body["ib_connected"] = True
+        route.fulfill(json=body)
+
+    browser, page, errors = _open(env)
+    try:
+        page.route("**/api/lab/data", ib_up)
+        _go_lab(page)
+        assert not page.is_visible("#labDataDrawer")            # a running job used to open it, whatever its kind
+        page.click("#labChipData")
+        _drawer_open(page)
+        page.wait_for_function("() => document.getElementById('labBusyWhy').innerText.trim() !== ''")
+        assert not page.is_visible("#labJob")                    # no progress block, so no Cancel for it either
+        assert page.is_visible("#labBusyWhy") and "running" in page.inner_text("#labBusyWhy")
+        assert page.is_disabled("#labFetch") and "Another job is running" in page.inner_text("#labFetchWhy")
+        page.set_input_files("#labFile", str(staged))
+        assert page.is_disabled("#labImport")                    # one heavy job at a time
+        page.click("#labDataClose")
+        _drawer_closed(page)
+        _api(env.url, f"/api/lab/jobs/{job_id}/cancel", "POST")
+        _wait_idle(env)
+        page.click("#labChipData")                               # opened again: the page has noticed it ended
+        _drawer_open(page)
+        page.wait_for_function("() => document.getElementById('labBusyWhy').innerText.trim() === ''")
+        page.wait_for_function("() => !document.getElementById('labImport').disabled")
+        assert not page.is_disabled("#labFetch")
+        toast = page.evaluate("() => document.getElementById('orderToast').textContent")
+        assert "Cancelled" not in toast and "finished" not in toast   # the drawer does not report other jobs' ends
+        assert not errors
+    finally:
+        _api(env.url, f"/api/lab/jobs/{job_id}/cancel", "POST")
+        _wait_idle(env)
+        browser.close()
+
+
+def test_a_running_replay_is_not_cancelled_from_the_drawer(env):
+    _reset_store(env.history, DAY1)
+    job_id = _api(env.url, "/api/lab/jobs", "POST", {"kind": "replay", "params": {"e2e_hold": True}})["job_id"]
+    browser, page, errors = _open(env)
+    try:
+        _go_lab(page)
+        page.click("#labChipData")
+        _drawer_open(page)
+        assert page.locator("#labJobCancel").is_visible() is False
+        assert _api(env.url, "/api/lab/jobs/active")["job_id"] == job_id     # and it is still running
+        assert not errors
+    finally:
+        _api(env.url, f"/api/lab/jobs/{job_id}/cancel", "POST")
+        _wait_idle(env)
+        browser.close()
+
+
+def test_refresh_chips_resolves_with_the_status_and_tells_listeners(env):
+    _reset_store(env.history, DAY1, DAY2)
+    browser, page, errors = _open(env)
+    try:
+        _go_lab(page)
+        _wait_chip(page, "Data: 2 days")
+        data = page.evaluate("() => LabData.refreshChips()")
+        assert data["history"]["usable"] == 2 and data["history"]["first"] == "2099-01-05"
+        assert data["history"]["last"] == "2099-01-06" and data["ib_connected"] is False
+        # A page that wants first and last reads them from the same answer instead of asking again: a
+        # listener hears the answer on subscribing and again after every read.
+        heard = page.evaluate("""async () => { const seen = [];
+            LabData.onData(d => seen.push(d && d.history.usable));
+            await LabData.refreshChips(); return seen; }""")
+        assert heard == [2, 2]
+        _store_day(env.history, DAY3)
+        assert page.evaluate("() => LabData.refreshChips().then(d => d.history.usable)") == 3
+        assert not errors
+    finally:
         browser.close()
 
 
