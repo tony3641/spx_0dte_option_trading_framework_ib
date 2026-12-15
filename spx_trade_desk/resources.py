@@ -23,7 +23,8 @@ EXPERIMENTS_DIR = DOCS_DIR / "experiments"
 
 REPORTS_DIR = REPO_ROOT / "reports"
 REPORT_DATA_DIR = REPORTS_DIR / "data"
-REPORT_OUTPUT_DIR = REPORTS_DIR / "output"
+# Env override lets the hermetic e2e server keep validation reports out of the real reports/output/.
+REPORT_OUTPUT_DIR = Path(os.getenv("REPORT_OUTPUT_DIR", REPORTS_DIR / "output"))
 
 # Strategy Lab run files (gitignored with the rest of reports/output/). Resolved at call
 # time by sim/lab_jobs.py so tests and the hermetic e2e server can redirect it.

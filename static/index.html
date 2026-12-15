@@ -502,8 +502,8 @@
           <span class="lab-spacer"></span>
           <button type="button" class="lab-chip chip" id="labChipData" aria-haspopup="dialog" aria-expanded="false">Data: ...</button>
           <span class="help tip-end" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">How many days of 1-minute SPX and VIX1D price history Replay can use: green with the day count when there are days to replay, amber when there are none. Click it to open the Data &amp; costs panel, where you fetch history from IB or import CSV files.</span></span>
-          <span class="lab-chip" id="labChipCosts">Costs: n/a</span>
-          <span class="help tip-end" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Placeholder: this chip will show whether fill-cost calibration is in use for replays. It is not wired up yet.</span></span>
+          <button type="button" class="lab-chip chip" id="labChipCosts" aria-haspopup="dialog" aria-expanded="false">Costs: ...</button>
+          <span class="help tip-end" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Whether a fill-cost calibration is stored for replays: green when calibrated (commission and stop slippage fitted from your IBKR statements), amber when not calibrated. Click it to open the Data &amp; costs panel, where you fit the costs and can remove a calibration.</span></span>
           <button id="labRulesToggle" aria-expanded="false">Rules</button>
           <span class="help" tabindex="0" aria-label="Rules drawer explanation">?<span class="tooltip" role="tooltip">On narrow windows the rules column is hidden; this button opens it as a drawer.</span></span>
         </div>
@@ -941,8 +941,8 @@
         </div>
       </div>
 
-      <!-- Data & costs drawer (static/js/lab-data.js): three boxes stacked top to bottom. Box 1 (price
-           history) is built; boxes 2 and 3 are reserved containers, hidden and empty on purpose. -->
+      <!-- Data & costs drawer (static/js/lab-data.js): three boxes stacked top to bottom (price history,
+           your costs, check prices), then one line of chain-recording status. -->
       <div class="lab-drawer-scrim hidden" id="labDataScrim"></div>
       <aside class="lab-drawer hidden" id="labDataDrawer" role="dialog" aria-modal="true" aria-labelledby="labDataTitle" tabindex="-1">
         <div class="lab-drawer-head">
@@ -1020,10 +1020,116 @@
               <span class="help" tabindex="0" aria-label="Import explanation">?<span class="tooltip" role="tooltip">Upload the chosen files and merge them into the history store, using the series and time meaning selected above. Rows outside regular trading hours, on days the exchange was closed, not on a whole minute or with bad prices are dropped. The result shows how many bars were added, how many were duplicates and how many were dropped.</span></span>
             </div>
           </section>
-          <!-- Box 2: reserved for the costs box. Empty and hidden until it is built. -->
-          <section class="lab-box" id="labBox2" data-box="2" hidden></section>
-          <!-- Box 3: reserved for the price check box. Empty and hidden until it is built. -->
-          <section class="lab-box" id="labBox3" data-box="3" hidden></section>
+          <section class="lab-box" id="labBox2" data-box="2" aria-labelledby="labBox2Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">2</span>
+              <h3 id="labBox2Title">Your costs (optional)</h3>
+              <span class="help" tabindex="0" aria-label="Your costs explanation">?<span class="tooltip" role="tooltip">Optional fill costs for replays: commission per contract and the extra cost a stop pays, fitted from your own trades in IBKR Activity Statement CSV files. Without a calibration replays still run, using no commission and the draft's own stop settings. Fitting uses the heavy-job slot, so other Lab jobs wait until it ends.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labCostsPill">...</span>
+            </div>
+            <p class="lab-status" id="labCostsIntro">Drop your IBKR Activity Statement CSV files to fit commission and stop slippage from your fills. The statements are not kept: the server deletes them when the fit ends and keeps only the fitted numbers (fill_calibration.json).</p>
+            <div class="lab-costs-summary" id="labCostsSummary" hidden>
+              <div class="lab-costs-row"><span class="lab-costs-k">Commission per contract, open</span><span class="lab-costs-v" id="labCostsCommOpen">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Commission per contract, close</span><span class="lab-costs-v" id="labCostsCommClose">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Stop slippage</span><span class="lab-costs-v" id="labCostsSlip">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Months used to fit</span><span class="lab-costs-v" id="labCostsMonthsFit">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Months held out</span><span class="lab-costs-v" id="labCostsMonthsHeld">—</span></div>
+            </div>
+            <div class="lab-row">
+              <div class="lab-drop" id="labCostsDrop" tabindex="0" role="button" aria-describedby="labCostsStaged">Drop IBKR Activity Statement CSV files here, or click to choose them</div>
+              <input type="file" id="labCostsFile" accept=".csv,text/csv" multiple hidden>
+              <span class="help" tabindex="0" aria-label="Statement files explanation">?<span class="tooltip" role="tooltip">One or more IBKR Activity Statement CSV files with your SPXW option trades. They go to this dashboard's own server only, are used to fit the costs and are deleted when the job ends; nothing from them is kept. Choosing files again replaces the earlier choice.</span></span>
+            </div>
+            <div class="lab-staged" id="labCostsStaged" aria-live="polite">No statement files chosen yet.</div>
+            <div class="lab-row">
+              <label class="lab-field"><input type="checkbox" id="labCostsAllMonths"> Use all months</label>
+              <span class="help" tabindex="0" aria-label="Use all months explanation">?<span class="tooltip" role="tooltip">Off (default): the fit uses the even calendar months and holds the odd months out for the price check. On: every month in the statements is used for the fit, so no months are held out (holdout none).</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labCostsFit" class="lab-primary" disabled>Fit from statements</button>
+              <span class="help" tabindex="0" aria-label="Fit costs explanation">?<span class="tooltip" role="tooltip">Fit commission per contract and stop slippage in ticks from the chosen statement files, then store only the fitted calibration. The statements are deleted when the job ends. The job runs in the background and can be cancelled; the Lab runs one heavy job at a time.</span></span>
+              <button type="button" id="labCostsRemove" disabled>Remove calibration</button>
+              <span class="help" tabindex="0" aria-label="Remove calibration explanation">?<span class="tooltip" role="tooltip">Delete the stored fill calibration. Replays and the price check go back to no commission and the draft's own stop settings; the calibration can be fitted again at any time by uploading statements.</span></span>
+            </div>
+            <div class="lab-why" id="labCostsWhy" role="status"></div>
+            <div class="lab-job" id="labCostsJob" hidden>
+              <div class="lab-job-line"><span id="labCostsJobTitle"></span><span id="labCostsJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labCostsJobBar" role="progressbar" aria-label="Fit progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labCostsJobFill"></div></div>
+              <div class="lab-job-msg" id="labCostsJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labCostsJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel fit explanation">?<span class="tooltip" role="tooltip">Stop the running fit. The uploaded statements are deleted and no calibration is kept from this run. A calibration already stored before the fit stays as it was.</span></span>
+              </div>
+              <div class="lab-faint" id="labCostsJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labCostsOutcome" role="status" data-tone="" hidden></div>
+          </section>
+          <section class="lab-box" id="labBox3" data-box="3" aria-labelledby="labBox3Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">3</span>
+              <h3 id="labBox3Title">Check prices</h3>
+              <span class="help" tabindex="0" aria-label="Check prices explanation">?<span class="tooltip" role="tooltip">Check replay's modeled option prices against your real fills: entry credit error by time and VIX1D bucket, stop error with the calibrated slippage, and stop incidence. It needs usable price history in box 1 and a fitted calibration in box 2, and asks for the statements again because they were not kept.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labCheckPill">...</span>
+            </div>
+            <p class="lab-status" id="labCheckIntro">Run the price check against your real fills. The statements were deleted after the fit, so they are not kept: drop them again here and they are deleted again when the check ends. Only the full HTML validation report is kept.</p>
+            <div class="lab-why" id="labCheckWhy" role="status"></div>
+            <div class="lab-row">
+              <div class="lab-drop" id="labCheckDrop" tabindex="0" role="button" aria-describedby="labCheckStaged" aria-disabled="true">Drop IBKR Activity Statement CSV files here, or click to choose them</div>
+              <input type="file" id="labCheckFile" accept=".csv,text/csv" multiple hidden disabled>
+              <span class="help" tabindex="0" aria-label="Check statement files explanation">?<span class="tooltip" role="tooltip">One or more IBKR Activity Statement CSV files with your SPXW option trades, the same kind used for the fit. They go to this dashboard's own server only, are used for this check and are deleted when the job ends; nothing from them is kept.</span></span>
+            </div>
+            <div class="lab-staged" id="labCheckStaged" aria-live="polite">No statement files chosen yet.</div>
+            <div class="lab-row">
+              <button type="button" id="labCheckRun" class="lab-primary" disabled>Run check</button>
+              <span class="help" tabindex="0" aria-label="Run check explanation">?<span class="tooltip" role="tooltip">Upload the chosen statement files, compare replay's modeled prices with those real fills using the stored calibration, and write the full HTML report. The statements are deleted when the job ends. The job runs in the background and can be cancelled; the Lab runs one heavy job at a time.</span></span>
+            </div>
+            <div class="lab-job" id="labCheckJob" hidden>
+              <div class="lab-job-line"><span id="labCheckJobTitle"></span><span id="labCheckJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labCheckJobBar" role="progressbar" aria-label="Check progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labCheckJobFill"></div></div>
+              <div class="lab-job-msg" id="labCheckJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labCheckJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel check explanation">?<span class="tooltip" role="tooltip">Stop the running price check. The uploaded statements are deleted and no report is written for this run. A report from an earlier check stays as it was.</span></span>
+              </div>
+              <div class="lab-faint" id="labCheckJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labCheckOutcome" role="status" data-tone="" hidden></div>
+            <div class="lab-check-result" id="labCheckResult" hidden>
+              <div class="lab-pills" id="labCheckPills">
+                <div class="lab-pill" id="labCheckTries">
+                  <span class="lab-pill-k">Tries priced</span>
+                  <span class="lab-pill-v" id="labCheckTriesV">—</span>
+                  <span class="lab-pill-s" id="labCheckTriesS"></span>
+                </div>
+                <div class="lab-pill" id="labCheckCredit">
+                  <span class="lab-pill-k">Credit buckets passing (held out)</span>
+                  <span class="lab-pill-v" id="labCheckCreditV">—</span>
+                  <span class="lab-pill-s">median error within 25% before 15:00, 40% after</span>
+                </div>
+                <div class="lab-pill" id="labCheckStop">
+                  <span class="lab-pill-k">Stop error (held out)</span>
+                  <span class="lab-pill-v" id="labCheckStopV">—</span>
+                  <span class="lab-pill-s" id="labCheckStopS"></span>
+                </div>
+                <div class="lab-pill" id="labCheckSlip">
+                  <span class="lab-pill-k">Calibrated slippage</span>
+                  <span class="lab-pill-v" id="labCheckSlipV">—</span>
+                  <span class="lab-pill-s" id="labCheckSlipS"></span>
+                </div>
+              </div>
+              <div class="lab-row">
+                <a id="labCheckReportLink" href="#" target="_blank" rel="noopener">Open full validation report</a>
+                <span class="help" tabindex="0" aria-label="Validation report explanation">?<span class="tooltip" role="tooltip">Open the full standalone validation report in a new tab: the detailed tables, error distributions and stop-incidence counts behind these pills. It is saved under the dashboard's reports/output folder and rebuilt on every check.</span></span>
+              </div>
+            </div>
+          </section>
+          <div class="lab-row lab-rec" id="labRecording">
+            <span class="lab-rec-text" id="labRecordingText" role="status">Checking recording status...</span>
+            <button type="button" id="labRecordingLink">Data recording settings</button>
+            <span class="help" tabindex="0" aria-label="Recording settings explanation">?<span class="tooltip" role="tooltip">Open the gear menu on its Data recording section, where chain recording can be turned on or off and its connection chosen. Recording only reads market data; it never places an order.</span></span>
+          </div>
         </div>
       </aside>
     </div>
@@ -1094,7 +1200,7 @@
                 </div>
             </div>
 
-            <div class="settings-section">
+            <div class="settings-section" id="settingsRecording" tabindex="-1">
                 <div class="settings-section-title">Data recording
                     <span class="help" tabindex="0" aria-label="Data recording help">?
                         <span class="tooltip" role="tooltip">Records the SPXW 0DTE option chain to the local chain library on every NYSE session (09:31 to the close), for replay and the simulator's pricing model. After the close the recorder refreshes the price history (also refilling sessions an earlier refresh missed, up to 20 sessions back) and rebuilds the pricing library. The recorder only reads market data; it never places orders.<br><br>Same as dashboard: the dashboard's own TWS / Gateway login records while the dashboard runs. In this mode the after-close refresh and rebuild run only if the scheduled standalone capture runs (Schedule below); the dashboard does not run them itself.<br><br>Separate login: a second, data-only connection (its own host, port and client ID) records instead. It exists because IB blocks a paper login's market data while the live account is logged in elsewhere (error 10197): point it at a login that does get data, for example the TWS you trade from. Use a client ID nothing else uses: on the dashboard's own host and port, the dashboard's client ID (IB_CLIENT_ID) and the standalone capture's (CAPTURE_CLIENT_ID) are refused. Pointed at the dashboard's own host and port, the separate login shares that login's market-data lines with the dashboard's chain; prefer Same as dashboard there.<br><br>Apply saves to .env and restarts the recorder.<br><br>Status: Dark means recording is on during the session and nothing has been recorded for more than 5 minutes. Check the Log tab and the data connection.<br><br>Schedule: a Windows scheduled task runs the standalone capture on weekdays at 09:20 ET, so days the dashboard is closed are recorded too. It stays idle while the dashboard is recording. If Windows refuses to create it, the command to run by hand in cmd.exe is shown here.</span>

@@ -481,8 +481,9 @@ def test_job_found_when_the_lab_is_opened_later_and_a_toast_when_it_ends(env):
 
 @pytest.mark.parametrize("kind", ["e2e_hold", "replay"])
 def test_a_job_that_is_not_a_history_job_leaves_the_drawer_alone(env, kind, tmp_path):
-    """The drawer follows history jobs only. Another Lab job (a replay, say) never opens it, never shows
-    a Cancel in it, never ends with a toast from it; Fetch and Import just wait, and say why."""
+    """The drawer follows only the kinds it owns (history, costs fit, price check). Another Lab job
+    (a replay or e2e_hold, say) never opens it, never shows a Cancel in it, never ends with a toast
+    from it; Fetch and Import just wait, and say why."""
     _reset_store(env.history, DAY1)
     staged = _csv(tmp_path / "acme_staged.csv", DAY1, 4100.0)
     job_id = _api(env.url, "/api/lab/jobs", "POST", {"kind": kind, "params": {"e2e_hold": True}})["job_id"]
@@ -565,19 +566,22 @@ def test_refresh_chips_resolves_with_the_status_and_tells_listeners(env):
 
 # ---- the drawer itself -----------------------------------------------------------------------
 
-def test_boxes_two_and_three_are_reserved_and_empty(env):
+def test_boxes_two_and_three_are_built_in_order(env):
     _reset_store(env.history, DAY1)
     browser, page, errors = _open(env)
     try:
         _go_lab(page)
         page.click("#labChipData")
         _drawer_open(page)
-        for box in ("labBox2", "labBox3"):
+        for box in ("labBox1", "labBox2", "labBox3"):
             assert page.locator(f"#{box}").count() == 1
-            assert page.inner_text(f"#{box}").strip() == ""       # no placeholder text
-            assert not page.is_visible(f"#{box}")
+            assert page.is_visible(f"#{box}")
         order = page.evaluate("() => [...document.querySelectorAll('#labDataDrawer [data-box]')].map(b => b.dataset.box)")
         assert order == ["1", "2", "3"]
+        assert "Your costs" in page.inner_text("#labBox2")
+        assert "Check prices" in page.inner_text("#labBox3")
+        # The Costs chip is a button that opens the same drawer as the Data chip.
+        assert page.get_attribute("#labChipCosts", "aria-haspopup") == "dialog"
         assert not errors
     finally:
         browser.close()

@@ -38,8 +38,9 @@ def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = Non
 
     ``history_dir`` is the 1-minute history store the Lab reads and imports into (``HISTORY_DIR``);
     None gives an empty temp dir, so a developer's real store never reaches a test. Saved Lab runs
-    (``LAB_RUNS_DIR``) always go to a temp dir. ``module`` is the ``python -m`` entry point, for a
-    launcher that adds test-only pieces before it runs the server (``tests/e2e/lab_test_server.py``).
+    (``LAB_RUNS_DIR``) and validation reports (``REPORT_OUTPUT_DIR``) always go to temp dirs.
+    ``module`` is the ``python -m`` entry point, for a launcher that adds test-only pieces before
+    it runs the server (``tests/e2e/lab_test_server.py``).
     ``extra_env`` is added to the child's environment last (a replay test points ``CHAIN_LIBRARY_DIR``
     at a folder that does not exist and sets ``SIM_WORKERS=1`` so a run needs no process pool)."""
     port = _free_port()
@@ -60,6 +61,7 @@ def hermetic_server(deadline_s: float = 60.0, seed_strategies: dict | None = Non
     env["STRATEGIES_PATH"] = strategies_path
     env["LAB_DRAFTS_PATH"] = os.path.join(cfg_dir, "lab_drafts.json")
     env["LAB_RUNS_DIR"] = os.path.join(cfg_dir, "lab_runs")
+    env["REPORT_OUTPUT_DIR"] = os.path.join(cfg_dir, "reports")
     history = history_dir if history_dir is not None else os.path.join(cfg_dir, "history")
     os.makedirs(history, exist_ok=True)
     env["HISTORY_DIR"] = str(history)

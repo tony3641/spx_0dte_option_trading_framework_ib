@@ -136,7 +136,29 @@
   background: var(--bg-panel); border: 1px dashed var(--border-strong); border-radius: var(--r-md); }
 .lab-drop:hover, .lab-drop.over { color: var(--text-strong); background: var(--accent-bg); border-color: var(--accent); }
 .lab-drop:focus-visible { outline: 2px solid var(--border-strong); outline-offset: 2px; }
+.lab-drop.off { opacity: 0.4; cursor: default; }
+.lab-drop.off:hover { color: var(--text-muted); background: var(--bg-panel); border-color: var(--border-strong); }
 .lab-staged { color: var(--text-muted); line-height: 1.4; overflow-wrap: anywhere; }
+
+.lab-costs-summary { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; background: var(--bg-panel);
+  border: 1px solid var(--border); border-radius: var(--r-md); }
+.lab-costs-row { display: flex; justify-content: space-between; gap: 8px; line-height: 1.4; }
+.lab-costs-k { color: var(--text-muted); }
+.lab-costs-v { color: var(--text-strong); font-family: var(--font-num); text-align: right; }
+
+.lab-check-result { display: flex; flex-direction: column; gap: 8px; }
+.lab-pills { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.lab-pill { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; background: var(--bg-panel);
+  border: 1px solid var(--border); border-radius: var(--r-md); }
+.lab-pill-k { color: var(--text-muted); font-size: 11px; line-height: 1.3; }
+.lab-pill-v { color: var(--text-strong); font-family: var(--font-num); font-size: 16px; font-weight: 600; }
+.lab-pill-s { color: var(--text-faint); font-size: 11px; line-height: 1.3; }
+.lab-pill-s.pass { color: var(--up); }
+.lab-pill-s.fail { color: var(--down); }
+.lab-drawer a { color: var(--accent); }
+
+.lab-rec { color: var(--text-muted); line-height: 1.4; }
+.lab-rec-text { flex: 1; min-width: 0; }
 
 /* "?" chips in the drawer. The tooltip is anchored to its row (.lab-row, the head, a box head), not to the chip:
    it opens below the row at the row's width, so the scrolling drawer never clips it sideways. */
@@ -319,10 +341,12 @@
 .lab-tn-best { color: var(--accent-fg); background: var(--accent); border: 1px solid var(--accent); }
 .lab-tn-apply { padding: 2px 8px; font-size: 11px; }
 
-/* "?" chips on the Tune page. */
-.lab-tn .help { position: relative; flex: none; display: inline-block; width: 18px; height: 18px; line-height: 18px;
+/* "?" chips on the Tune page. Form-row and block-head chips anchor their tooltip to the row or head
+   (.lab-tn-row / .lab-tn-head, both position: relative); only a table chip is its own anchor. */
+.lab-tn .help { flex: none; display: inline-block; width: 18px; height: 18px; line-height: 18px;
   text-align: center; font-size: 12px; font-weight: 400; cursor: default; pointer-events: auto;
   background: var(--bg-raised); color: var(--text-muted); border-radius: 50%; margin-left: 4px; vertical-align: middle; }
+.lab-tn-table .help { position: relative; }
 .lab-tn .help:focus { outline: 2px solid var(--border-strong); }
 .lab-tn .help .tooltip { display: none; position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 20;
   padding: 8px 10px; text-align: left; line-height: 1.3; font-weight: 400; white-space: normal;

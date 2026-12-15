@@ -354,6 +354,23 @@ def test_try_values_runs_variants_and_pins_baseline(env):
         assert abs(tip["tr"]["right"] - tip["hr"]["right"]) <= 2
         assert 0 <= tip["tr"]["top"] - tip["hr"]["bottom"] <= 8
 
+        # A form-row "?" tooltip still anchors to its row and spans the row's width.
+        row_tip = page.evaluate("""() => {
+            const chip = document.querySelector('#labTnReplayRange .lab-tn-row .help');
+            if (!chip) return null;
+            chip.focus();
+            const row = chip.closest('.lab-tn-row');
+            const el = chip.querySelector('.tooltip');
+            const rr = row.getBoundingClientRect();
+            const tr = el.getBoundingClientRect();
+            return {display: getComputedStyle(el).display,
+                    rr: {left: rr.left, right: rr.right},
+                    tr: {left: tr.left, right: tr.right, top: tr.top}}; }""")
+        assert row_tip and row_tip["display"] != "none"
+        assert abs(row_tip["tr"]["left"] - row_tip["rr"]["left"]) <= 2
+        assert abs(row_tip["tr"]["right"] - row_tip["rr"]["right"]) <= 2
+        assert row_tip["tr"]["right"] - row_tip["tr"]["left"] > 100
+
         # The banner script has no hide path: one assignment to hidden, no listener on the banner.
         with urllib.request.urlopen(env.url + "/static/js/lab-tune.js", timeout=10) as r:
             source = r.read().decode("utf-8")
