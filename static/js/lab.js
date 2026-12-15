@@ -425,7 +425,11 @@ const StrategyLab = (function () {
         if (clashes.length) {
             html += `<div class="lab-error">A live strategy named "${esc(clashes[0])}" already exists.</div>` +
                 '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteOverwrite" value="overwrite"> Overwrite the live strategy (only allowed while it is disarmed)</label>' +
-                `<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteRename" value="rename" checked> Rename the promoted draft <input type="text" id="labPromoteName" value="${esc(r.name + '-live')}"></label>`;
+                '<span class="help" tabindex="0" aria-label="Overwrite explanation">?<span class="tooltip" role="tooltip">Replace the live strategy\'s rules with this draft\'s rules. It is only allowed while the live strategy is disarmed, and the promoted strategy always arrives disarmed with auto-execute off.</span></span>' +
+                '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteRename" value="rename" checked> Rename the promoted draft</label>' +
+                '<span class="help" tabindex="0" aria-label="Rename explanation">?<span class="tooltip" role="tooltip">Promote this draft under a new live name instead of overwriting the live strategy that already has its name.</span></span>' +
+                `<label class="lab-choice">New name <input type="text" id="labPromoteName" value="${esc(r.name + '-live')}"></label>` +
+                '<span class="help" tabindex="0" aria-label="New name explanation">?<span class="tooltip" role="tooltip">The name the promoted strategy gets in the live Strategies list. It must not match another live strategy.</span></span>';
         }
         let check;
         try {
@@ -616,11 +620,21 @@ const StrategyLab = (function () {
     }
 
     // ---- pages (segmented control) ----
+    // One-line purpose of each page, shown in the "?" chip beside its tab.
+    const PAGE_HELP = {
+        mc: 'Monte Carlo stress-tests the selected draft on simulated paths: percentiles, win rate, drawdown, ruin and sweeps.',
+        replay: 'Replay runs the selected draft on the real days in your price history and splits them into a tuned and a held-out span.',
+        tune: 'Tune tries a few values for the rules you picked with Try... on Replay days or Monte Carlo and compares the held-out columns.',
+    };
+
     function renderSeg() {
         const seg = $('labSeg');
         seg.style.display = pages.length ? '' : 'none';
-        seg.innerHTML = pages.map(p =>
-            `<button role="tab" data-page="${esc(p.id)}" class="${p.id === activePage ? 'active' : ''}">${esc(p.label)}</button>`).join('');
+        seg.innerHTML = pages.map(p => {
+            const tip = PAGE_HELP[p.id] || ('Open the ' + p.label + ' page for the selected draft.');
+            return `<span class="lab-seg-item"><button role="tab" data-page="${esc(p.id)}" class="${p.id === activePage ? 'active' : ''}">${esc(p.label)}</button>` +
+                `<span class="help" tabindex="0" aria-label="${esc(p.label)} page explanation">?<span class="tooltip" role="tooltip">${esc(tip)}</span></span></span>`;
+        }).join('');
         $('labSimPage').style.display = pages.length ? 'none' : '';
         pages.forEach(p => { const c = $('labPages').querySelector(`[data-page-host="${p.id}"]`); if (c) c.style.display = p.id === activePage ? '' : 'none'; });
     }

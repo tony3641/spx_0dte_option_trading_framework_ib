@@ -28,10 +28,20 @@
 .lab-head button.lab-chip:hover { border-color: var(--border-strong); }
 .lab-head button.lab-chip:focus-visible { outline: 2px solid var(--border-strong); outline-offset: 1px; }
 
-.lab-seg { display: flex; gap: 4px; }
+.lab-seg { display: flex; gap: 10px; }
+.lab-seg-item { position: relative; display: inline-flex; align-items: center; gap: 4px; }
 .lab-seg button { background: var(--bg-raised); color: var(--text-muted); border: 1px solid var(--border);
   border-radius: 4px; padding: 5px 14px; font-size: 12px; cursor: pointer; }
 .lab-seg button.active { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); }
+.lab-seg .help { flex: none; display: inline-block; width: 16px; height: 16px; line-height: 16px; text-align: center;
+  font-size: 11px; cursor: default; pointer-events: auto; background: var(--bg-raised); color: var(--text-muted);
+  border-radius: 50%; }
+.lab-seg .help:focus { outline: 2px solid var(--border-strong); }
+.lab-seg .help .tooltip { display: none; position: absolute; top: 24px; left: 0; z-index: 460; width: 260px;
+  padding: 8px 10px; text-align: left; line-height: 1.3; font-weight: 400; white-space: normal;
+  background: var(--bg-overlay); color: var(--text-strong); border: 1px solid var(--border-strong);
+  border-radius: 6px; box-shadow: var(--shadow-float); }
+.lab-seg .help:hover .tooltip, .lab-seg .help:focus .tooltip { display: block; }
 
 .lab-body { display: flex; gap: 8px; flex: 1; min-height: 0; }
 .lab-main { flex: 1; min-width: 0; overflow: auto; }
@@ -39,8 +49,10 @@
 .lab-rules { width: 300px; flex: none; display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
   background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; }
 .lab-rules-head { display: flex; align-items: center; justify-content: space-between; }
-.lab-rules-head h3 { margin: 0; font-size: 14px; }
+.lab-rules-head h3 { margin: 0; margin-right: auto; font-size: 14px; }
 #labRulesClose, #labRulesToggle { display: none; }
+/* Their "?" chips follow the same rule: only shown while the drawer/toggle they explain is shown. */
+#labRulesToggle + .help, #labRulesClose + .help { display: none; }
 .lab-rule-name { font-weight: 600; color: var(--text-strong); }
 .lab-summary .rs-row { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
 .lab-summary .rs-k { color: var(--text-faint); }
@@ -55,6 +67,7 @@
   display: flex; flex-direction: column; }
 .lab-rule-panel-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px;
   border-bottom: 1px solid var(--border); color: var(--text-strong); }
+.lab-rule-panel-head strong { margin-right: auto; }
 .lab-rule-panel .strat-editor-pane { flex: 1; border: 0; border-radius: 0; }
 .lab-errors { color: var(--down); font-size: 12px; padding: 0 12px; }
 .lab-errors:empty { display: none; }
@@ -66,19 +79,34 @@
 .lab-error { color: var(--down); margin-top: 8px; }
 
 /* "?" help chips and tooltips (same pattern as the simulation controls in sim.css). */
-.lab-head .help, .lab-rules .help {
+.lab-head .help, .lab-rules .help, .lab-rule-panel-head .help {
   pointer-events: auto; display: inline-block; margin-left: 4px; vertical-align: middle;
   background: var(--bg-raised); color: var(--text-muted); border-radius: 50%; width: 18px; height: 18px;
   line-height: 18px; text-align: center; font-size: 12px; cursor: default; position: relative;
 }
-.lab-head .help:focus, .lab-rules .help:focus { outline: 2px solid var(--border-strong); }
-.lab-head .help .tooltip, .lab-rules .help .tooltip {
+.lab-head .help:focus, .lab-rules .help:focus, .lab-rule-panel-head .help:focus { outline: 2px solid var(--border-strong); }
+.lab-head .help .tooltip, .lab-rules .help .tooltip, .lab-rule-panel-head .help .tooltip {
   display: none; position: absolute; top: 26px; left: 50%; transform: translateX(-50%);
   background: var(--bg-overlay); color: var(--text-strong); padding: 8px 10px; border-radius: 6px; font-size: 12px;
   width: 280px; z-index: 460; text-align: left; line-height: 1.25; white-space: normal; font-weight: 400;
 }
 .lab-head .help:hover .tooltip, .lab-head .help:focus .tooltip,
-.lab-rules .help:hover .tooltip, .lab-rules .help:focus .tooltip { display: block; }
+.lab-rules .help:hover .tooltip, .lab-rules .help:focus .tooltip,
+.lab-rule-panel-head .help:hover .tooltip, .lab-rule-panel-head .help:focus .tooltip { display: block; }
+/* The rule panel sits against the right edge: open its tooltip leftwards so it stays on screen. */
+.lab-rule-panel-head .help .tooltip { left: auto; right: -8px; transform: none; }
+
+/* "?" chips beside the dialog buttons (promote and delete-confirm dialog footers). */
+#labTab .lab-modal-btn { display: inline-flex; align-items: center; gap: 4px; }
+#labTab .order-modal-footer .help { flex: none; display: inline-block; width: 18px; height: 18px; line-height: 18px;
+  text-align: center; font-size: 12px; cursor: default; pointer-events: auto; background: var(--bg-raised);
+  color: var(--text-muted); border-radius: 50%; position: relative; }
+#labTab .order-modal-footer .help:focus { outline: 2px solid var(--border-strong); }
+#labTab .order-modal-footer .help .tooltip { display: none; position: absolute; bottom: calc(100% + 6px); right: 0;
+  width: 260px; padding: 8px 10px; text-align: left; line-height: 1.3; font-weight: 400; white-space: normal;
+  background: var(--bg-overlay); color: var(--text-strong); border: 1px solid var(--border-strong);
+  border-radius: 6px; box-shadow: var(--shadow-float); z-index: 520; }
+#labTab .order-modal-footer .help:hover .tooltip, #labTab .order-modal-footer .help:focus .tooltip { display: block; }
 
 /* Right-aligned header chips: open their tooltip leftwards so it stays on screen. */
 .lab-head .help.tip-end .tooltip { left: auto; right: -8px; transform: none; }
@@ -110,7 +138,8 @@
 
 /* ---- Data & costs drawer (static/js/lab-data.js) ----
    Slides in from the right over a dimmed Lab. z-index map: rule panel 450, tooltips 460, scrim 470,
-   drawer 480, modal backdrop 500, toast 600. Three boxes stack top to bottom; only box 1 exists so far. */
+   drawer 480, modal backdrop 500, toast 600. Three boxes stack top to bottom: price history,
+   your costs, check prices. */
 .lab-drawer-scrim { position: fixed; inset: 0; z-index: 470; background: var(--scrim); }
 .lab-drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 460px; max-width: 100vw; z-index: 480;
   display: flex; flex-direction: column; background: var(--bg-panel); color: var(--text); font-size: 12px;
@@ -413,13 +442,13 @@
 .lab-promote-warn { background: var(--accent-bg); border-color: var(--accent); color: var(--text-strong); }
 .lab-promote-check strong { display: block; margin-bottom: 2px; }
 .lab-promote-ack { margin-top: 6px; }
-.lab-promote-ack + .help { pointer-events: auto; display: inline-block; margin-left: 6px; width: 18px; height: 18px;
+#labPromoteModal .lab-choice + .help { pointer-events: auto; display: inline-block; margin-left: 6px; width: 18px; height: 18px;
   line-height: 18px; text-align: center; background: var(--bg-raised); color: var(--text-muted); border-radius: 50%;
   font-size: 12px; cursor: default; position: relative; }
-.lab-promote-ack + .help .tooltip { display: none; position: absolute; top: 24px; right: 0; z-index: 520; width: 260px;
+#labPromoteModal .lab-choice + .help .tooltip { display: none; position: absolute; top: 24px; right: 0; z-index: 520; width: 260px;
   padding: 8px 10px; background: var(--bg-overlay); color: var(--text-strong); border: 1px solid var(--border-strong);
   border-radius: 6px; text-align: left; line-height: 1.3; white-space: normal; }
-.lab-promote-ack + .help:hover .tooltip, .lab-promote-ack + .help:focus .tooltip { display: block; }
+#labPromoteModal .lab-choice + .help:hover .tooltip, #labPromoteModal .lab-choice + .help:focus .tooltip { display: block; }
 #labPromoteModal .order-modal-confirm:disabled { opacity: 0.4; cursor: default; }
 
 @media (max-width: 900px) {
@@ -432,4 +461,5 @@
   .lab-rules.open { display: flex; position: fixed; top: 0; right: 0; bottom: 0; width: 320px; max-width: 100vw;
     z-index: 440; border-radius: 0; box-shadow: var(--shadow-float); }
   #labRulesToggle, .lab-rules.open #labRulesClose { display: inline-block; }
+  #labRulesToggle + .help, .lab-rules.open #labRulesClose + .help { display: inline-block; }
 }

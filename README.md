@@ -24,7 +24,7 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
   - **Take-profit** (idempotent close loop, per-leg limit prices) and **stop-loss** as a single credit multiplier.
   - One-shot eval loop with re-entry guards, margin checks, and a kill switch.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
-- **Strategy Lab tab** — work on private strategy drafts (copy a live strategy or start blank), edit their rules with the full rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed). It also hosts the Monte Carlo simulator below. Intraday Monte Carlo stress-testing for 0DTE strategies: GJR-GARCH + Student-t paths with U-shape volatility, option marks from a z-model fitted to recorded 0DTE chains, tick-rule fills, family re-entry, SL/strike sweeps and stress dials (ν, γ, ATM-IV anchor, pricing tier), PnL/CVaR/max-DD/ruin analytics. The **Data chip** in the Lab header (green with the day count, amber when there are no usable days) opens the **Data & costs** drawer, whose first box holds the 1-minute price history Replay needs: its coverage and excluded days, **Fetch from IB** and **Import CSV**. The **Replay** page re-runs the selected draft on those real days and shows the net, win rate, drawdown, an equity curve with the held-out days shaded, results by year and by VIX1D level, and a row for every day, with a CSV download.
+- **Strategy Lab tab** — work on private strategy drafts (start blank, copy a live strategy, or **Edit in Lab** on the Strategies tab), edit their rules with the shared rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed; a promote check warns on a bad held-out run and asks for acknowledgement). Three pages act on the selected draft: **Monte Carlo** (intraday stress test: GJR-GARCH + Student-t paths, z-model pricing from recorded chains, tick-rule fills, sweeps, stress dials, PnL/CVaR/max-DD/ruin), **Replay** (the draft over the real days in the 1-minute price history, 75/25 tuned/held-out split, equity curve, day table and CSV download) and **Tune** (Try values for up to 14 rule knobs, tuned and held-out columns, Apply to draft; at most 60 variants). The header's **Data** and **Costs** chips open the **Data & costs** drawer: price history (Fetch from IB, Import CSV), optional fill-cost calibration from IBKR statements (the statements are never kept) and a price check (pills plus the full validation report). **Recent runs** reloads saved Replay and Tune results.
 - **Logging tab** — server-side framework log streamed to the browser.
 - **Light and dark themes** — a terminal-style dense layout with an amber accent and tabular monospace numerals; see Themes below.
 
@@ -104,28 +104,137 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
 - **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls.
-- **Strategy Lab** — draft picker, rules column and promote (see above), plus the simulation: run intraday MC stress tests, sweep stop-loss multipliers and dynamic strike distances, A/B stress dials, read the report (SPX percentile fan + per-cell charts), force-clear it between runs, and export a full AI-readable JSON report. The Data chip opens the Data & costs drawer: price-history status, Fetch from IB and Import CSV. The Replay page runs the draft through the real days in that history, with the last quarter of them held out.
+- **Strategy Lab** — drafts, rule editor, promote check, Monte Carlo, Replay, Tune, Recent runs and the Data & costs drawer (see "Strategy Lab" below).
 - **Log** — real-time framework log.
 
-## Simulation
+## Strategy Lab
 
-The Strategy Lab's **Monte Carlo** page runs an intraday stress test of the **selected draft**
-(or the draft plus its child drafts, with the "With children" toggle) against synthetic
-GJR-GARCH + Student-t paths. There is no strategy picker on the page: the draft picker at the top
-of the Lab chooses what runs, and the data source, path count, seed and dials sit under
-"Run settings". When you edit the draft after a run, a banner says the numbers are from the earlier
-version; they stay visible until you run again. It only **reads** `Strategy` objects: it never
-places orders or touches live trading state. Heavy Lab jobs run one at a time through a shared
-runner: a second request is refused with a message naming the job already running. Every
-completed run of a Lab job kind is saved to `reports/output/lab/` (local and gitignored; newest
-50 kept; cancelled and failed runs are not), so its inputs and result survive a page reload and
-a server restart.
+The **Strategy Lab** tab (`#labTab`; `static/js/lab.js` with `lab-jobs.js`, `lab-mc.js`,
+`lab-data.js`, `lab-replay.js` and `lab-tune.js`) is the offline workbench for strategy rules. It
+works on **drafts** — private copies of strategy rules kept in `config/lab_drafts.json` (local
+and gitignored) — and nothing in it places an order or touches IB. A draft is never in the live
+Strategies list; the only way out of the Lab is **Promote to live**, which always writes a
+disarmed strategy.
 
-Here's what the report it produces looks like:
+### Workbench, drafts and promote
+
+- **Drafts** — the picker at the top chooses the draft every page works on (a draft triggered by
+  another draft is nested under its parent). **New** starts a blank draft; **Copy from live**
+  copies a live strategy and its children into drafts (always disarmed, never auto-execute; the
+  live strategy is untouched); **Edit in Lab** on the Strategies tab does the same copy and opens
+  it. **Delete** asks for confirmation and removes the draft and the drafts that depend on it.
+  **Edit all rules...** opens the shared rule editor on the draft and saves every valid edit to
+  `/api/lab/drafts` immediately; the rules column shows a read-only summary (below 1100 px it
+  becomes a drawer behind **Rules**).
+- **Promote to live** writes the selected draft (and its children) into the live Strategies list,
+  always with `armed=False` and `auto_execute=False`, so nothing trades until you arm it on the
+  Strategies tab. A live name clash offers **overwrite** (allowed only while the live strategy is
+  disarmed) or **rename**. Before promoting,
+  `GET /api/lab/drafts/{name}/promote-check` checks the newest eligible held-out replay or
+  replay-tune run on the same rules: `ok`, `unchecked` (no eligible held-out run; the button
+  reads **Promote (unchecked)**) or `warn` (the tuned best loses to the baseline on the held-out
+  span, or the held-out net is ≤ 0). A warning shows the numbers and keeps the confirm button off
+  until the acknowledgement box is ticked; the server enforces the same check on
+  `POST /api/lab/drafts/{name}/promote` (409 without `acknowledged: true`).
+- **Pages** — the segmented control switches between **Monte Carlo**, **Replay** and **Tune**,
+  all acting on the selected draft. Editing the draft after a run shows the "Draft changed since
+  this run" banner; the old numbers stay visible until the next run.
+- **Recent runs** — the header button lists the saved Replay and Tune runs: kind, strategy name,
+  local time and a headline (net and days traded for a replay; best tuned net and variant count
+  for a tune). Choosing one opens its page with the saved numbers again, and shows the
+  draft-changed banner when the selected draft's rules differ from the run's. It never starts a
+  run or changes a draft, and uploaded files and statements are never listed.
+- **Jobs** — every heavy Lab job runs one at a time on a shared runner (the same slot as the
+  Monte Carlo runner): progress and Cancel work for every kind, and a second start is refused
+  with a message naming the job already running. Completed runs are saved to
+  `reports/output/lab/` (local and gitignored; newest 50 kept; cancelled and failed runs are
+  not), so their inputs and result survive a reload and a server restart.
+
+### Monte Carlo page
+
+The **Monte Carlo** page runs an intraday stress test of the **selected draft** (or the draft
+plus its child drafts, with the "With children" toggle) against synthetic GJR-GARCH + Student-t
+paths with U-shape volatility. There is no strategy picker on the page: the draft picker at the
+top of the Lab chooses what runs, and the data source, path count, seed, dials and experiments
+(SL multipliers, dynamic strike distance, stress dials: ν, γ, ATM-IV anchor, pricing tier) sit
+under "Run settings". Option marks come from a z-model fitted to recorded 0DTE chains, fills are
+tick-rule based, and the report gives PnL/CVaR/max-DD/ruin analytics. Here's what it looks like:
 
 ![Simulated SPX percentile fan, run tiles, and sweep table](docs/simulation1.png)
 ![Day PnL distribution and spread mark-to-market through the day](docs/simulation2.png)
 ![Bootstrap max-drawdown histogram over 60-day sequences](docs/simulation3.png)
+
+### Replay and Tune pages
+
+The command-line runners below are the same code the pages call, as Lab job kinds
+(`sim/lab_jobs.py`, `sim/tune_spec.py`); the pages add progress, Cancel, saved runs and the
+hold-out guard.
+
+- **Replay** (`replay` job kind; CLI: `python -m spx_trade_desk.sim.replay run` below) re-runs
+  the selected draft minute by minute through the real days in the history store. From and To
+  start as the store's first and last day; **With children** replays the family (shown when the
+  draft has children; a child draft on its own is refused with the reason to select its parent).
+  The result carries a warnings-and-caveats banner that cannot be dismissed, tiles (net, win
+  rate, max drawdown, stops, worst day, CVaR 5%, days traded), the tuned and held-out spans side
+  by side, an equity curve with the held-out span shaded, results by year and by VIX1D level,
+  and a day table (one row per session, skipped days with their reason, and each day's price
+  source) with **Download CSV** built in the browser.
+- **Tune** (`tune` job kind; CLI: `python -m spx_trade_desk.sim.tune` below) tries a few values
+  for the 14 allowed rule knobs (`tune.KNOB_WHITELIST`: short delta, spread width, credit,
+  entry window, VIX gate, stop-loss multiplier, take-profit % and budget). With the Tune page
+  open the rules column shows **Try...** on each tunable rule: add one or more values, then pick
+  **One at a time** (each value against the baseline: the sum of the value counts — three values
+  on one rule give three variants) or **Combine** (every combination: the product). A tune may
+  run at most **60 variants** (`MAX_RUNS` in `sim/tune_spec.py`; above that Run is off with the
+  exact server wording). **Evaluate on**
+  Replay (From/To real days) or Monte Carlo (data source, CSV path, paths — default 10,000 — and
+  a ranking seed, default 42). The results table pins the baseline first, sorts by the tuned
+  span, shows the change versus baseline and **tuned and held-out columns side by side**, marks
+  the **best** from the tuned span only (held-out columns never rank or sort), and offers **Apply
+  to draft** on each non-baseline row (a normal draft edit, never a promote). A curve view
+  appears when one rule has three or more values tried one at a time (tuned and held-out plotted
+  separately).
+- **Hold-out guard** (`sim/holdout.py`): replayed days are split chronologically — the first 75%
+  are the **tuned span** used to rank and tune, the last **25%** (`HOLDOUT_FRACTION = 0.25`) the
+  **held-out span** shown beside them and never ranked on. Fewer than **40** replayed days
+  (`MIN_DAYS = 40`) are not split and a notice says so; a day the strategy's schedule skips or
+  the data excludes stays in the day table but counts in neither span nor the minimum. **Use all
+  days for ranking** (under Run settings on Replay and Tune) turns the guard off and labels the
+  results not held out. On Monte Carlo the guard is a seed guard: the ranking seed plus two
+  held-out seeds (seed+1, seed+2). The guard reduces over-fitting and does not remove it; replay
+  stop results are optimistic in both spans.
+
+### Data & costs drawer
+
+The **Data** chip (green with the usable-day count, amber when there are no usable days) and the
+**Costs** chip (green `calibrated`, amber `not calibrated`) in the Lab header open the **Data &
+costs** drawer; it also opens by itself the first time a browser tab opens the Lab with no usable
+history (once per tab session).
+
+- **Box 1, Price history** — the 1-minute SPX and VIX1D store Replay needs: usable and excluded
+  days with reasons, **Fetch from IB** (`history_fetch` job on the dashboard's own connection;
+  refused when IB is down; optional first day) and **Import CSV** (`history_import` job: drop or
+  pick 1-minute CSVs, choose SPX or VIX1D and bar-open or bar-close times; the result shows
+  added, duplicates and dropped). See "Replay real days" below for the store's format and rules.
+- **Box 2, Your costs (optional)** — drop IBKR Activity Statement CSVs and **Fit from
+  statements** (`fillcal` job, the same `fillcal.build` as the CLI): fits commission per
+  contract (open and close), stop slippage in ticks and the skew correction. By default it fits
+  the even months and holds the odd months out for the price check; **Use all months** fits every
+  month (`holdout: none`). The box shows the fitted summary; **Remove calibration** deletes the
+  stored calibration. The statements are never kept: the server deletes the upload when the job
+  ends and stores only `fill_calibration.json` (local, gitignored).
+- **Box 3, Check prices** — needs usable history in box 1 and a calibration in box 2; it asks
+  for the statements again (they were not kept) and runs the `validate` job (the same
+  `replay_report.validate` as `python -m spx_trade_desk.sim.replay validate`). It shows four
+  pills (tries priced, credit buckets passing, stop error held out, calibrated slippage) and
+  **Open full validation report** in a new tab (`/api/lab/reports/replay_validation.html`).
+  The statement uploads are deleted again when the job ends; only the HTML report is kept.
+- The **recording status** line at the bottom opens the gear menu's *Data recording* section.
+
+Uploads are `.csv` only, at most 25 MB per file, 20 files per request and 200 MB of pending
+uploads, kept in a temp directory for 30 minutes or until a job uses them. Job progress and Cancel
+show inside the box the job belongs to, and a reload picks up a running job through
+`GET /api/lab/jobs/active`.
 
 ### Parallel execution
 
@@ -171,7 +280,7 @@ threads: the exit scan is a per-path Python loop, which the GIL would serialize.
 - **Bars are cached per `(source, csv_path, bar size, lookback)`; the fitted model also
   per pricing tier, pricing-model file and session date** — not per CSV content. If you
   replace a CSV's contents on disk, restart the server.
-- **The Sim tab sets one realism field.** Its *Stop slippage (pts)* is `stop_extra`, the
+- **The Monte Carlo page sets one realism field.** Its *Stop slippage (pts)* is `stop_extra`, the
   Monte Carlo's stop slippage in option points; the rest are the defaults: calibrated
   commissions, stops at the mark and mid entries. Other values go in the run config JSON
   (`POST /api/sim/run`).
@@ -240,7 +349,7 @@ threads: the exit scan is a per-path Python loop, which the GIL would serialize.
 - **Building:**
   - The standalone capture rebuilds `data/chain_library/pricing_model.json` after
     each session.
-  - The Sim tab's **Rebuild pricing library** button does it on demand
+  - The Monte Carlo page's **Rebuild pricing library** button does it on demand
     (`POST /api/sim/pricing/rebuild`; `GET /api/sim/pricing` returns the tier summary).
   - Or from the command line: `python -m spx_trade_desk.sim.library build` (add
     `--vix1d-prev YYYYMMDD=VALUE` for a day yfinance has no VIX1D close for, and
@@ -351,7 +460,9 @@ strategy has an enabled VIX gate, is refused when a day in the window has no 1-m
 runner prints each distinct replay warning and caveat once. A replay tune runs the parent
 strategy without its children (`replay run` replays the family). `results.csv`
 then has one row per run: `variant, total, y<YYYY>..., win_rate, max_dd, worst_day, stops,
-cvar5, days_traded, knobs`.
+cvar5, days_traded, knobs`. The Lab's **Tune** page and `tune` job kind build the same specs from
+the selected draft (`sim/tune_spec.py`, one-at-a-time or combine, capped at 60 variants) and call
+the same `tune.run_experiment`.
 
 ### Replay real days
 
@@ -405,8 +516,12 @@ It is read-only: nothing here touches IB orders.
     is chosen) and **Import CSV** (drop files or pick them, choose SPX or VIX1D and whether the
     times are bar open or bar close; the box shows `added / duplicates / dropped` when it
     finishes). A running job shows its progress and a Cancel button, and a page reload picks it up
-    again through `GET /api/lab/jobs/active`. Boxes 2 and 3 of the drawer are reserved for the
-    costs and price-check boxes.
+    again through `GET /api/lab/jobs/active`. Box 2 fits the fill calibration from statements
+    dropped again (`fillcal` job, the same `fillcal.build`) and box 3 runs the price check
+    (`validate` job, the same `replay_report.validate`) into `replay_validation.html`, served at
+    `/api/lab/reports/{name}`; both delete the uploaded statements when the job ends. The
+    `tune` job kind (`sim/lab_jobs.py`, `sim/tune_spec.py`) builds named-knob variants on the
+    same replay days or on the Monte Carlo; the Tune page drives it (see "Strategy Lab" above).
   - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
     days (13:00 close), FOMC and NFP days stay in the store: each strategy's own schedule
     (`run_days`, `short_day_enabled`, `run_on_fomc`, `run_on_nfp`) decides, as live.
@@ -445,7 +560,7 @@ It is read-only: nothing here touches IB orders.
   - Days run in chunks on the simulator's process pool; a parallel run equals the serial
     one.
 - **In the Strategy Lab** (job kind `replay`, `sim/lab_jobs.py`; the Lab's **Replay** page runs it,
-  see below): the same replay as a cancellable job, `{strategy, children, from?, to?, price_source,
+  see "Strategy Lab" above): the same replay as a cancellable job, `{strategy, children, from?, to?, price_source,
   with_children, holdout}`. Besides the whole run it reports the same days split in time:
   the first 75% of the replayed days are the **tuned span** and the last 25% the
   **held-out span** (`sim/holdout.py`), so a rule that only fits the days it was tuned on
@@ -888,7 +1003,8 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `spx_trade_desk/sim/engine.py` | Entry/exit scans, single + family simulation, experiment modes |
 | `spx_trade_desk/sim/risk.py` | CVaR/exit breakdown/max-DD/bootstrap ruin metrics, SPX path fan |
 | `spx_trade_desk/sim/jobs.py` | Background job registry, progress, cancel, memoized calibration |
-| `spx_trade_desk/sim/lab_jobs.py` | Strategy Lab job runner (one shared slot, progress, cancel, persisted runs) and the `history_import` / `history_fetch` / `replay` kinds |
+| `spx_trade_desk/sim/lab_jobs.py` | Strategy Lab job runner (one shared slot, progress, cancel, persisted runs) and the `history_import` / `history_fetch` / `replay` / `tune` / `fillcal` / `validate` kinds |
+| `spx_trade_desk/sim/tune_spec.py` | Named-knob tries to a `sim.tune` spec (`one_at_a_time` / `combine`), variant naming and the 60-variant cap |
 | `spx_trade_desk/sim/holdout.py` | Hold-out guard: the chronological 75/25 split of the replayed days and `replay.summarize` over one span |
 | `spx_trade_desk/sim/tune.py` | Offline knob-tuning runner (`python -m spx_trade_desk.sim.tune`), on Monte Carlo paths or replay days |
 | `spx_trade_desk/sim/history.py` / `sim/history_fetch.py` | Local 1-minute SPX / VIX1D / VIX history store: import, coverage, day flags (`python -m spx_trade_desk.sim.history`), and its read-only refresh from TWS |
@@ -913,6 +1029,8 @@ domain. `config/`, `static/` and `tests/` stay at the repository root as data an
 | `static/js/gex-profile.js` | The vertical GEX profile beside the SPX chart: canvas bars on the chart's price axis, Split / Net views, level and NOW lines, hover tooltip, summary, the gamma curve, nodes, voids and expected-move brackets, and the vertical zoom / pan of the shared price scale (wheel, drag, buttons) |
 | `static/js/render-loop.js` | Frame batching: light and heavy job lanes, hidden-tab parking |
 | `static/js/perf.js` | Browser-side timings (server stamp to receipt, receipt to paint, long tasks), sent to the server as `perf_report` every 10 s |
+| `static/js/lab.js` / `lab-jobs.js` / `lab-mc.js` | Strategy Lab shell: draft picker, rules column (with Try... controls), promote check, Recent runs menu; shared job follower; Monte Carlo page (report renderer stays in `sim-tab.js`) |
+| `static/js/lab-data.js` / `lab-replay.js` / `lab-tune.js` | Data & costs drawer (price history, costs, price check, recording line); Replay page; Tune page (Try values, held-out columns, curve view, Apply to draft) |
 | `tests/` | Pytest suite + `run_tests.py` structured runner |
 | `tests/e2e/` | Playwright tier against the real server with IB pointed at a closed port (`hermetic_server.py`): price chart, chain table and dashboard render tests, and the render benchmark (`render_bench.py` / `render_bench.js`, `test_render_perf_playwright.py`) |
 

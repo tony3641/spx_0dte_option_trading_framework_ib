@@ -493,6 +493,7 @@
           <button id="labNew">New</button>
           <span class="help" tabindex="0" aria-label="New draft explanation">?<span class="tooltip" role="tooltip">Start a blank draft with the same defaults as a new strategy on the Strategies tab.</span></span>
           <select id="labCopySelect" aria-label="Live strategy to copy"></select>
+          <span class="help" tabindex="0" aria-label="Live strategy to copy explanation">?<span class="tooltip" role="tooltip">The live strategy (and its child strategies) that Copy from live copies into a new draft. The live strategy is not changed.</span></span>
           <button id="labCopy">Copy from live</button>
           <span class="help" tabindex="0" aria-label="Copy from live explanation">?<span class="tooltip" role="tooltip">Copy a live strategy (and its child strategies) into drafts. The copies are always disarmed and never auto-execute. The live strategy is not changed.</span></span>
           <button id="labDelete">Delete</button>
@@ -530,6 +531,9 @@
               <span class="tooltip" role="tooltip">Data source, path count, seed, pricing dials and the stop and strike sweeps. The strategy itself always comes from the selected draft above; nothing here changes it.</span>
             </span></summary>
           <label>Data source
+            <span class="help" tabindex="0" aria-label="Data source explanation">?
+              <span class="tooltip" role="tooltip">Where the Monte Carlo gets its daily bars for calibration: Auto tries the CSV path first, then yfinance, then IB; the other choices force one source. The Tune page has the same choice when evaluating on Monte Carlo.</span>
+            </span>
             <select id="simSource">
               <option value="auto">Auto (CSV → yfinance → IB)</option>
               <option value="csv">CSV</option>
@@ -911,6 +915,7 @@
             <div class="lab-rules-head">
               <h3>Rules <span class="help" tabindex="0" aria-label="Rules column explanation">?<span class="tooltip" role="tooltip">A read-only summary of the selected draft: main parameters, conditions, triggers and child strategies. Use Edit all rules to change them; every edit is saved to the draft immediately.</span></span></h3>
               <button id="labRulesClose" aria-label="Close rules">Close</button>
+              <span class="help" tabindex="0" aria-label="Close rules explanation">?<span class="tooltip" role="tooltip">Close the rules drawer. The rules are unchanged; reopen it with the Rules button, or make the window wider.</span></span>
             </div>
             <div class="lab-rule-name" id="labRuleName">No draft selected</div>
             <div id="labSummary" class="lab-summary"></div>
@@ -921,7 +926,8 @@
       </div>
       <div class="lab-rule-panel" id="labRulePanel" style="display:none;">
         <div class="lab-rule-panel-head"><strong id="labRulePanelTitle">Edit rules</strong>
-          <button id="labRuleDone">Done</button></div>
+          <button id="labRuleDone">Done</button>
+          <span class="help" tabindex="0" aria-label="Done explanation">?<span class="tooltip" role="tooltip">Close the rule editor. Every valid edit is already saved to the draft; invalid edits are listed at the top and are not saved.</span></span></div>
         <div id="labRuleErrors" class="lab-errors"></div>
         <div id="labRuleHost" class="strat-editor-pane"></div>
       </div>
@@ -930,8 +936,10 @@
           <div class="order-modal-title">Promote to live</div>
           <div class="order-modal-body" id="labPromoteBody"></div>
           <div class="order-modal-footer">
-            <button class="order-modal-cancel" id="labPromoteCancel">Cancel</button>
-            <button class="order-modal-confirm" id="labPromoteConfirm">Promote (disarmed)</button>
+            <span class="lab-modal-btn"><button class="order-modal-cancel" id="labPromoteCancel">Cancel</button>
+              <span class="help" tabindex="0" aria-label="Cancel promote explanation">?<span class="tooltip" role="tooltip">Close this dialog without promoting anything. The draft and the live Strategies list stay as they are.</span></span></span>
+            <span class="lab-modal-btn"><button class="order-modal-confirm" id="labPromoteConfirm">Promote (disarmed)</button>
+              <span class="help" tabindex="0" aria-label="Promote confirmation explanation">?<span class="tooltip" role="tooltip">Write the draft (and its child drafts) to the live Strategies list, always disarmed with auto-execute off. Nothing trades until you arm it on the Strategies tab.</span></span></span>
           </div>
         </div>
       </div>
@@ -940,8 +948,10 @@
           <div class="order-modal-title">Delete draft?</div>
           <div class="order-modal-body" id="labConfirmBody"></div>
           <div class="order-modal-footer">
-            <button class="order-modal-cancel" id="labConfirmNo">Keep</button>
-            <button class="order-modal-confirm" id="labConfirmYes">Delete</button>
+            <span class="lab-modal-btn"><button class="order-modal-cancel" id="labConfirmNo">Keep</button>
+              <span class="help" tabindex="0" aria-label="Keep draft explanation">?<span class="tooltip" role="tooltip">Keep the draft. Nothing is deleted.</span></span></span>
+            <span class="lab-modal-btn"><button class="order-modal-confirm" id="labConfirmYes">Delete</button>
+              <span class="help" tabindex="0" aria-label="Delete draft confirmation explanation">?<span class="tooltip" role="tooltip">Delete the selected draft and every draft that depends on it. Live strategies are never touched.</span></span></span>
           </div>
         </div>
       </div>

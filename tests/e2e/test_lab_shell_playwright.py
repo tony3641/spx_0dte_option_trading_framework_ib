@@ -468,3 +468,102 @@ def test_recent_runs_reloads_a_tune_run(browser_env, recent_tune):
         assert not errors
     finally:
         browser.close()
+
+
+# ---- Help tooltips ---------------------------------------------------------------------------
+
+# The plan's explicit allowlist of plain page action buttons that do not need a "?" chip
+# (id -> label). Everything else inside #labTab or the Data & costs drawer must have a .help chip.
+PLAIN_ACTION_BUTTONS = {
+    "simRun": "Run",            # Monte Carlo page
+    "simCancel": "Cancel",
+    "simClear": "Clear",       # has a help chip too; allowed without one
+    "simExport": "Export report",
+}
+
+HELP_AUDIT_JS = """(allowed) => {
+  const allow = new Set(allowed);
+  const roots = [document.getElementById('labTab'), document.getElementById('labDataDrawer')].filter(Boolean);
+  const seen = new Set();
+  const missing = [];
+  const weak = [];
+  const hasHelp = (el) => {
+    const next = el.nextElementSibling;
+    if (next && next.classList.contains('help')) return next;
+    const label = el.closest('label');
+    if (label) {
+      const after = label.nextElementSibling;
+      if (after && after.classList.contains('help')) return after;
+      const inside = label.querySelector('.help');
+      if (inside) return inside;
+    }
+    return null;
+  };
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('button, input, select, a[href]')) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.tagName === 'INPUT' && el.type === 'hidden') continue;
+      if (allow.has(el.id)) continue;
+      // Recent-runs menu entries are list choices, explained by the Recent runs button's own chip.
+      if (el.matches('#labRunsMenu .lab-runs-item')) continue;
+      const help = hasHelp(el);
+      if (!help) {
+        missing.push(el.id || el.getAttribute('aria-label')
+            || (el.tagName + ':' + (el.textContent || '').trim().slice(0, 30)));
+      }
+    }
+    for (const chip of root.querySelectorAll('.help')) {
+      if (seen.has(chip)) continue;
+      seen.add(chip);
+      const tip = chip.querySelector('.tooltip');
+      if (!tip || tip.textContent.trim().length <= 20) {
+        weak.push(chip.getAttribute('aria-label') || chip.textContent.trim().slice(0, 30));
+      }
+    }
+  }
+  return {missing: missing, weak: weak};
+}"""
+
+
+def test_every_lab_control_has_help(browser_env, recent_tune):
+    """Every control the Lab renders has a "?" help chip (with real tooltip text).
+
+    Scans the rendered DOM of #labTab and the Data & costs drawer, including the hidden pages
+    (Replay, Tune), the results table of a reloaded tune run (Apply buttons), the Try... controls
+    the rules column adds while Tune is open, and the promote dialog's clash controls. The shared
+    RuleEditor form (#labRulePanel) is pre-existing editor code outside the Lab scripts' audit.
+    """
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _create_draft(url, LIVE["MyStrategy"])
+        _go_lab(page)
+        page.wait_for_function("() => document.getElementById('labPicker').value === 'MyStrategy'")
+
+        # Reload the saved tune run: mounts the Tune page (table with Apply to draft buttons) and
+        # turns the rules column's Try... buttons on.
+        page.click("#labRunsBtn")
+        page.wait_for_selector("#labRunsMenu", state="visible")
+        job_id = recent_tune["job_id"]
+        page.locator(f"#labRunsMenu .lab-runs-item[data-run-id='{job_id}']").click()
+        page.wait_for_selector(f"#labTnResults[data-job='{job_id}']", timeout=10000)
+        page.wait_for_selector("#labTnTable tbody tr button.lab-tn-apply")
+
+        # Open one Try... editor and add a value, so its input, Add button and chip remove button exist.
+        page.click('#labSummary [data-try-toggle="budget"]')
+        page.fill('#labSummary [data-try-input="budget"]', "9000")
+        page.click('#labSummary [data-try-add="budget"]')
+        page.wait_for_selector('#labSummary [data-try-chip="budget"] .lab-try-chip-x')
+
+        # Open the promote dialog on a name clash: its radio choices and new-name input exist now.
+        page.click("#labPromote")
+        page.wait_for_selector("#labPromoteRename", state="visible")
+        assert "already exists" in page.inner_text("#labPromoteBody")
+
+        report = page.evaluate(HELP_AUDIT_JS, sorted(PLAIN_ACTION_BUTTONS))
+        assert report["missing"] == []
+        assert report["weak"] == []
+        assert not errors
+    finally:
+        browser.close()
