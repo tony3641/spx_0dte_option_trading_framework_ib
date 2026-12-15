@@ -499,6 +499,11 @@
           <span class="help" tabindex="0" aria-label="Delete draft explanation">?<span class="tooltip" role="tooltip">Remove the selected draft and any draft that depends on it. Live strategies are never touched. You are asked to confirm first.</span></span>
           <button id="labPromote" class="lab-primary">Promote to live</button>
           <span class="help" tabindex="0" aria-label="Promote explanation">?<span class="tooltip" role="tooltip">Write the selected draft (and its children) to the live Strategies list. Promoted strategies always arrive disarmed with auto-execute off, so nothing trades until you arm it on the Strategies tab. If a live strategy has the same name you choose to overwrite it (only while it is disarmed) or to rename the draft.</span></span>
+          <span class="lab-runs" id="labRuns">
+            <button type="button" id="labRunsBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="labRunsMenu">Recent runs</button>
+            <span class="help" tabindex="0" aria-label="Recent runs explanation">?<span class="tooltip" role="tooltip">Reload a saved Replay or Tune run from this Lab. Choosing one opens its page with the saved numbers again and shows the draft-changed banner when the selected draft's rules differ from the run's. It never starts a run and never changes a draft; uploaded files and statements are never listed here.</span></span>
+            <div class="lab-runs-menu hidden" id="labRunsMenu" role="menu" aria-label="Recent runs"></div>
+          </span>
           <span class="lab-spacer"></span>
           <button type="button" class="lab-chip chip" id="labChipData" aria-haspopup="dialog" aria-expanded="false">Data: ...</button>
           <span class="help tip-end" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">How many days of 1-minute SPX and VIX1D price history Replay can use: green with the day count when there are days to replay, amber when there are none. Click it to open the Data &amp; costs panel, where you fetch history from IB or import CSV files.</span></span>

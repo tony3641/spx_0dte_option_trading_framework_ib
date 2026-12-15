@@ -3,15 +3,20 @@ copy from live and promote. Hermetic server: Lab drafts and strategy saves go to
 All data is invented."""
 import asyncio
 import json
+import re
+import time
 import urllib.parse
 import urllib.request
+from datetime import date, timedelta
 
+import numpy as np
 import pytest
 
 pytest.importorskip("playwright.sync_api")
 
 from tests.e2e.hermetic_server import LAB_DRAWER_SEEN_JS, hermetic_server   # noqa: E402
 from tests.e2e.render_bench import _proactor_policy              # noqa: E402
+from tests.test_sim_replay_validate import _import, _stamps      # noqa: E402
 
 LIVE = {
     "MyStrategy": {
@@ -25,11 +30,46 @@ LIVE = {
 }
 
 
+FIRST_DAY = date(2031, 3, 3)            # a Monday; the invented store runs N_DAYS weekdays
+N_DAYS = 12
+
+
+def _weekdays(n, start=FIRST_DAY):
+    out, day = [], start
+    while len(out) < n:
+        if day.weekday() < 5:
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
+STORE_DAYS = _weekdays(N_DAYS)
+LAST_DAY = STORE_DAYS[-1].isoformat()
+
+
+def _build_store(tmp, root):
+    """N_DAYS invented 1-minute sessions (SPX around 4000, VIX1D 15) in 2031."""
+    stamps, spx, vix1d = [], [], []
+    for i, day in enumerate(STORE_DAYS):
+        st = _stamps(day)
+        close = 4000.0 + 0.5 * np.sin(np.linspace(0.0, 6.0, len(st))) + (i % 7)
+        stamps += st
+        spx.append(close)
+        vix1d.append(np.full(len(st), 15.0))
+    _import(tmp, root, "all", stamps, np.concatenate(spx), np.concatenate(vix1d))
+
+
 @pytest.fixture(scope="module")
-def browser_env():
+def browser_env(tmp_path_factory):
     from playwright.sync_api import sync_playwright
+    tmp = tmp_path_factory.mktemp("lab_shell_e2e")
+    root = tmp / "history"
+    _build_store(tmp, root)
     prev = _proactor_policy()
-    with hermetic_server(seed_strategies=LIVE) as url, sync_playwright() as p:
+    with hermetic_server(seed_strategies=LIVE, history_dir=str(root),
+                         extra_env={"SIM_WORKERS": "1",
+                                    "CHAIN_LIBRARY_DIR": str(tmp / "no_library")}) as url, \
+            sync_playwright() as p:
         yield p, url
     if prev is not None:
         asyncio.set_event_loop_policy(prev)
@@ -280,6 +320,151 @@ def test_delete_and_arm_still_work(browser_env):
         assert page.evaluate("() => !state.strategies.some(s => s.name === 'MyStrategy')")
         page.evaluate("(s) => sendWsMessage('strategy_save:', s)", LIVE["MyStrategy"])
         page.wait_for_function("() => state.strategies.some(s => s.name === 'MyStrategy')", timeout=10000)
+        assert not errors
+    finally:
+        browser.close()
+
+
+# ---- Recent runs menu ------------------------------------------------------------------------
+
+def _wait_job(url, job_id, timeout=120):
+    deadline = time.monotonic() + timeout
+    status = None
+    while time.monotonic() < deadline:
+        status = _api(url, f"/api/lab/jobs/{job_id}")
+        if status["state"] in ("done", "error", "cancelled"):
+            return status
+        time.sleep(0.2)
+    return status
+
+
+@pytest.fixture(scope="module")
+def recent_replay(browser_env):
+    """One real saved replay run on the invented store (MyStrategy, 2031 dates)."""
+    p, url = browser_env
+    params = {"strategy": LIVE["MyStrategy"], "children": [], "with_children": False,
+              "from": FIRST_DAY.isoformat(), "to": LAST_DAY,
+              "price_source": "auto", "holdout": True}
+    job_id = _api(url, "/api/lab/jobs", "POST", {"kind": "replay", "params": params})["job_id"]
+    status = _wait_job(url, job_id)
+    assert status["state"] == "done", status
+    return {"job_id": job_id, "record": _api(url, f"/api/lab/runs/{job_id}")}
+
+
+@pytest.fixture(scope="module")
+def recent_tune(browser_env):
+    """One real saved replay tune run (two credit.min values) on the invented store."""
+    p, url = browser_env
+    params = {"strategy": LIVE["MyStrategy"], "children": [], "evaluate_on": "replay",
+              "tries": [{"knob": "credit.min", "values": [0.5, 1.5]}],
+              "mode": "one_at_a_time", "from": FIRST_DAY.isoformat(), "to": LAST_DAY,
+              "holdout": True}
+    job_id = _api(url, "/api/lab/jobs", "POST", {"kind": "tune", "params": params})["job_id"]
+    status = _wait_job(url, job_id)
+    assert status["state"] == "done", status
+    return {"job_id": job_id, "record": _api(url, f"/api/lab/runs/{job_id}")}
+
+
+def _money(v):
+    return ("-" if v < 0 else "") + f"${abs(v):,.0f}"
+
+
+def _create_draft(url, strategy):
+    _api(url, "/api/lab/drafts/" + urllib.parse.quote(strategy["name"]), "PUT", strategy)
+
+
+def test_recent_runs_lists_and_reloads_a_replay_run(browser_env, recent_replay):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _create_draft(url, LIVE["MyStrategy"])
+        _go_lab(page)
+        page.wait_for_function("() => document.getElementById('labPicker').value === 'MyStrategy'")
+        page.click("#labRunsBtn")
+        page.wait_for_selector("#labRunsMenu", state="visible")
+        job_id = recent_replay["job_id"]
+        entry = page.locator(f"#labRunsMenu .lab-runs-item[data-run-id='{job_id}']")
+        entry.wait_for(state="visible")
+        assert entry.get_attribute("data-kind") == "replay"
+        assert entry.locator(".lab-runs-kind").text_content() == "Replay"
+        assert entry.locator(".lab-runs-name").text_content() == "MyStrategy"
+        assert re.search(r"\d{1,2}:\d{2}", entry.locator(".lab-runs-time").text_content())
+        s = recent_replay["record"]["result"]["summary_all"]
+        headline = f"net {s['total']:+.2f} · {s['traded']} day" + ("" if s["traded"] == 1 else "s")
+        assert entry.locator(".lab-runs-headline").text_content() == headline
+        kinds = page.evaluate(
+            "() => [...document.querySelectorAll('#labRunsMenu .lab-runs-item')].map(e => e.dataset.kind)")
+        assert kinds and set(kinds) <= {"replay", "tune"}
+
+        entry.click()
+        page.wait_for_selector("#labRunsMenu", state="hidden")
+        page.wait_for_selector(f"#labRpResults[data-job='{job_id}']", timeout=10000)
+        assert page.get_attribute("#labSeg button[data-page='replay']", "class") == "active"
+        assert page.inner_text("[data-tile='net'] .v") == _money(s["total"])
+        days = recent_replay["record"]["result"]["days"]
+        assert page.locator("#labRpDays tbody tr").count() == len(days) == N_DAYS
+        assert not page.is_visible("#labRpStale")
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_reloaded_run_with_changed_rules_is_stale(browser_env, recent_replay):
+    p, url = browser_env
+    changed = json.loads(json.dumps(LIVE["MyStrategy"]))
+    changed["exit_rules"]["stop_loss"]["multiplier"] = 4.0
+    browser, page, errors = _open(p, url)
+    try:
+        _create_draft(url, changed)
+        _go_lab(page)
+        page.wait_for_function("() => document.getElementById('labPicker').value === 'MyStrategy'")
+        page.click("#labRunsBtn")
+        page.wait_for_selector("#labRunsMenu", state="visible")
+        job_id = recent_replay["job_id"]
+        entry = page.locator(f"#labRunsMenu .lab-runs-item[data-run-id='{job_id}']")
+        entry.wait_for(state="visible")
+        entry.click()
+        page.wait_for_selector(f"#labRpResults[data-job='{job_id}']", timeout=10000)
+        page.wait_for_selector("#labRpStale", state="visible")
+        assert "earlier version" in page.inner_text("#labRpStale")
+        s = recent_replay["record"]["result"]["summary_all"]
+        assert page.inner_text("[data-tile='net'] .v") == _money(s["total"])
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_recent_runs_reloads_a_tune_run(browser_env, recent_tune):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _create_draft(url, LIVE["MyStrategy"])
+        _go_lab(page)
+        page.wait_for_function("() => document.getElementById('labPicker').value === 'MyStrategy'")
+        page.click("#labRunsBtn")
+        page.wait_for_selector("#labRunsMenu", state="visible")
+        job_id = recent_tune["job_id"]
+        entry = page.locator(f"#labRunsMenu .lab-runs-item[data-run-id='{job_id}']")
+        entry.wait_for(state="visible")
+        assert entry.get_attribute("data-kind") == "tune"
+        assert entry.locator(".lab-runs-kind").text_content() == "Tune"
+        variants = recent_tune["record"]["result"]["variants"]
+        names = sorted({v["name"] for v in variants})
+        headline = entry.locator(".lab-runs-headline").text_content()
+        assert headline.startswith("best tuned ")
+        assert headline.endswith(f" · {len(names)} variants")
+
+        entry.click()
+        page.wait_for_selector("#labRunsMenu", state="hidden")
+        page.wait_for_selector(f"#labTnResults[data-job='{job_id}']", timeout=10000)
+        assert page.get_attribute("#labSeg button[data-page='tune']", "class") == "active"
+        assert page.locator("#labTnTable tbody tr").count() == len(names)
+        first = variants[1]
+        s = first.get("summary_tuned") or first["summary"]
+        cell = page.locator(
+            f'#labTnTable tbody tr[data-variant="{first["name"]}"] td[data-col="tuned_net"] .v')
+        assert cell.inner_text() == _money(s["total"])
+        assert not page.is_visible("#labTnStale")
         assert not errors
     finally:
         browser.close()

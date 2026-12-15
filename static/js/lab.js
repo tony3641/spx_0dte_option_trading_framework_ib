@@ -34,6 +34,7 @@ const StrategyLab = (function () {
     async function api(path, method, body) {
         const resp = await fetch('/api/lab' + path, {
             method: method || 'GET',
+            cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
             body: body === undefined ? undefined : JSON.stringify(body),
         });
@@ -492,6 +493,128 @@ const StrategyLab = (function () {
         }
     }
 
+    // ---- recent runs menu ----
+    // Lists only the reloadable kinds (replay, tune) from GET /api/lab/runs; choosing one reads
+    // GET /api/lab/runs/{id}, opens its page and hands the record to that page's showRun. All
+    // server text is rendered with textContent, never as HTML.
+    const RUN_KINDS = { replay: 'Replay', tune: 'Tune' };
+    let runsOpen = false;
+    let runsSeq = 0;
+
+    function localTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return String(iso);
+        return d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric',
+                                      hour: '2-digit', minute: '2-digit' });
+    }
+
+    function runsNotice(className, text) {
+        const div = document.createElement('div');
+        div.className = className;
+        div.textContent = text;
+        return div;
+    }
+
+    function setRunsOpen(open) {
+        runsOpen = open;
+        const menu = $('labRunsMenu');
+        const btn = $('labRunsBtn');
+        if (!menu || !btn) return;
+        menu.classList.toggle('hidden', !open);
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (!open) runsSeq += 1;
+    }
+
+    function renderRuns(runs) {
+        const menu = $('labRunsMenu');
+        menu.textContent = '';
+        const reloadable = (runs || []).filter(r => r &&
+            Object.prototype.hasOwnProperty.call(RUN_KINDS, r.kind));
+        if (!reloadable.length) {
+            menu.appendChild(runsNotice('lab-runs-empty', 'No runs yet.'));
+            return;
+        }
+        reloadable.forEach(r => {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'lab-runs-item';
+            item.setAttribute('role', 'menuitem');
+            item.dataset.runId = r.run_id;
+            item.dataset.kind = r.kind;
+            const top = document.createElement('span');
+            top.className = 'lab-runs-top';
+            const kind = document.createElement('span');
+            kind.className = 'lab-runs-kind';
+            kind.textContent = RUN_KINDS[r.kind];
+            top.appendChild(kind);
+            if (r.strategy_name) {
+                const name = document.createElement('span');
+                name.className = 'lab-runs-name';
+                name.textContent = r.strategy_name;
+                top.appendChild(name);
+            }
+            const time = document.createElement('span');
+            time.className = 'lab-runs-time';
+            time.textContent = localTime(r.created);
+            top.appendChild(time);
+            item.appendChild(top);
+            if (r.headline) {
+                const headline = document.createElement('span');
+                headline.className = 'lab-runs-headline';
+                headline.textContent = r.headline;
+                item.appendChild(headline);
+            }
+            menu.appendChild(item);
+        });
+    }
+
+    async function loadRuns() {
+        const menu = $('labRunsMenu');
+        const seq = ++runsSeq;
+        menu.textContent = '';
+        menu.appendChild(runsNotice('lab-runs-empty', 'Loading runs...'));
+        try {
+            const data = await api('/runs');
+            if (seq !== runsSeq || !runsOpen) return;
+            renderRuns(data && data.runs);
+        } catch (e) {
+            if (seq !== runsSeq || !runsOpen) return;
+            menu.textContent = '';
+            menu.appendChild(runsNotice('lab-runs-error', 'Could not load recent runs: ' + e.message));
+        }
+    }
+
+    function showRunRecord(record) {
+        const pageId = record && record.kind === 'replay' ? 'replay'
+            : (record && record.kind === 'tune' ? 'tune' : null);
+        if (!pageId || !record.result) return;
+        showLab();
+        showPage(pageId);
+        const page = pageId === 'replay' ? window.LabReplay : window.LabTune;
+        if (page && typeof page.showRun === 'function') page.showRun(record);
+    }
+
+    async function chooseRun(runId) {
+        const menu = $('labRunsMenu');
+        menu.textContent = '';
+        menu.appendChild(runsNotice('lab-runs-empty', 'Loading run...'));
+        let record;
+        try {
+            record = await api('/runs/' + encodeURIComponent(runId));
+        } catch (e) {
+            if (runsOpen) {
+                menu.textContent = '';
+                menu.appendChild(runsNotice('lab-runs-error', 'Could not load this run: ' + e.message));
+            } else {
+                toast('Could not load this run: ' + e.message, 'err');
+            }
+            return;
+        }
+        setRunsOpen(false);
+        showRunRecord(record);
+    }
+
     // ---- pages (segmented control) ----
     function renderSeg() {
         const seg = $('labSeg');
@@ -568,6 +691,26 @@ const StrategyLab = (function () {
         $('labSeg').addEventListener('click', (e) => {
             const b = e.target.closest('button[data-page]');
             if (b) showPage(b.dataset.page);
+        });
+        $('labRunsBtn').addEventListener('click', () => {
+            if (runsOpen) setRunsOpen(false); else { setRunsOpen(true); loadRuns(); }
+        });
+        $('labRunsMenu').addEventListener('click', (e) => {
+            const item = e.target.closest('button[data-run-id]');
+            if (!item) return;
+            e.stopPropagation();          // choosing must not look like a click outside the menu
+            chooseRun(item.dataset.runId);
+        });
+        document.addEventListener('click', (e) => {
+            if (!runsOpen) return;
+            const wrap = $('labRuns');
+            if (wrap && !wrap.contains(e.target)) setRunsOpen(false);
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || !runsOpen) return;
+            setRunsOpen(false);
+            const btn = $('labRunsBtn');
+            if (btn) btn.focus();
         });
         $('labSummary').addEventListener('click', onSummaryClick);
         $('labSummary').addEventListener('keydown', onSummaryKey);

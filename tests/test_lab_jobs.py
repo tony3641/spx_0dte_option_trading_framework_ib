@@ -185,8 +185,56 @@ def test_run_persisted_and_pruned_to_50():
 
     recent = lab_jobs.recent_runs(limit=3)
     assert recent[0]["run_id"] == out["job_id"]
-    assert set(recent[0]) == {"run_id", "kind", "created", "strategy_name", "holdout_active"}
+    assert set(recent[0]) == {"run_id", "kind", "created", "strategy_name", "holdout_active",
+                              "headline"}
     assert recent[0]["strategy_name"] == "MyStrategy"
+    assert recent[0]["headline"] is None             # not a replay or tune run
+
+
+def test_recent_runs_headline_for_replay_and_tune():
+    """The run list adds a plain headline: replay net/days and tune best tuned total,
+    None for kinds that are not reloadable or results without usable numbers."""
+    runs_dir = resources.LAB_RUNS_DIR
+    runs_dir.mkdir(parents=True)
+
+    def write(run_id, kind, created, result):
+        record = {"run_id": run_id, "kind": kind, "created": created, "params": {},
+                  "strategy_hash": None, "holdout_active": False, "result": result}
+        (runs_dir / f"{run_id}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    write("r1", "replay", "2031-03-03T10:00:00+00:00",
+          {"summary_all": {"total": 1234.5, "traded": 12}})
+    write("t1", "tune", "2031-03-03T09:00:00+00:00", {"variants": [
+        {"name": "baseline", "summary": {"total": 10.0}, "summary_tuned": {"total": 8.0}},
+        {"name": "v1", "summary": {"total": 50.0}, "summary_tuned": {"total": 44.25}},
+        {"name": "v2", "summary": {"total": 30.0}, "summary_tuned": {"total": 12.5}},
+    ]})
+    write("t2", "tune", "2031-03-03T08:00:00+00:00", {
+        "meta": {"seeds": [42, 43, 44]},
+        "holdout": {"active": True, "seeds": [42, 43, 44], "ranking_seed": 42,
+                    "held_out_seeds": [43, 44]},
+        "variants": [
+            {"name": "baseline", "seed": 42, "cell": {"stats": {"mean": 1.0}}},
+            {"name": "baseline", "seed": 43, "cell": {"stats": {"mean": 99.0}}},
+            {"name": "v1", "seed": 42, "cell": {"stats": {"mean": 7.5}}},
+            {"name": "v1", "seed": 43, "cell": {"stats": {"mean": 3.0}}},
+        ]})
+    write("t3", "tune", "2031-03-03T07:00:00+00:00", {"variants": [
+        {"name": "only", "summary": {"total": None}}]})
+    write("h1", "history_import", "2031-03-03T06:00:00+00:00", {"added": 10})
+    write("r2", "replay", "2031-03-03T05:00:00+00:00",
+          {"summary_all": {"total": None, "traded": 3}})
+
+    listed = lab_jobs.recent_runs(limit=20)
+    assert [r["run_id"] for r in listed] == ["r1", "t1", "t2", "t3", "h1", "r2"]
+    headlines = {r["run_id"]: r["headline"] for r in listed}
+    assert headlines["r1"] == "net +1234.50 · 12 days"
+    assert headlines["t1"] == "best tuned +44.25 · 3 variants"
+    assert headlines["t2"] == "best tuned +7.50 · 2 variants"    # ranking seed only, distinct names
+    assert headlines["t3"] == "1 variant"                         # no usable total: count only
+    assert headlines["h1"] is None
+    assert headlines["r2"] is None
+    assert json.loads(json.dumps(listed)) == listed               # plain JSON
 
 
 def test_persisted_run_has_no_upload_paths(monkeypatch, tmp_path):

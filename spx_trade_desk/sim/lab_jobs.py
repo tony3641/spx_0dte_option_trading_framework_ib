@@ -498,14 +498,83 @@ def load_run(run_id: str) -> dict:
     return data
 
 
+def _number_or_none(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _tune_headline(result: dict) -> Optional[str]:
+    """The tune headline: the best tuned-side total over the distinct variants, or their count."""
+    variants = result.get("variants")
+    if not isinstance(variants, list):
+        return None
+    entries = [v for v in variants if isinstance(v, dict)]
+    names = []
+    for v in entries:
+        name = v.get("name")
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    if not names:
+        return None
+    count = len(names)
+    holdout_block = result.get("holdout") if isinstance(result.get("holdout"), dict) else {}
+    meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
+    seeds = holdout_block.get("seeds") or meta.get("seeds") or []
+    ranking_seed = holdout_block.get("ranking_seed")
+    if ranking_seed is None and isinstance(seeds, list) and seeds:
+        ranking_seed = seeds[0]
+    best = None
+    for v in entries:
+        total = None
+        for key in ("summary_tuned", "summary"):
+            summary = v.get(key)
+            if isinstance(summary, dict):
+                total = _number_or_none(summary.get("total"))
+                if total is not None:
+                    break
+        if total is None and isinstance(v.get("cell"), dict):
+            if ranking_seed is not None and v.get("seed") != ranking_seed:
+                continue                              # a held-out seed: not the tuned side
+            stats = v["cell"].get("stats")
+            total = _number_or_none(stats.get("mean") if isinstance(stats, dict) else None)
+        if total is not None and (best is None or total > best):
+            best = total
+    plural = "" if count == 1 else "s"
+    if best is None:
+        return f"{count} variant{plural}"
+    return f"best tuned {best:+.2f} · {count} variant{plural}"
+
+
+def _headline(kind: Optional[str], result) -> Optional[str]:
+    """A short plain line for the Recent runs menu; None when there is nothing to say."""
+    if not isinstance(result, dict):
+        return None
+    if kind == "replay":
+        summary = result.get("summary_all")
+        if not isinstance(summary, dict):
+            return None
+        total = _number_or_none(summary.get("total"))
+        traded = summary.get("traded")
+        if total is None or isinstance(traded, bool) or not isinstance(traded, int):
+            return None
+        return f"net {total:+.2f} · {traded} day{'' if traded == 1 else 's'}"
+    if kind == "tune":
+        return _tune_headline(result)
+    return None
+
+
 def recent_runs(limit: int = 20) -> List[dict]:
-    """Summaries of the stored runs, newest first (no uploads or statement data)."""
+    """Summaries of the stored runs, newest first (no uploads or statement data). Each carries a
+    plain ``headline`` for the reloadable kinds (replay, tune); None for the other kinds."""
     entries = sorted(_scan_runs(), key=lambda entry: (entry[0], entry[1]), reverse=True)
     return [{"run_id": data.get("run_id", path.stem),
              "kind": data.get("kind"),
              "created": data.get("created"),
              "strategy_name": _strategy_name(data.get("params")),
-             "holdout_active": bool(data.get("holdout_active"))}
+             "holdout_active": bool(data.get("holdout_active")),
+             "headline": _headline(data.get("kind"), data.get("result"))}
             for _, _, data, path in entries[:max(0, limit)]]
 
 

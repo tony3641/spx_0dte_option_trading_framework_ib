@@ -83,6 +83,31 @@
 /* Right-aligned header chips: open their tooltip leftwards so it stays on screen. */
 .lab-head .help.tip-end .tooltip { left: auto; right: -8px; transform: none; }
 
+/* ---- Recent runs menu (static/js/lab.js): header button and the saved replay/tune list ---- */
+.lab-runs { position: relative; display: inline-flex; align-items: center; gap: 4px; }
+.lab-head .lab-runs .help { margin-left: 0; }
+.lab-runs-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 445;
+  min-width: 320px; max-width: 460px; max-height: 340px; overflow-y: auto; padding: 4px;
+  display: flex; flex-direction: column; gap: 2px; background: var(--bg-overlay);
+  color: var(--text-strong); border: 1px solid var(--border-strong); border-radius: var(--r-md);
+  box-shadow: var(--shadow-float); }
+.lab-runs-menu.hidden { display: none !important; }
+.lab-head .lab-runs-menu .lab-runs-item { display: flex; flex-direction: column; align-items: flex-start;
+  gap: 2px; width: 100%; padding: 6px 8px; text-align: left; background: transparent;
+  border: 1px solid transparent; border-radius: var(--r-sm); color: var(--text-strong);
+  font-size: 12px; cursor: pointer; }
+.lab-head .lab-runs-menu .lab-runs-item:hover,
+.lab-head .lab-runs-menu .lab-runs-item:focus-visible {
+  background: var(--bg-hover); border-color: var(--border); outline: none; }
+.lab-runs-top { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; width: 100%; }
+.lab-runs-kind { font-size: 10px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+  color: var(--accent); }
+.lab-runs-name { color: var(--text-strong); font-weight: 600; overflow-wrap: anywhere; }
+.lab-runs-time { color: var(--text-muted); font-family: var(--font-num); font-size: 11px; margin-left: auto; }
+.lab-runs-headline { color: var(--text-muted); font-size: 11px; }
+.lab-runs-empty, .lab-runs-error { padding: 8px 10px; color: var(--text-muted); }
+.lab-runs-error { color: var(--down); }
+
 /* ---- Data & costs drawer (static/js/lab-data.js) ----
    Slides in from the right over a dimmed Lab. z-index map: rule panel 450, tooltips 460, scrim 470,
    drawer 480, modal backdrop 500, toast 600. Three boxes stack top to bottom; only box 1 exists so far. */

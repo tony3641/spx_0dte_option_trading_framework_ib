@@ -10,6 +10,9 @@
 //   LabTune.KNOB_ORDER, knobInfo(knob), getKnobValues(knob), getTries(), countRuns(tries, mode),
 //   parseValues(knob, raw), addKnobValues(knob, raw), removeKnobValue(knob, index),
 //   setKnobValues(knob, values), onTriesChange(cb), applyKnobs(strategy, knobs)
+//   LabTune.showRun(record) -> show a saved run ({run_id, params, strategy_hash, result},
+//                              GET /api/lab/runs/{id}) as if it had just finished. The page must
+//                              be open (mounted) first.
 // The knob list and value types match spx_trade_desk/sim/tune.py KNOB_WHITELIST and apply_knobs.
 (function () {
     'use strict';
@@ -1182,6 +1185,23 @@
         track(active, null);
     }
 
+    // A saved tune (GET /api/lab/runs/{id}): show it as if it had just finished. The page must be open first.
+    function showRun(record) {
+        if (!record || !record.result || !ctx) return;
+        const params = record.params && typeof record.params === 'object' ? record.params : {};
+        const hash = sameRules(params, draft) ? draft.hash : (record.strategy_hash || UNKNOWN_RULES);
+        result = record.result;
+        shownJob = record.run_id || '';
+        shownParams = params;
+        shownHash = hash;
+        shownDraftName = (params.strategy && params.strategy.name)
+            || (draft.strategy && draft.strategy.name) || '';
+        sort = null;
+        ctx.markRun(PAGE_ID, hash);
+        showStatus('', '');
+        renderResult();
+    }
+
     // ---- wiring ----
     function wire() {
         $('labTnRun').addEventListener('click', run);
@@ -1235,5 +1255,6 @@
         countRuns: countRuns,
         onTriesChange: onTriesChange,
         applyKnobs: applyKnobs,
+        showRun: showRun,
     };
 })();
