@@ -60,6 +60,38 @@ def test_copy_new_and_delete(client):
     assert "Blank" not in _names(client)
 
 
+def test_new_draft_refuses_an_existing_name(client):
+    client.put("/api/lab/drafts/MyStrategy", json=_strat())
+    before = client.get("/api/lab/drafts").json()["drafts"]
+    r = client.post("/api/lab/drafts/new", json={"name": "MyStrategy"})
+    assert r.status_code == 409
+    assert "MyStrategy" in r.json()["detail"] and "already exists" in r.json()["detail"]
+    assert client.get("/api/lab/drafts").json()["drafts"] == before   # untouched
+    r = client.post("/api/lab/drafts/new", json={"name": ["x"]})
+    assert r.status_code == 400 and "name" in r.json()["detail"]
+    # The normal UI flow (no name) still generates a fresh name.
+    assert client.post("/api/lab/drafts/new", json={}).status_code == 200
+
+
+@pytest.mark.parametrize("body", [
+    {"on_clash": "rename", "new_name": 123},
+    {"on_clash": "rename", "new_name": ["x"]},
+    {"new_name": {"x": 1}},
+])
+def test_promote_non_string_new_name_is_400(client, body):
+    client.put("/api/lab/drafts/MyStrategy", json=_strat())
+    r = client.post("/api/lab/drafts/MyStrategy/promote", json=body)
+    assert r.status_code == 400 and "new_name" in r.json()["detail"]
+    assert "MyStrategy" not in server.state.strategies
+
+
+@pytest.mark.parametrize("bad", [["MyStrategy"], {"name": "MyStrategy"}, 5, None])
+def test_copy_non_string_live_name_is_400(client, bad):
+    r = client.post("/api/lab/drafts/copy", json={"live_name": bad})
+    assert r.status_code == 400 and "live_name" in r.json()["detail"]
+    assert _names(client) == set()
+
+
 def test_promote_writes_live_disarmed_and_updates_state(client):
     s = _strat(); s["armed"] = True; s["auto_execute"] = True
     client.put("/api/lab/drafts/MyStrategy", json=s)

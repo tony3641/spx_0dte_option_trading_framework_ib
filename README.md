@@ -199,8 +199,8 @@ hold-out guard.
   **held-out span** shown beside them and never ranked on. Fewer than **40** replayed days
   (`MIN_DAYS = 40`) are not split and a notice says so; a day the strategy's schedule skips or
   the data excludes stays in the day table but counts in neither span nor the minimum. **Use all
-  days for ranking** (under Run settings on Replay and Tune) turns the guard off and labels the
-  results not held out. On Monte Carlo the guard is a seed guard: the ranking seed plus two
+  days for ranking** (on Replay under Run settings, and on Tune) turns the guard off and labels
+  the results not held out. On Monte Carlo the guard is a seed guard: the ranking seed plus two
   held-out seeds (seed+1, seed+2). The guard reduces over-fitting and does not remove it; replay
   stop results are optimistic in both spans.
 
@@ -516,12 +516,13 @@ It is read-only: nothing here touches IB orders.
     is chosen) and **Import CSV** (drop files or pick them, choose SPX or VIX1D and whether the
     times are bar open or bar close; the box shows `added / duplicates / dropped` when it
     finishes). A running job shows its progress and a Cancel button, and a page reload picks it up
-    again through `GET /api/lab/jobs/active`. Box 2 fits the fill calibration from statements
-    dropped again (`fillcal` job, the same `fillcal.build`) and box 3 runs the price check
-    (`validate` job, the same `replay_report.validate`) into `replay_validation.html`, served at
-    `/api/lab/reports/{name}`; both delete the uploaded statements when the job ends. The
-    `tune` job kind (`sim/lab_jobs.py`, `sim/tune_spec.py`) builds named-knob variants on the
-    same replay days or on the Monte Carlo; the Tune page drives it (see "Strategy Lab" above).
+    again through `GET /api/lab/jobs/active`. Box 2 fits the fill calibration from the statements
+    dropped in it (`fillcal` job, the same `fillcal.build`) and box 3 runs the price check from
+    statements dropped again (`validate` job, the same `replay_report.validate`) into
+    `replay_validation.html`, served at `/api/lab/reports/{name}`; both delete the uploaded
+    statements when the job ends. The `tune` job kind (`sim/lab_jobs.py`, `sim/tune_spec.py`)
+    builds named-knob variants on the same replay days or on the Monte Carlo; the Tune page
+    drives it (see "Strategy Lab" above).
   - A day is excluded when it misses more than 5% of its SPX bars or has no VIX1D. Half
     days (13:00 close), FOMC and NFP days stay in the store: each strategy's own schedule
     (`run_days`, `short_day_enabled`, `run_on_fomc`, `run_on_nfp`) decides, as live.

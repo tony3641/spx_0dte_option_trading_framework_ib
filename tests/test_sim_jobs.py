@@ -285,6 +285,38 @@ def test_start_run_inline_keys_reach_pipeline_but_not_config(monkeypatch):
     assert "strategy" not in jobs._registry[job["job_id"]]
 
 
+def test_inline_child_root_is_refused_before_any_run(monkeypatch):
+    """An inline child draft cannot run as a stand-alone Monte Carlo root (the job and
+    /api/sim/run refuse it; only inline overrides carrying a child root are refused)."""
+    def not_called(*args, **kwargs):
+        raise AssertionError("a child strategy must not run as a stand-alone root")
+    monkeypatch.setattr(jobs, "execute_pipeline", not_called)
+    body = {"strategy_name": "MyChild", "source": "csv", "csv_path": FIXTURE, "n_paths": 10,
+            "strategy": _inline("MyChild", 2.0, parent_name="MyStrategy")}
+    with pytest.raises(ValueError) as err:
+        jobs.start_run(body)
+    assert "child of 'MyStrategy'" in str(err.value)
+    assert jobs._busy is None and jobs._registry == {}
+
+
+@pytest.mark.parametrize(("strategy", "children", "needle"), [
+    ("not-a-dict", None, "strategy must be an object"),
+    ({"name": "T"}, None, "missing the field"),
+    (_inline("T"), {"kid": 1}, "children must be a list"),
+    (_inline("T"), ["not-a-dict"], "child 1 must be an object"),
+    (_inline("T"), [{"name": "Kid"}], "child 1 is missing the field"),
+])
+def test_inline_malformed_strategy_is_a_value_error(strategy, children, needle):
+    body = {"strategy_name": "T", "source": "csv", "csv_path": FIXTURE, "n_paths": 10,
+            "strategy": strategy}
+    if children is not None:
+        body["children"] = children
+    with pytest.raises(ValueError) as err:
+        jobs.start_run(body)
+    assert needle in str(err.value)
+    assert jobs._busy is None and jobs._registry == {}
+
+
 def test_claim_slot_busy_message():
     jobs.claim_slot("j1")
     with pytest.raises(RuntimeError, match="a simulation job is already running"):

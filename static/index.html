@@ -635,13 +635,17 @@
             <input id="simKList" placeholder="0.4, 0.6, 0.8"></label>
           </details>
           <div class="sim-actions">
-            <button id="simRun" class="sim-run-btn">Run</button>
+            <button id="simRun" class="sim-run-btn" aria-describedby="simWhy">Run</button>
+            <span class="help" tabindex="0" aria-label="Run explanation">?
+              <span class="tooltip" role="tooltip">Run the Monte Carlo for the selected draft. A child draft cannot be run on its own: select or create its parent instead, because a child's entries depend on its parent and the run would not mean anything on its own.</span>
+            </span>
             <button id="simCancel" disabled>Cancel</button>
             <button id="simClear">Clear</button>
             <span class="help" tabindex="0" aria-label="Clear report explanation">?
               <span class="tooltip" role="tooltip">Wipes the report back to its initial blank state &mdash; charts, tiles, sweep table, status. Your form inputs are kept. A run already in flight keeps running on the server; every new Run also starts from a blank report automatically.</span>
             </span>
           </div>
+          <div class="lab-why" id="simWhy" role="status"></div>
           <div class="sim-progress-wrap"><div id="simProgress"></div></div>
           <div id="simStatus" class="sim-status"></div>
           <div id="simDataInfo" class="sim-datainfo"></div>
@@ -1074,7 +1078,7 @@
               <div class="lab-job-msg" id="labCostsJobMsg"></div>
               <div class="lab-row">
                 <button type="button" id="labCostsJobCancel">Cancel</button>
-                <span class="help" tabindex="0" aria-label="Cancel fit explanation">?<span class="tooltip" role="tooltip">Stop the running fit. The uploaded statements are deleted and no calibration is kept from this run. A calibration already stored before the fit stays as it was.</span></span>
+                <span class="help" tabindex="0" aria-label="Cancel fit explanation">?<span class="tooltip" role="tooltip">Stop the running fit. The step being computed finishes first, then the cancel takes effect: the uploaded statements are deleted, nothing from this run is saved, and a calibration already stored before the fit stays as it was.</span></span>
               </div>
               <div class="lab-faint" id="labCostsJobHint"></div>
             </div>
@@ -1106,7 +1110,7 @@
               <div class="lab-job-msg" id="labCheckJobMsg"></div>
               <div class="lab-row">
                 <button type="button" id="labCheckJobCancel">Cancel</button>
-                <span class="help" tabindex="0" aria-label="Cancel check explanation">?<span class="tooltip" role="tooltip">Stop the running price check. The uploaded statements are deleted and no report is written for this run. A report from an earlier check stays as it was.</span></span>
+                <span class="help" tabindex="0" aria-label="Cancel check explanation">?<span class="tooltip" role="tooltip">Stop the running price check. The step being computed finishes first, then the cancel takes effect: the uploaded statements are deleted, no report is written for this run, and a report from an earlier check stays as it was.</span></span>
               </div>
               <div class="lab-faint" id="labCheckJobHint"></div>
             </div>

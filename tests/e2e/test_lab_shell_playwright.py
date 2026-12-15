@@ -203,6 +203,58 @@ def test_promote_flow_with_name_clash(browser_env):
         browser.close()
 
 
+def test_promote_over_armed_live_disables_overwrite_with_reason(browser_env):
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.select_option("#labCopySelect", "MyStrategy")
+        page.click("#labCopy")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        page.click("#labPromote")
+        page.wait_for_selector("#labPromoteModal", state="visible")
+        assert page.is_disabled("#labPromoteOverwrite")
+        assert "armed" in page.inner_text("#labPromoteOverwriteWhy")
+        assert "MyStrategy" in page.inner_text("#labPromoteOverwriteWhy")
+        assert page.is_checked("#labPromoteRename")
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_promote_posts_the_draft_the_dialog_was_opened_for(browser_env):
+    """Changing the header picker behind the open promote dialog must not promote the other
+    draft: the dialog posts to the draft it was opened for."""
+    p, url = browser_env
+    browser, page, errors = _open(p, url)
+    try:
+        _go_lab(page)
+        page.select_option("#labCopySelect", "MyStrategy")
+        page.click("#labCopy")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 1")
+        page.click("#labCopy")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length === 2")
+        page.select_option("#labPicker", "MyStrategy")
+        page.click("#labPromote")
+        page.wait_for_selector("#labPromoteModal", state="visible")
+        assert page.input_value("#labPromoteName") == "MyStrategy-live"
+        # Keyboard/programmatic picker change while the modal is open.
+        page.evaluate(
+            "() => { const s = document.getElementById('labPicker'); s.value = 'MyStrategy-2';"
+            " s.dispatchEvent(new Event('change', { bubbles: true })); }")
+        page.wait_for_function("() => document.getElementById('labPicker').value === 'MyStrategy-2'")
+        page.click("#labPromoteConfirm")
+        page.wait_for_function(
+            "() => (state.strategies || []).some(s => s.name === 'MyStrategy-live')",
+            timeout=10000)
+        drafts = _drafts(url)
+        assert drafts["MyStrategy"]["promoted"] == "MyStrategy-live"
+        assert drafts["MyStrategy-2"]["promoted"] is None
+        assert not errors
+    finally:
+        browser.close()
+
+
 def test_delete_draft_asks_for_confirmation(browser_env):
     p, url = browser_env
     browser, page, errors = _open(p, url)

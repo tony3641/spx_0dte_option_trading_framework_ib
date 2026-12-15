@@ -7,6 +7,7 @@
     let pollTimer = null;
     let pollFailures = 0;   // consecutive status-fetch failures (bounded retry in poll())
     let activeJobId = null;
+    let currentDraft = null; // the selected Lab draft, as handed over by draftChanged()
 
     const $ = (id) => document.getElementById(id);
 
@@ -56,8 +57,33 @@
         };
     }
 
+    // A child's entries depend on its parent: the replay and tune pages and the jobs refuse
+    // a child named on its own, so the Monte Carlo page does too. Run is off with the reason
+    // and a hint to select or create the parent.
+    function childReason(draft) {
+        const s = draft && draft.strategy;
+        if (!s || !s.parent_name) return '';
+        return '\'' + s.name + '\' is a child of \'' + s.parent_name + '\'; run its parent, which runs the ' +
+            'whole family. Select or create \'' + s.parent_name + '\' (top left).';
+    }
+
+    function updateRunEnabled() {
+        const reason = childReason(currentDraft);
+        const why = $('simWhy');
+        if (why) why.textContent = reason;
+        if ($('simRun')) $('simRun').disabled = !!reason || pollTimer !== null;
+    }
+
     async function run() {
         const draft = StrategyLab.getDraft();
+        currentDraft = draft;
+        const childWhy = childReason(draft);
+        if (childWhy) {
+            $('simStatus').className = 'sim-status error';
+            $('simStatus').textContent = childWhy;
+            updateRunEnabled();
+            return;
+        }
         if (!draft.strategy) {
             $('simStatus').className = 'sim-status error';
             $('simStatus').textContent = 'Select or create a draft first (picker above).';
@@ -87,7 +113,7 @@
         } catch (err) {
             $('simStatus').className = 'sim-status error';
             $('simStatus').textContent = String(err.message || err);
-            $('simRun').disabled = false;
+            updateRunEnabled();
             $('simCancel').disabled = true;
         }
     }
@@ -127,7 +153,7 @@
             if (terminal) {
                 clearInterval(pollTimer);
                 pollTimer = null;
-                $('simRun').disabled = false;
+                updateRunEnabled();
                 $('simCancel').disabled = true;
                 if (state && state.state === 'error') $('simStatus').className = 'sim-status error';
             }
@@ -136,7 +162,8 @@
 
     async function cancel() {
         clearInterval(pollTimer);
-        $('simRun').disabled = false;
+        pollTimer = null;
+        updateRunEnabled();
         $('simCancel').disabled = true;
         if (activeJobId) await fetch(`/api/sim/cancel/${activeJobId}`, { method: 'POST' });
     }
@@ -171,7 +198,7 @@
         $('simStatus').className = 'sim-status';
         $('simStatus').textContent = '';
         $('simExport').disabled = true;
-        $('simRun').disabled = false;
+        updateRunEnabled();
         $('simCancel').disabled = true;
         StrategyLab.markRun('mc', null);
         refreshStale();
@@ -184,8 +211,10 @@
 
     // Called by the Lab page when the selected draft or its rules change.
     function draftChanged(draft) {
+        currentDraft = draft;
         $('simChildrenRow').style.display = draft && draft.children.length ? '' : 'none';
         if (!(draft && draft.children.length)) $('simWithChildren').checked = false;
+        updateRunEnabled();
         refreshStale();
     }
 
@@ -497,6 +526,7 @@
         $('simClear').addEventListener('click', clearReport);
         $('simExport').addEventListener('click', exportReport);
         $('simRebuildPricing').addEventListener('click', rebuildPricing);
+        updateRunEnabled();
     }
 
     document.addEventListener('DOMContentLoaded', init);

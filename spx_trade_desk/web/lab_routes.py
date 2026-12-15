@@ -87,14 +87,21 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
     @router.post("/drafts/new")
     def new_draft(body: dict = Body(default={})):
         drafts = lab_store.load_drafts()
-        d = lab_store.new_draft(drafts, (body or {}).get("name"))
+        name = (body or {}).get("name")
+        if name is not None and not isinstance(name, str):
+            return _err(400, "name must be a string.")
+        if name and name in drafts:
+            return _err(409, f"A draft named '{name}' already exists.")
+        d = lab_store.new_draft(drafts, name)
         lab_store.save_drafts(None, drafts)
         return {"name": d.strategy.name}
 
     @router.post("/drafts/copy")
     def copy_draft(body: dict = Body(...)):
         drafts = lab_store.load_drafts()
-        live_name = body.get("live_name", "")
+        live_name = (body or {}).get("live_name", "")
+        if not isinstance(live_name, str):
+            return _err(400, "live_name must be a string.")
         try:
             made = lab_store.copy_from_live(get_state().strategies, live_name, drafts)
         except KeyError:
@@ -121,11 +128,16 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
     async def promote_draft(name: str, body: dict = Body(default={})):
         state = get_state()
         body = body or {}
+        on_clash = body.get("on_clash", "refuse")
+        new_name = body.get("new_name")
+        if not isinstance(on_clash, str):
+            return _err(400, "on_clash must be a string.")
+        if new_name is not None and not isinstance(new_name, str):
+            return _err(400, "new_name must be a string.")
         drafts = lab_store.load_drafts()
         try:
             strategies = lab_store.promote(
-                drafts, name, state.strategies,
-                on_clash=body.get("on_clash", "refuse"), new_name=body.get("new_name"))
+                drafts, name, state.strategies, on_clash=on_clash, new_name=new_name)
         except lab_store.PromoteError as e:
             return _err(409, str(e))
         for s in strategies:

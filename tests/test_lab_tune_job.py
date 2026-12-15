@@ -314,6 +314,27 @@ def test_tune_job_bad_params_are_plain_refusals(caplog):
     assert _slot_is_free()
 
 
+@pytest.mark.parametrize("evaluate_on", ["replay", "mc"])
+def test_tune_job_refuses_a_child_root_for_every_evaluation(monkeypatch, caplog,
+                                                           evaluate_on):
+    """A child's entries depend on its parent; the tune job must refuse a child root on
+    Monte Carlo as well as on replay, before any compute, in the command line's words."""
+    called = []
+    monkeypatch.setattr(tune, "run_experiment", lambda *a, **k: called.append(1))
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger=lab_jobs.logger.name)
+    job_id, status = _run(evaluate_on=evaluate_on, strategy=_child().to_dict(), mc={})
+    assert status["state"] == "error"
+    assert status["message"] == "strategy 'MyChild' is a child of 'MyStrategy'; tune its parent"
+    assert called == []
+    records = [r for r in caplog.records if r.name == lab_jobs.logger.name]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].exc_info is None
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)                    # nothing was saved
+    assert _slot_is_free()
+
+
 def test_tune_job_reports_progress_from_zero_to_one(monkeypatch, tmp_path):
     monkeypatch.setattr(holdout, "MIN_DAYS", 8)
     seen = []

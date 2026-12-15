@@ -49,6 +49,11 @@ def test_new_draft_defaults(tmp_path):
     assert d.source is None and d.promoted is None and d.created
     assert new_draft(drafts).strategy.name == "New 2"
     assert new_draft(drafts, "Mine").strategy.name == "Mine"
+    with pytest.raises(ValueError, match="already exists"):
+        new_draft(drafts, "Mine")
+    with pytest.raises(ValueError, match="string"):
+        new_draft(drafts, ["Mine"])
+    assert drafts["Mine"].strategy.name == "Mine"
 
 
 def test_copy_from_live_names_and_children():
@@ -98,6 +103,14 @@ def test_promote_clash_rules():
     assert out[0].name == "MyStrategy-v2"
     assert out[1].name == "MyChild-2" and out[1].parent_name == "MyStrategy-v2"
     assert all(not s.armed and not s.auto_execute for s in out)
+
+
+def test_promote_rename_new_name_must_be_a_string():
+    drafts = {}
+    new_draft(drafts, "MyStrategy")
+    for bad in (123, ["x"], {"x": 1}):
+        with pytest.raises(PromoteError, match="Rename needs a new name"):
+            promote(drafts, "MyStrategy", {}, on_clash="rename", new_name=bad)
 
 
 def test_promote_rejects_invalid_tree():

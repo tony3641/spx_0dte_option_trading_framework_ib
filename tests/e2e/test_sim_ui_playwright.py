@@ -398,6 +398,49 @@ def test_run_uses_draft_not_live(server_url):
         _restore(prev)
 
 
+def test_a_child_draft_is_not_run_on_its_own(server_url):
+    """A child's entries depend on its parent. Replay and Tune refuse a child draft named on
+    its own; the Monte Carlo page turns Run off with the same kind of reason and hint."""
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            _open_mc(page, server_url)
+            drafts = {d["name"]: d for d in _api(server_url, "/api/lab/drafts")["drafts"]}
+            child = json.loads(json.dumps(drafts["Main"]["strategy"]))
+            child["name"] = "MainChild"
+            child["parent_name"] = "Main"
+            _api(server_url, "/api/lab/drafts/MainChild", "PUT", child)
+            page.evaluate("() => StrategyLab.onShow()")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#labPicker option').length >= 2", timeout=10_000)
+            starts = []
+            page.on("request", lambda r: starts.append(r.url)
+                    if r.method == "POST" and r.url.endswith("/api/sim/run") else None)
+            page.select_option("#labPicker", "MainChild")
+            page.wait_for_function("() => document.getElementById('simRun').disabled")
+            why = page.inner_text("#simWhy")
+            assert "'MainChild' is a child of 'Main'" in why
+            assert "run its parent, which runs the whole family" in why
+            assert "Select or create 'Main' (top left)" in why
+            tip = page.locator("#simRun + .help .tooltip").text_content()
+            assert "child draft cannot be run on its own" in tip
+            page.click("#simRun", force=True)
+            page.wait_for_timeout(300)
+            assert starts == []
+            # Selecting the parent turns Run back on and clears the reason.
+            page.select_option("#labPicker", "Main")
+            page.wait_for_function("() => !document.getElementById('simRun').disabled")
+            assert page.inner_text("#simWhy").strip() == ""
+            assert not errors
+            browser.close()
+    finally:
+        _restore(prev)
+
+
 def test_edit_marks_results_stale(server_url):
     prev = _proactor()
     try:

@@ -92,6 +92,21 @@ def _no_statement_left(tmp_path):
     assert list((tmp_path / "scratch").glob("lab-job-*")) == []
 
 
+NO_STATEMENT_TRADES = ("No SPXW option spread trades were found in the uploaded files. "
+                       "Drop IBKR Activity Statement CSVs with SPXW option trades.")
+
+
+def _history_csv_upload():
+    """A valid CSV that is not an IBKR Activity Statement (no SPXW option trades)."""
+    data = b"ts,open,high,low,close\n2030-06-03 09:30:00,100,101,99,100\n"
+    upload_id, _ = uploads.store([_file("prices.csv", data)], "statements")
+    return upload_id
+
+
+def _job_records(caplog):
+    return [r for r in caplog.records if r.name == lab_jobs.logger.name]
+
+
 # ---- the fillcal job --------------------------------------------------------------------
 
 def test_fillcal_job_writes_calibration_and_deletes_upload(api, tmp_path):
@@ -237,6 +252,120 @@ def test_uploads_gone_after_failure(tmp_path, caplog):
     job_records = [r for r in caplog.records if r.name == "spx_trade_desk.sim.lab_jobs"]
     assert len(job_records) == 2
     assert all(r.levelno == logging.ERROR and not r.exc_info for r in job_records)
+
+
+# ---- wrong-type statements and cancel ---------------------------------------------------
+
+def test_wrong_type_statement_csv_is_refused_without_writing(tmp_path, caplog):
+    """A history CSV has no SPXW spread trades: both jobs refuse it with a plain message
+    instead of fitting a no-sample calibration or writing an empty report."""
+    report = resources.REPORT_OUTPUT_DIR / replay_report.REPORT_NAME
+    # fillcal with no stored calibration: refused, nothing written.
+    caplog.set_level(logging.DEBUG, logger=lab_jobs.logger.name)
+    upload_id = _history_csv_upload()
+    job_id = lab_jobs.start_job("fillcal", {"upload_id": upload_id})["job_id"]
+    status = _wait_terminal(job_id)
+    assert status["state"] == "error"
+    assert status["message"] == NO_STATEMENT_TRADES
+    assert not fillcal.FILL_CALIBRATION_PATH.exists()
+    assert not report.exists()
+    _no_statement_left(tmp_path)
+    records = _job_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].exc_info is None and NO_STATEMENT_TRADES in records[0].getMessage()
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)
+
+    # With an earlier calibration stored: fillcal leaves it untouched, validate writes no report.
+    fillcal.save_calibration(_cal(slip=3.0))
+    old_bytes = fillcal.FILL_CALIBRATION_PATH.read_bytes()
+    caplog.clear()
+    upload_id = _history_csv_upload()
+    job_id = lab_jobs.start_job("fillcal", {"upload_id": upload_id,
+                                            "holdout": "none"})["job_id"]
+    status = _wait_terminal(job_id)
+    assert status["state"] == "error" and status["message"] == NO_STATEMENT_TRADES
+    assert fillcal.FILL_CALIBRATION_PATH.read_bytes() == old_bytes
+    _no_statement_left(tmp_path)
+    records = _job_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].exc_info is None
+
+    caplog.clear()
+    upload_id = _history_csv_upload()
+    job_id = lab_jobs.start_job("validate", {"upload_id": upload_id})["job_id"]
+    status = _wait_terminal(job_id)
+    assert status["state"] == "error"
+    assert status["message"] == NO_STATEMENT_TRADES
+    assert not status["message"].startswith("validate failed")
+    assert not report.exists()
+    assert fillcal.FILL_CALIBRATION_PATH.read_bytes() == old_bytes
+    _no_statement_left(tmp_path)
+    records = _job_records(caplog)
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert records[0].exc_info is None and NO_STATEMENT_TRADES in records[0].getMessage()
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)
+
+    # An earlier report is left untouched as well.
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("earlier report", encoding="utf-8")
+    upload_id = _history_csv_upload()
+    job_id = lab_jobs.start_job("validate", {"upload_id": upload_id})["job_id"]
+    assert _wait_terminal(job_id)["message"] == NO_STATEMENT_TRADES
+    assert report.read_text(encoding="utf-8") == "earlier report"
+    _no_statement_left(tmp_path)
+
+
+def test_fillcal_cancel_during_fit_keeps_the_stored_calibration(tmp_path, monkeypatch):
+    fillcal.save_calibration(_cal(slip=3.0))
+    old_bytes = fillcal.FILL_CALIBRATION_PATH.read_bytes()
+    stmt = _statement(tmp_path)
+    real_build = fillcal.build
+
+    def build_then_cancel(*args, **kwargs):
+        cal = real_build(*args, **kwargs)
+        lab_jobs.cancel(lab_jobs.active_job()["job_id"])
+        return cal
+
+    monkeypatch.setattr(fillcal, "build", build_then_cancel)
+    upload_id = _upload_statements([stmt])
+    job_id = lab_jobs.start_job("fillcal", {"upload_id": upload_id})["job_id"]
+    status = _wait_terminal(job_id)
+    assert status["state"] == "cancelled"
+    assert fillcal.FILL_CALIBRATION_PATH.read_bytes() == old_bytes
+    _no_statement_left(tmp_path)
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)
+
+
+@pytest.mark.parametrize("existing", [None, "earlier report"])
+def test_validate_cancel_during_validation_writes_no_report(tmp_path, monkeypatch, existing):
+    fillcal.save_calibration(_cal())
+    report = resources.REPORT_OUTPUT_DIR / replay_report.REPORT_NAME
+    if existing is not None:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(existing, encoding="utf-8")
+    stmt = _statement(tmp_path)
+    real_validate = replay_report.validate
+
+    def validate_then_cancel(*args, **kwargs):
+        result = real_validate(*args, **kwargs)
+        lab_jobs.cancel(lab_jobs.active_job()["job_id"])
+        return result
+
+    monkeypatch.setattr(replay_report, "validate", validate_then_cancel)
+    upload_id = _upload_statements([stmt])
+    job_id = lab_jobs.start_job("validate", {"upload_id": upload_id})["job_id"]
+    status = _wait_terminal(job_id)
+    assert status["state"] == "cancelled"
+    if existing is None:
+        assert not report.exists()
+    else:
+        assert report.read_text(encoding="utf-8") == existing
+    _no_statement_left(tmp_path)
+    with pytest.raises(KeyError):
+        lab_jobs.load_run(job_id)
 
 
 # ---- the routes -------------------------------------------------------------------------

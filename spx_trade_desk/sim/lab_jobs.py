@@ -32,11 +32,14 @@ the Data & costs drawer.
 
 And ``fillcal`` / ``validate``: both read a ``statements`` upload, which is moved into the
 job's temp dir and deleted again in a ``finally`` (on success and failure; a bad parameter
-or a missing calibration is refused before the upload is touched). ``fillcal`` fits
-``sim.fillcal.build`` (writing its ``FILL_CALIBRATION_PATH`` resolved at call time) and
-returns the summary ``{commission_open, commission_close, slippage_ticks, months_fit,
-months_held_out}``. ``validate`` runs ``sim.replay_report.validate`` against the stored
-calibration (none: a plain refusal in ``validate``'s own words) and writes its HTML report
+or a missing calibration is refused before the upload is touched, and an upload with no
+parsed SPXW option spread trades is refused with a plain message before anything is fitted,
+validated or written). ``fillcal`` fits ``sim.fillcal.build`` into the job's temp dir and
+installs the calibration at ``fillcal.FILL_CALIBRATION_PATH`` (resolved at call time) only
+when the job was not cancelled, returning the summary ``{commission_open, commission_close,
+slippage_ticks, months_fit, months_held_out}``. ``validate`` runs
+``sim.replay_report.validate`` against the stored calibration (none: a plain refusal in
+``validate``'s own words) and, only when the job was not cancelled, writes its HTML report
 under ``resources.REPORT_OUTPUT_DIR`` (resolved at call time), returning ``{pills, report}``
 with a small flat dict of headline numbers and the report's file name.
 
@@ -1020,6 +1023,9 @@ def _run_tune(params: dict, ctx: JobContext) -> dict:
         raise JobRefused("evaluate_on must be replay or mc")
     use_holdout = _flag(params, "holdout", True)
     strategy = _load_strategy(params.get("strategy"), "strategy")
+    if strategy.parent_name:          # the command line's refusal, word for word (sim/tune.py)
+        raise JobRefused(f"strategy {strategy.name!r} is a child of {strategy.parent_name!r}; "
+                         f"tune its parent")
     raw_children = _option(params, "children", [])
     if not isinstance(raw_children, list):
         raise JobRefused("children must be a list of strategies")
@@ -1084,7 +1090,16 @@ def _run_tune(params: dict, ctx: JobContext) -> dict:
 
 _NO_FILL_CALIBRATION = ("no fill calibration: run 'python -m spx_trade_desk.sim.fillcal "
                         "build --statement ...' first")
+_NO_STATEMENT_TRADES = ("No SPXW option spread trades were found in the uploaded files. "
+                        "Drop IBKR Activity Statement CSVs with SPXW option trades.")
 _STATEMENT_PURPOSE = "statements"
+
+
+def _require_statement_trades(files: List[Path]) -> None:
+    """Refuse an upload that yields no SPXW option spread trades (a history or other
+    wrong-type CSV) before anything is fitted, validated or written."""
+    if len(fillcal.load_fills([str(p) for p in files])) == 0:
+        raise JobRefused(_NO_STATEMENT_TRADES)
 
 
 def calibration_summary(cal) -> dict:
@@ -1111,9 +1126,12 @@ def _run_fillcal(params: dict, ctx: JobContext) -> dict:
     uploaded IBKR Activity Statement CSVs with ``sim.fillcal.build`` and return its summary.
 
     ``holdout`` defaults to ``odd-months``; anything outside ``fillcal.HOLDOUTS`` is refused
-    before the upload is consumed, so the files wait for a corrected retry. The upload is
-    moved into the job's temp dir and removed however the job ends; nothing names the files
-    in progress, logs or the persisted run."""
+    before the upload is consumed, so the files wait for a corrected retry. An upload with no
+    parsed SPXW option spread trades is refused before the fit. The calibration is built in
+    the job's temp dir and installed at ``fillcal.FILL_CALIBRATION_PATH`` only when the job
+    was not cancelled, so a cancel leaves any previously stored calibration unchanged. The
+    upload is moved into the job's temp dir and removed however the job ends; nothing names
+    the files in progress, logs or the persisted run."""
     holdout = _option(params, "holdout", "odd-months")
     if not isinstance(holdout, str) or holdout not in fillcal.HOLDOUTS:
         raise JobRefused(f"holdout must be one of: {', '.join(fillcal.HOLDOUTS)}")
@@ -1121,7 +1139,14 @@ def _run_fillcal(params: dict, ctx: JobContext) -> dict:
         return {}
     with consumed_upload(params, ctx, _STATEMENT_PURPOSE) as files:
         ctx.progress(0.0, f"Fitting fill calibration from {_file_count(len(files))}")
-        cal = fillcal.build([str(p) for p in files], holdout=holdout)
+        _require_statement_trades(files)
+        if ctx.cancelled():
+            return {}
+        staged = Path(ctx.tmpdir) / "fill_calibration.json"
+        cal = fillcal.build([str(p) for p in files], out=staged, holdout=holdout)
+        if ctx.cancelled():
+            return {}
+        fillcal.save_calibration(cal, fillcal.FILL_CALIBRATION_PATH)
     ctx.progress(1.0, "Fill calibration written")
     return calibration_summary(cal)
 
@@ -1153,21 +1178,28 @@ def _run_validate(params: dict, ctx: JobContext) -> dict:
     ``resources.REPORT_OUTPUT_DIR`` (resolved at call time), returning ``{pills, report}``.
 
     With no stored calibration the job is a plain refusal in ``validate``'s own words, checked
-    before the upload is consumed so the files wait for a retry after ``fillcal`` runs. The
-    upload is moved into the job's temp dir and removed however the job ends; progress,
-    logs and the persisted run carry no statement text."""
+    before the upload is consumed so the files wait for a retry after ``fillcal`` runs. An
+    upload with no parsed SPXW option spread trades is refused before validation. Cancel is
+    observed when ``validate`` returns: a cancelled job writes no report (an earlier report is
+    left as it was). The upload is moved into the job's temp dir and removed however the job
+    ends; progress, logs and the persisted run carry no statement text."""
     if ctx.cancelled():
         return {}
     if fillcal.load_calibration() is None:
         raise JobRefused(_NO_FILL_CALIBRATION)
     with consumed_upload(params, ctx, _STATEMENT_PURPOSE) as files:
         ctx.progress(0.0, f"Validating {_file_count(len(files))} against the fill calibration")
+        _require_statement_trades(files)
+        if ctx.cancelled():
+            return {}
         try:
             result = replay_report.validate([str(p) for p in files])
         except ValueError as e:
             if str(e).startswith("no fill calibration"):
                 raise JobRefused(_NO_FILL_CALIBRATION) from None
             raise                           # unexpected: _failure_message hides it (upload job)
+        if ctx.cancelled():
+            return {}
         ctx.progress(0.9, "Writing the validation report")
         out_dir = Path(resources.REPORT_OUTPUT_DIR)      # resolved at call time
         report = replay_report.write_report(result, out_dir=out_dir)

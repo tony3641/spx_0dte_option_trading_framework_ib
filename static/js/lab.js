@@ -381,7 +381,12 @@ const StrategyLab = (function () {
     }
 
     // ---- promote ----
-    function liveNames() { return ((typeof state !== 'undefined' && state.strategies) || []).map(s => s.name); }
+    function liveStrategies() {
+        const s = (typeof state !== 'undefined' && state.strategies) || [];
+        return Array.isArray(s) ? s : [];
+    }
+
+    function liveNames() { return liveStrategies().map(s => s.name); }
 
     function promoteKey(r) { return r ? r.name + ':' + r.hash : ''; }
 
@@ -417,15 +422,19 @@ const StrategyLab = (function () {
         const r = row(current);
         if (!r) return;
         const names = [r.name].concat(descendants(r.name).map(c => c.name));
-        const live = liveNames();
-        const clashes = names.filter(n => live.includes(n));
+        const liveByName = {};
+        liveStrategies().forEach(s => { liveByName[s.name] = s; });
+        const clashes = names.filter(n => Object.prototype.hasOwnProperty.call(liveByName, n));
+        const armedClash = clashes.find(n => liveByName[n] && liveByName[n].armed);
         let html = `<div>Promote <strong>${esc(r.name)}</strong>` +
             (names.length > 1 ? ` with ${names.length - 1} child ${names.length === 2 ? 'strategy' : 'strategies'}` : '') +
             ' to the live Strategies list. It arrives disarmed with auto-execute off.</div>';
         if (clashes.length) {
             html += `<div class="lab-error">A live strategy named "${esc(clashes[0])}" already exists.</div>` +
-                '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteOverwrite" value="overwrite"> Overwrite the live strategy (only allowed while it is disarmed)</label>' +
+                '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteOverwrite" value="overwrite"' +
+                (armedClash ? ' disabled' : '') + '> Overwrite the live strategy (only allowed while it is disarmed)</label>' +
                 '<span class="help" tabindex="0" aria-label="Overwrite explanation">?<span class="tooltip" role="tooltip">Replace the live strategy\'s rules with this draft\'s rules. It is only allowed while the live strategy is disarmed, and the promoted strategy always arrives disarmed with auto-execute off.</span></span>' +
+                (armedClash ? `<div class="lab-error" id="labPromoteOverwriteWhy">Overwrite is off: live strategy "${esc(armedClash)}" is armed. Disarm it on the Strategies tab before overwriting.</div>` : '') +
                 '<label class="lab-choice"><input type="radio" name="labClash" id="labPromoteRename" value="rename" checked> Rename the promoted draft</label>' +
                 '<span class="help" tabindex="0" aria-label="Rename explanation">?<span class="tooltip" role="tooltip">Promote this draft under a new live name instead of overwriting the live strategy that already has its name.</span></span>' +
                 `<label class="lab-choice">New name <input type="text" id="labPromoteName" value="${esc(r.name + '-live')}"></label>` +
@@ -462,6 +471,7 @@ const StrategyLab = (function () {
         const modalBody = $('labPromoteBody');
         modalBody.dataset.clash = clashes.length ? '1' : '';
         modalBody.dataset.check = check.status || 'unchecked';
+        modalBody.dataset.promoteDraft = r.name;       // post to the draft this dialog was opened for
         modalBody.innerHTML = html;
         const confirm = $('labPromoteConfirm');
         confirm.textContent = check.status === 'unchecked' ? 'Promote (unchecked)' : 'Promote (disarmed)';
@@ -472,23 +482,24 @@ const StrategyLab = (function () {
     }
 
     async function doPromote() {
-        const r = row(current);
-        if (!r) return;
-        const status = $('labPromoteBody').dataset.check || '';
+        const modalBody = $('labPromoteBody');
+        const name = modalBody.dataset.promoteDraft;
+        if (!name) return;
+        const status = modalBody.dataset.check || '';
         const ack = $('labPromoteAck');
         if (status === 'warn' && !(ack && ack.checked)) {
             $('labPromoteError').textContent = 'Tick the acknowledgement to promote despite the held-out warning.';
             return;
         }
         const body = { on_clash: 'refuse' };
-        if ($('labPromoteBody').dataset.clash) {
+        if (modalBody.dataset.clash) {
             const mode = document.querySelector('input[name="labClash"]:checked');
             body.on_clash = mode ? mode.value : 'refuse';
             if (body.on_clash === 'rename') body.new_name = $('labPromoteName').value.trim();
         }
         if (status === 'warn' && ack && ack.checked) body.acknowledged = true;
         try {
-            const out = await api('/drafts/' + encodeURIComponent(r.name) + '/promote', 'POST', body);
+            const out = await api('/drafts/' + encodeURIComponent(name) + '/promote', 'POST', body);
             $('labPromoteModal').classList.add('hidden');
             toast('Promoted ' + out.promoted.join(', ') + ' (disarmed). Arm it on the Strategies tab.', 'ok');
             await refresh();

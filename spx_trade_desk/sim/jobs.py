@@ -102,15 +102,38 @@ def release_slot(job_id: str) -> None:
             _busy = None
 
 
+def _inline_strategy(value, what: str):
+    """A Strategy from an inline dict; malformed input is a ValueError (HTTP 400), not a
+    500 from a missing key or a wrong type."""
+    from spx_trade_desk.strategy.models import Strategy
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be an object with the strategy's rules")
+    try:
+        return Strategy.from_dict(value)
+    except KeyError as e:
+        raise ValueError(f"{what} is missing the field {e}") from None
+    except (TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"{what} is not valid: {e}") from None
+
+
 def _inline_override(cfg_dict: dict):
     """Pop the optional inline ``strategy`` / ``children`` dicts (Strategy Lab drafts) off the
-    config dict and build Strategy objects; None when no inline strategy was given."""
-    from spx_trade_desk.strategy.models import Strategy
+    config dict and build Strategy objects; None when no inline strategy was given. A child
+    draft is refused as the root: its entries depend on its parent, so it cannot run on its
+    own (the Lab pages disable Run for one; this also guards direct API callers)."""
     strategy = cfg_dict.pop("strategy", None)
     children = cfg_dict.pop("children", None)
     if strategy is None:
         return None
-    return (Strategy.from_dict(strategy), [Strategy.from_dict(c) for c in (children or [])])
+    strat = _inline_strategy(strategy, "strategy")
+    if strat.parent_name:
+        raise ValueError(f"strategy {strat.name!r} is a child of {strat.parent_name!r}; "
+                         f"run its parent, which runs the whole family")
+    if children is not None and not isinstance(children, list):
+        raise ValueError("children must be a list of strategies")
+    kids = [_inline_strategy(child, f"child {i}")
+            for i, child in enumerate(children or [], 1)]
+    return (strat, kids)
 
 
 def start_run(cfg_dict: dict, state=None, ib=None) -> dict:

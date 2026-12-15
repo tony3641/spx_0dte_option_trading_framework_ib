@@ -87,12 +87,19 @@ def _free_name(base: str, taken) -> str:
 
 
 def new_draft(drafts: Dict[str, Draft], name: Optional[str] = None) -> Draft:
-    """A blank draft with the Strategies tab's "new strategy" defaults; added to ``drafts``."""
+    """A blank draft with the Strategies tab's "new strategy" defaults; added to ``drafts``.
+
+    An explicit name must be a string and must not already be a draft: creating a draft never
+    silently overwrites another one."""
+    if name is not None and not isinstance(name, str):
+        raise ValueError("name must be a string")
     if not name:
         n = len(drafts) + 1
         while f"New {n}" in drafts:
             n += 1
         name = f"New {n}"
+    elif name in drafts:
+        raise ValueError(f"A draft named '{name}' already exists.")
     d = Draft(strategy=Strategy(name=name, direction="bull_put", conditions=[]),
               created=_now())
     drafts[name] = d
@@ -115,7 +122,7 @@ def _tree(strategies: Dict[str, Strategy], name: str) -> List[Strategy]:
 def copy_from_live(live: Dict[str, Strategy], live_name: str,
                    drafts: Dict[str, Draft]) -> List[Draft]:
     """Copy a live strategy and its children into ``drafts``, disarmed; returns parent first."""
-    if live_name not in live:
+    if not isinstance(live_name, str) or live_name not in live:
         raise KeyError(live_name)
     taken = set(drafts)
     mapping: Dict[str, str] = {}
@@ -181,7 +188,7 @@ def promote(drafts: Dict[str, Draft], name: str, live: Dict[str, Strategy], *,
                 raise PromoteError(
                     f"Live strategy '{n}' is armed; disarm it before overwriting.")
     if on_clash == "rename":
-        if not new_name or not new_name.strip():
+        if not isinstance(new_name, str) or not new_name.strip():
             raise PromoteError("Rename needs a new name.")
         new_name = new_name.strip()
         if new_name in live:

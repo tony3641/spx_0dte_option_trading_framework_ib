@@ -556,11 +556,11 @@ const LabData = (function () {
             const keepsWhatWasDone = /^Cancelled after/.test(status.message || '');
             if (kind === 'fillcal') {
                 return { tone: 'note', text: keepsWhatWasDone ? status.message
-                    : 'Cancelled. The uploaded statements are deleted; a calibration already stored stays.' };
+                    : 'Cancelled. The compute step in flight finished before the cancel took effect. The uploaded statements are deleted; a calibration already stored stays as it was, and nothing from this run was saved.' };
             }
             if (kind === 'validate') {
                 return { tone: 'note', text: keepsWhatWasDone ? status.message
-                    : 'Cancelled. The uploaded statements are deleted and no report was written.' };
+                    : 'Cancelled. The compute step in flight finished before the cancel took effect. The uploaded statements are deleted and no report was written for this run; a report from an earlier check stays as it was.' };
             }
             return { tone: 'note', text: keepsWhatWasDone ? status.message : 'Cancelled. What was already saved stays in the store.' };
         }
