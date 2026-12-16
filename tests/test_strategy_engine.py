@@ -1347,7 +1347,7 @@ async def test_take_profit_loop_uses_fill_credit_and_spreads_held(monkeypatch, m
         {"strike": 4990.0, "right": "P", "side": "BOT", "price": 0.04, "orderId": 1},
     ]
     rt = eng.get_runtime(app_state, "WaveTest")
-    rt.trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1}
+    rt.trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 2}
     captured = {}
     async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
         captured.update(payload)
@@ -1366,3 +1366,87 @@ async def test_take_profit_loop_uses_fill_credit_and_spreads_held(monkeypatch, m
     assert captured.get("comboQuantity") == 2
     assert rt.trade["close_reason"] == "take_profit"
     assert "WaveTest" not in app_state.strategy_open_positions
+
+
+async def _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, positions, trade, executions=()):
+    """One pass of take_profit_loop over a WaveTest strategy; returns (payloads, runtime)."""
+    import spx_trade_desk.strategy.engine as eng
+    from spx_trade_desk.strategy.models import ExitRules
+    app_state.connected = True
+    strat = Strategy(name="WaveTest", direction="bull_put", conditions=[],
+                     exit_rules=ExitRules(take_profit=TakeProfit(mode="pct_credit", value=0.5)))
+    app_state.strategies = {"WaveTest": strat}
+    app_state.strategy_open_positions = {"WaveTest": cand.to_dict()}
+    app_state.positions = positions
+    app_state.executions = list(executions)
+    rt = eng.get_runtime(app_state, "WaveTest")
+    rt.trade = trade
+    placed = []
+    async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
+        placed.append(payload)
+        return {"data": {"status": "Submitted"}}
+    monkeypatch.setattr("spx_trade_desk.ib.orders.handle_place_order", fake_place)
+    calls = {"n": 0}
+    async def fake_sleep(_s):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(eng.asyncio, "sleep", fake_sleep)
+    async def bc(msg):
+        pass
+    await eng.take_profit_loop(mock_ib, app_state, bc)
+    return placed, rt
+
+
+@pytest.mark.asyncio
+async def test_tp_stale_leg_quote_does_not_close(monkeypatch, mock_ib, app_state):
+    from spx_trade_desk.core.config import CHAIN_QUOTE_MAX_AGE_S
+    # the fresh-looking mark 0.10 <= 0.15 would fire, but the long leg's quote is stale
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
+    app_state.chain_quotes_cache["strikes"][1]["put_age_s"] = CHAIN_QUOTE_MAX_AGE_S + 1.0
+    placed, rt = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(1),
+                                         {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1})
+    assert placed == []
+    assert rt.done is False and rt.trade.get("close_reason") is None
+    assert "WaveTest" in app_state.strategy_open_positions
+
+
+@pytest.mark.asyncio
+async def test_tp_closes_only_the_spreads_the_strategy_opened(monkeypatch, mock_ib, app_state):
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))   # mark 0.10
+    placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(5),
+                                        {"candidate": cand.to_dict(), "credit": 0.30, "qty": 3})
+    assert [p["comboQuantity"] for p in placed] == [3]
+
+
+@pytest.mark.asyncio
+async def test_tp_closes_all_held_when_the_opened_size_is_unknown(monkeypatch, mock_ib, app_state):
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
+    placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(5),
+                                        {"candidate": cand.to_dict(), "credit": 0.30, "qty": None})
+    assert [p["comboQuantity"] for p in placed] == [5]
+
+
+@pytest.mark.asyncio
+async def test_tp_negative_refreshed_credit_falls_back_to_entry_mid(monkeypatch, mock_ib, app_state):
+    # mismatched fills: short sold at 0.02, long bought at 0.10 -> refreshed credit -0.08;
+    # with the entry mid 0.30 the mark 0.14 <= 0.15 closes
+    cand = _tp_bull_put_state(app_state, (0.14, 0.16), (0.00, 0.02))
+    execs = [{"strike": 5000.0, "right": "P", "side": "SLD", "price": 0.02, "orderId": 1},
+             {"strike": 4990.0, "right": "P", "side": "BOT", "price": 0.10, "orderId": 1}]
+    trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1}
+    placed, rt = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(1),
+                                         trade, executions=execs)
+    assert trade["credit"] < 0
+    assert len(placed) == 1 and rt.trade["close_reason"] == "take_profit"
+
+
+def test_tp_usable_credit():
+    from spx_trade_desk.strategy.engine import _usable_credit
+    cand = Candidate(direction="bull_put", short_strike=5000.0, long_strike=4990.0, width_points=10.0,
+                     margin=1000.0, credit_bid=0.25, credit_ask=0.35, credit_mid=0.30,
+                     short_delta=-0.05, long_delta=-0.03, atm_iv=15.0)
+    assert _usable_credit(0.36, cand) == 0.36
+    assert _usable_credit(-0.08, cand) == 0.30
+    assert _usable_credit(0.0, cand) == 0.30
+    assert _usable_credit(None, cand) == 0.30

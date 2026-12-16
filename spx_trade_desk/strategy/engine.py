@@ -903,14 +903,43 @@ def _leg_mid(row: Optional[dict], right: str) -> Optional[float]:
 
 def spread_mark(state, candidate) -> Optional[float]:
     """Mid price to close the spread from chain quotes (short mid - long mid, per share,
-    the same for puts and calls), or None without a mid on both legs."""
+    the same for puts and calls), or None without a fresh mid on both legs (the same
+    freshness rule entries use: a stale leg must not fire a take profit)."""
     right = short_right_for(candidate.direction)
     rows = chain_rows(state)
-    s_mid = _leg_mid(_find_row(rows, candidate.short_strike), right)
-    l_mid = _leg_mid(_find_row(rows, candidate.long_strike), right)
+    extra = _cache_age(state)
+    mids = []
+    for strike in (candidate.short_strike, candidate.long_strike):
+        row = _find_row(rows, strike)
+        if row is None or not _fresh(row, right, extra_age=extra):
+            return None
+        mids.append(_leg_mid(row, right))
+    s_mid, l_mid = mids
     if s_mid is None or l_mid is None:
         return None
     return round(s_mid - l_mid, 4)
+
+
+def _usable_credit(credit, candidate) -> float:
+    """The fill credit when it is a positive number, else the candidate's entry mid (a
+    zero or negative refreshed credit comes from mismatched fills and is unknown)."""
+    try:
+        c = float(credit)
+    except (TypeError, ValueError):
+        c = 0.0
+    return c if c > 0 else float(candidate.credit_mid or 0)
+
+
+def _tp_close_qty(positions: list, trade: dict) -> int:
+    """Spreads a take profit closes: the spreads held at the strikes, capped at the size
+    the strategy opened when that is known (IB aggregates a contract into one position,
+    so lots placed by hand or by another strategy at the same strikes are left alone)."""
+    held = _spreads_held(positions, trade)
+    try:
+        opened = int(trade.get("qty") or 0)
+    except (TypeError, ValueError):
+        opened = 0
+    return min(held, opened) if opened > 0 else held
 
 
 async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=False,
@@ -924,7 +953,7 @@ async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=
     so the caller can broadcast an exit once and not re-attempt every cadence.
     """
     net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
-    credit = float(fill_credit if fill_credit else (candidate.credit_mid or 0))
+    credit = _usable_credit(fill_credit, candidate)
     if not tp_should_close(tp, credit, spread_mark(state, candidate), net_pnl):
         return False
     if qty is None:
@@ -986,8 +1015,8 @@ async def take_profit_loop(ib, state, broadcast_fn):
                     _refresh_trade_credit(state, trade)
                 closed = await maybe_flatten_at_take_profit(
                     ib, state, cand, positions, tp, gth=getattr(strat, "gth", False),
-                    qty=_spreads_held(positions, trade),
-                    fill_credit=trade.get("credit") or cand.credit_mid)
+                    qty=_tp_close_qty(positions, trade),
+                    fill_credit=_usable_credit(trade.get("credit"), cand))
                 if closed:
                     rt.done = True
                     if rt.trade is not None:
