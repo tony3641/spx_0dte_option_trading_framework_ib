@@ -688,14 +688,27 @@ def _entry_filled_qty(state, pending: dict, handle) -> int:
         if _handle_status(handle) == "Filled" and filled <= 0:
             filled = qty
         return max(0, min(qty, int(round(filled))))
-    cand = pending["candidate"]
+    return _held_over_baseline(state, pending["candidate"], pending.get("leg_baseline"), qty)
+
+
+def _held_over_baseline(state, cand: dict, baseline: Optional[dict], cap: int) -> int:
+    """Spreads held at the candidate's strikes beyond the leg positions in ``baseline``
+    (both legs must have grown: a short leg grows negative), capped at ``cap``."""
     right = short_right_for(cand.get("direction", "bull_put"))
     s_key, l_key = _leg_key(cand["short_strike"], right), _leg_key(cand["long_strike"], right)
-    base = pending.get("leg_baseline") or {}
+    base = baseline or {}
     now = _leg_positions(state, cand)
-    short_added = float(base.get(s_key, 0.0)) - now[s_key]    # a short leg grows negative
+    short_added = float(base.get(s_key, 0.0)) - now[s_key]
     long_added = now[l_key] - float(base.get(l_key, 0.0))
-    return max(0, min(qty, int(round(min(short_added, long_added)))))
+    return max(0, min(int(cap), int(round(min(short_added, long_added)))))
+
+
+def _strategy_held(state, trade: dict) -> int:
+    """Spreads the strategy itself still holds: the increase over the leg positions held
+    when its entry was placed, capped at the trade's size. Lots held before the entry (by
+    hand or another strategy) never count; a manual close of the strategy's lots does."""
+    return _held_over_baseline(state, trade["candidate"], trade.get("leg_baseline"),
+                               int(trade.get("qty") or 0))
 
 
 def new_pending_entry(resp: dict, candidate: dict, qty: int, now_mono: float,
@@ -717,6 +730,8 @@ def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> Non
         "qty": int(filled),
         "stop_order_id": pending.get("stop_order_id"),
         "entry_order_id": pending.get("order_id"),
+        "leg_baseline": dict(pending.get("leg_baseline") or {}),
+        "stop_qty": int(filled),             # the size the engine keeps the stop at
         "open_ts": now_mono,
         "close_ts": None,
         "close_reason": None,
@@ -831,8 +846,8 @@ async def _alert_if_unprotected(name: str, trade: Optional[dict], broadcast_fn) 
     if trade and trade.get("stop_unprotected"):
         await broadcast_fn({"type": "strategy_error", "data": {
             "name": name,
-            "message": f"strategy {name}: entry partly filled but its stop could not be sized "
-                       f"to the filled spreads; check the stop by hand"}})
+            "message": f"strategy {name}: its stop could not be kept sized to the strategy's "
+                       f"spreads; check the stop by hand"}})
 
 
 def _entry_window_open(strat: Strategy, now) -> bool:
@@ -867,8 +882,8 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
             state.strategy_open_positions.pop(name, None)
             await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "entry_cancelled"}})
         return
-    if rt.trade is not None and rt.entered and not rt.done:
-        await _maintain_trade_stop(ib, state, name, rt.trade, broadcast_fn)   # armed or not
+    if rt.trade is not None and rt.entered:
+        await _maintain_trade_stop(ib, state, name, rt.trade, broadcast_fn, done=rt.done)   # armed or not
     if not strat.armed:
         return
     if not _strategy_should_run_today(strat, state):
@@ -1072,48 +1087,63 @@ def _sync_entry_fill(state, trade: dict) -> bool:
     return False
 
 
-def _stop_needs_repair(handle, qty: int) -> bool:
-    """A stop needs repair when IB ended it (Cancelled/ApiCancelled/Inactive) or when it is
-    working at a size other than the trade's. A filled stop never does."""
+async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=None,
+                              done: bool = False) -> None:
+    """Each cadence, keep a strategy trade's stop sized to the spreads the strategy itself
+    still holds (``_strategy_held``), never to lots held by hand at the same strikes.
+
+    * Strategy flat on two cadences in a row (a manual close, a take profit, a stop fill):
+      a stop still working is cancelled and the stop is retired; it is never replaced.
+    * Open trade (not done): the target is the stop size, lowered to what the strategy holds
+      after a partial manual close and raised only by a late fill of the entry. A stop that
+      IB ended (Cancelled/ApiCancelled/Inactive) is replaced and one whose IB-reported size
+      differs is modified (``resize_entry_stop``); a filled stop, or one whose handle is
+      unknown, is left alone. At most ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade, then
+      an ERROR and a strategy_error. A modify IB hasn't confirmed is checked again next
+      cadence and counts toward that cap.
+    """
+    stop_id = trade.get("stop_order_id")
+    if ib is None or stop_id is None or trade.get("stop_retired"):
+        return
+    if not done and _sync_entry_fill(state, trade):
+        trade["stop_qty"] = int(trade["qty"])          # a late fill raises the stop with it
+    handle = _entry_handle(state, stop_id)
     status = _handle_status(handle)
-    if status in ("Cancelled", "ApiCancelled", "Inactive"):
-        return True
-    if status == "Filled":
-        return False
-    try:
-        return int(round(float(handle.order.totalQuantity or 0))) != int(qty)
-    except (AttributeError, TypeError, ValueError):
-        return False
-
-
-async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=None) -> None:
-    """Each tick while a strategy trade still holds its spreads, keep a working stop sized
-    to it: an ended stop is replaced and a wrong-size one is modified (``resize_entry_stop``).
-    A stop whose handle is unknown (e.g. right after a reconnect) is left alone. At most
-    ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade; then an ERROR and a strategy_error."""
-    if ib is None or trade.get("stop_order_id") is None:
+    held = _strategy_held(state, trade)
+    if held <= 0:
+        trade["flat_checks"] = int(trade.get("flat_checks") or 0) + 1
+        if trade["flat_checks"] < 2:
+            return                                     # one empty read may be a refresh gap
+        if handle is not None and status not in _ENDED_STATUSES:
+            try:
+                ib.cancel_order(stop_id)
+                logger.info(f"{name}: strategy flat, cancelling its stop {stop_id}")
+            except Exception as e:
+                logger.error(f"{name}: cancelling stop {stop_id} failed: {e}")
+        trade["stop_retired"] = True
         return
-    if len(find_strategy_positions(Candidate(**trade["candidate"]), state)) < 2:
+    trade["flat_checks"] = 0
+    if done or handle is None or status == "Filled":
         return
-    _sync_entry_fill(state, trade)
-    handle = _entry_handle(state, trade["stop_order_id"])
-    if handle is None or not _stop_needs_repair(handle, int(trade.get("qty") or 1)):
+    target = min(int(trade.get("stop_qty") or trade.get("qty") or 1), held)
+    trade["stop_qty"] = target                         # never raised by a lower holding later
+    from spx_trade_desk.ib.orders import reported_order_size
+    if status not in ("Cancelled", "ApiCancelled", "Inactive") and reported_order_size(handle) == target:
         return
     attempts = int(trade.get("stop_repairs") or 0)
     if attempts >= STOP_REPAIR_MAX_ATTEMPTS:
         if not trade.get("stop_alerted"):
             trade["stop_alerted"] = True
             trade["stop_unprotected"] = True
-            logger.error(f"{name}: stop {trade['stop_order_id']} is "
-                         f"{_handle_status(handle) or 'wrong-sized'} after {attempts} repairs; "
-                         f"the strategy's spreads may have no working stop")
+            logger.error(f"{name}: stop {stop_id} is {status or 'unconfirmed'} at size "
+                         f"{reported_order_size(handle)} (want {target}) after {attempts} repairs")
             if broadcast_fn is not None:
                 await _alert_if_unprotected(name, trade, broadcast_fn)
         return
     trade["stop_repairs"] = attempts + 1
-    logger.warning(f"{name}: repairing stop {trade['stop_order_id']} "
-                   f"({_handle_status(handle) or 'no status'}, qty {trade.get('qty')})")
-    _protect_filled_lots(ib, state, trade, int(trade.get("qty") or 1))
+    logger.warning(f"{name}: repairing stop {stop_id} ({status or 'no status'}, "
+                   f"size {reported_order_size(handle)}, want {target})")
+    _protect_filled_lots(ib, state, trade, target)
 
 
 async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:

@@ -11,6 +11,7 @@ polling ``orderStatus``. Contracts/orders are native ibapi objects.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import time
@@ -821,14 +822,30 @@ async def _place_multi_leg(ib, state, payload, legs,
     return {"type": "order_status", "data": data}
 
 
+def reported_order_size(handle) -> Optional[int]:
+    """An order's size as IB last reported it (``filled + remaining`` from orderStatus),
+    else the size on the order object (no status yet), else None. A modify sends a copy of
+    the order, so a modify IB rejects never shows here as the new size."""
+    try:
+        size = float(getattr(handle, "filled", 0) or 0) + float(getattr(handle, "remaining", 0) or 0)
+        if size > 0:
+            return int(round(size))
+        order = getattr(handle, "order", None)
+        return int(round(float(order.totalQuantity or 0))) if order is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
 def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
     """Make the stop that protects a strategy entry cover exactly ``qty`` spreads.
 
     A stop that is still working (the bracket child or an earlier replacement) is modified
     in place to ``qty``. A stop that is gone (cancelled with its parent, inactive) is
     replaced by a standalone STP LMT on the same close combo at the same trigger and limit,
-    with no parent, after a cancel is sent for the old one. Returns the working stop's order id, or None when there is no stop to
-    copy or it already filled."""
+    with no parent, after a cancel is sent for the old one. Whether a working stop has the
+    right size is judged from IB's reported size (``reported_order_size``), and the modify
+    sends a copy, so a rejected modify is seen again on the next check. Returns the working
+    stop's order id, or None when there is no stop to copy or it already filled."""
     handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
     if handle is None:
         handle = (getattr(ib, "orders", None) or {}).get(stop_order_id)
@@ -839,12 +856,12 @@ def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
     if status == "Filled":
         return None
     if status not in _TERMINAL_STATUSES:
-        order = handle.order
-        if int(float(order.totalQuantity or 0)) != qty:
+        if reported_order_size(handle) != qty:
+            order = copy.copy(handle.order)
             order.totalQuantity = qty
             order.transmit = True
             ib.place_order(handle.contract, order, order_id=stop_order_id)
-            logger.info(f"Entry stop {stop_order_id} resized to {qty}")
+            logger.info(f"Entry stop {stop_order_id} resize to {qty} sent")
         return stop_order_id
     try:
         ib.cancel_order(stop_order_id)    # an Inactive stop can revive: never leave two stops
