@@ -562,7 +562,7 @@ async def test_maybe_flatten_below_target_does_not_place(mock_ib, app_state):
                      short_delta=0.3, long_delta=0.1, atm_iv=18.0)
     pos = [{"contract": {"strike": 5200.0, "right": "C"}, "unrealizedPNL": 0.5},
            {"contract": {"strike": 5300.0, "right": "C"}, "unrealizedPNL": 0.2}]
-    tp = TakeProfit(mode="pct_credit", value=0.5)   # target 1.0; net 0.7 below
+    tp = TakeProfit(mode="pct_credit", value=0.5)   # no quotes -> no mark -> never closes
     closed = await maybe_flatten_at_take_profit(mock_ib, app_state, cand, pos, tp)
     assert closed is False
     assert len(mock_ib.get_placed_orders()) == 0
@@ -578,7 +578,7 @@ async def test_maybe_flatten_take_profit_gth_sets_gct_and_outside_rth(monkeypatc
                      short_delta=0.3, long_delta=0.1, atm_iv=18.0)
     pos = [{"contract": {"strike": 5200.0, "right": "C"}, "unrealizedPNL": 0.6},
            {"contract": {"strike": 5300.0, "right": "C"}, "unrealizedPNL": 0.6}]
-    tp = TakeProfit(mode="pct_credit", value=0.5)   # target 1.0; net 1.2 >= target
+    tp = TakeProfit(mode="pct_credit", value=0.5)   # both legs quote 1.9/2.1 -> mark 0 <= 0.5 x 2.0
     monkeypatch.setattr("spx_trade_desk.strategy.engine._find_row", lambda rows, strike: {"bid": 1.9, "ask": 2.1})
     monkeypatch.setattr("spx_trade_desk.strategy.engine._side_field", lambda row, right, side: row.get(side))
     captured = {}
@@ -1246,3 +1246,123 @@ def test_no_short_distance_unchanged():
     assert ev.status == "ready"
     assert [c.short_strike for c in ev.candidates] == [5150.0, 5100.0, 5050.0]
     assert [c.short_strike for c in generate_candidates(strat, st)] == [5150.0, 5100.0, 5050.0]
+
+
+# ---------------------------------------------------------------------------
+# Live take profit: the sim's mark rule and every spread held (piece 2, task 8)
+# ---------------------------------------------------------------------------
+
+def test_tp_pct_waits_for_mark():
+    from spx_trade_desk.strategy.engine import tp_should_close
+    tp = TakeProfit(mode="pct_credit", value=0.5)
+    assert tp_should_close(tp, 0.30, 0.20, 5.0) is False      # $5 of P&L no longer fires it
+    assert tp_should_close(tp, 0.30, 0.15, 5.0) is True
+    assert tp_should_close(tp, 0.30, None, 500.0) is False     # no mark, no close
+
+
+def test_tp_dollar_compares_dollars():
+    from spx_trade_desk.strategy.engine import tp_should_close
+    tp = TakeProfit(mode="dollar", value=100.0)
+    assert tp_should_close(tp, 0.30, 0.0, 99.0) is False
+    assert tp_should_close(tp, 0.30, 0.0, 100.0) is True
+
+
+def test_tp_credit_price_compares_the_mark():
+    from spx_trade_desk.strategy.engine import tp_should_close
+    tp = TakeProfit(mode="credit_price", value=0.10)
+    assert tp_should_close(tp, 0.30, 0.11, 1000.0) is False
+    assert tp_should_close(tp, 0.30, 0.10, 0.0) is True
+    assert tp_should_close(tp, 0.30, None, 1000.0) is False
+
+
+def _tp_bull_put_state(app_state, short_mid_quotes, long_mid_quotes):
+    app_state.expiration = "20300321"
+    (sb, sa), (lb, la) = short_mid_quotes, long_mid_quotes
+    app_state.chain_quotes_cache = {"strikes": [
+        {"strike": 5000.0, "put_bid": sb, "put_ask": sa},
+        {"strike": 4990.0, "put_bid": lb, "put_ask": la},
+    ]}
+    return Candidate(direction="bull_put", short_strike=5000.0, long_strike=4990.0, width_points=10.0,
+                     margin=1000.0, credit_bid=0.25, credit_ask=0.35, credit_mid=0.30,
+                     short_delta=-0.05, long_delta=-0.03, atm_iv=15.0)
+
+
+def _tp_positions(n):
+    return [{"contract": {"strike": 5000.0, "right": "P"}, "position": -n, "unrealizedPNL": 10.0},
+            {"contract": {"strike": 4990.0, "right": "P"}, "position": n, "unrealizedPNL": -2.0}]
+
+
+@pytest.mark.asyncio
+async def test_tp_pct_does_not_close_on_dollar_pnl_alone(monkeypatch, mock_ib, app_state):
+    # mark 0.25 - 0.05 = 0.20 > 0.5 x 0.30, though the old rule ($8 >= 0.15) fired here
+    cand = _tp_bull_put_state(app_state, (0.24, 0.26), (0.04, 0.06))
+    placed = []
+    async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
+        placed.append(payload)
+        return {"data": {"status": "Submitted"}}
+    monkeypatch.setattr("spx_trade_desk.ib.orders.handle_place_order", fake_place)
+    tp = TakeProfit(mode="pct_credit", value=0.5)
+    closed = await maybe_flatten_at_take_profit(mock_ib, app_state, cand, _tp_positions(1), tp,
+                                                qty=1, fill_credit=0.30)
+    assert closed is False and placed == []
+
+
+@pytest.mark.asyncio
+async def test_tp_closes_all_spreads_held(monkeypatch, mock_ib, app_state):
+    from spx_trade_desk.strategy.engine import _spreads_held
+    # mark 0.11 - 0.01 = 0.10 <= 0.5 x 0.30
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
+    positions = _tp_positions(3)
+    captured = {}
+    async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
+        captured.update(payload)
+        return {"data": {"status": "Submitted"}}
+    monkeypatch.setattr("spx_trade_desk.ib.orders.handle_place_order", fake_place)
+    tp = TakeProfit(mode="pct_credit", value=0.5)
+    qty = _spreads_held(positions, {"qty": 1})
+    closed = await maybe_flatten_at_take_profit(mock_ib, app_state, cand, positions, tp,
+                                                qty=qty, fill_credit=0.30)
+    assert closed is True
+    assert captured["comboQuantity"] == 3
+    assert all(leg["qty"] == 1 for leg in captured["legs"])   # per-combo ratio stays 1
+    assert len(mock_ib.get_placed_orders()) == 0
+
+
+@pytest.mark.asyncio
+async def test_take_profit_loop_uses_fill_credit_and_spreads_held(monkeypatch, mock_ib, app_state):
+    """The loop passes the refreshed fill credit and every spread held."""
+    import spx_trade_desk.strategy.engine as eng
+    from spx_trade_desk.strategy.models import ExitRules
+    # mark 0.18 - 0.01 = 0.17: above 0.5 x 0.30 (entry mid), at or below 0.5 x 0.36 (fills)
+    cand = _tp_bull_put_state(app_state, (0.17, 0.19), (0.00, 0.02))
+    app_state.connected = True
+    strat = Strategy(name="WaveTest", direction="bull_put", conditions=[],
+                     exit_rules=ExitRules(take_profit=TakeProfit(mode="pct_credit", value=0.5)))
+    app_state.strategies = {"WaveTest": strat}
+    app_state.strategy_open_positions = {"WaveTest": cand.to_dict()}
+    app_state.positions = _tp_positions(2)
+    # fills: short sold at 0.40, long bought at 0.04 -> fill credit 0.36
+    app_state.executions = [
+        {"strike": 5000.0, "right": "P", "side": "SLD", "price": 0.40, "orderId": 1},
+        {"strike": 4990.0, "right": "P", "side": "BOT", "price": 0.04, "orderId": 1},
+    ]
+    rt = eng.get_runtime(app_state, "WaveTest")
+    rt.trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1}
+    captured = {}
+    async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
+        captured.update(payload)
+        return {"data": {"status": "Submitted"}}
+    monkeypatch.setattr("spx_trade_desk.ib.orders.handle_place_order", fake_place)
+    calls = {"n": 0}
+    async def fake_sleep(_s):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise asyncio.CancelledError
+    monkeypatch.setattr(eng.asyncio, "sleep", fake_sleep)
+    events = []
+    async def bc(msg):
+        events.append(msg)
+    await eng.take_profit_loop(mock_ib, app_state, bc)
+    assert captured.get("comboQuantity") == 2
+    assert rt.trade["close_reason"] == "take_profit"
+    assert "WaveTest" not in app_state.strategy_open_positions

@@ -871,28 +871,64 @@ def _daily_reset(state) -> None:
         state.strategy_open_positions.pop(name, None)   # stale map entry (non-TP close) must not re-block
 
 
-def _tp_target(tp, max_credit: float) -> float:
+def tp_should_close(tp, fill_credit: float, mark: Optional[float], net_pnl_dollars: float) -> bool:
+    """The live take-profit trigger, in consistent units (the sim's rule for ``pct_credit``):
+
+    * ``pct_credit``: the spread's mid mark is at or below ``value x fill_credit``;
+    * ``dollar``: the position's total unrealized P&L in dollars reaches ``value``;
+    * ``credit_price``: the mark is at or below ``value`` (a per-share price).
+
+    Without a mark (no quotes on both legs) the mark-based modes don't close."""
     if tp is None:
-        return 0.0
+        return False
     if tp.mode == "pct_credit":
-        return tp.value * max_credit
+        return mark is not None and mark <= tp.value * fill_credit
     if tp.mode == "dollar":
-        return tp.value
-    # credit_price mode: treat value as absolute & ignored here; handled by caller
-    return tp.value
+        return net_pnl_dollars >= tp.value
+    if tp.mode == "credit_price":
+        return mark is not None and mark <= tp.value
+    return False
 
 
-async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=False) -> bool:
-    """Close the spread when net PnL across its legs reaches the TP target.
+def _leg_mid(row: Optional[dict], right: str) -> Optional[float]:
+    """Mid of one leg's quote. A zero bid counts (a far OTM long near a take profit often
+    has none), a missing or non-positive ask doesn't."""
+    if row is None:
+        return None
+    bid, ask = _side_field(row, right, "bid"), _side_field(row, right, "ask")
+    if bid is None or ask is None or bid < 0 or ask <= 0 or bid > ask:
+        return None
+    return (float(bid) + float(ask)) / 2.0
 
+
+def spread_mark(state, candidate) -> Optional[float]:
+    """Mid price to close the spread from chain quotes (short mid - long mid, per share,
+    the same for puts and calls), or None without a mid on both legs."""
+    right = short_right_for(candidate.direction)
+    rows = chain_rows(state)
+    s_mid = _leg_mid(_find_row(rows, candidate.short_strike), right)
+    l_mid = _leg_mid(_find_row(rows, candidate.long_strike), right)
+    if s_mid is None or l_mid is None:
+        return None
+    return round(s_mid - l_mid, 4)
+
+
+async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=False,
+                                       qty: Optional[int] = None,
+                                       fill_credit: Optional[float] = None) -> bool:
+    """Close every spread held when the take profit fires (``tp_should_close``).
+
+    ``fill_credit`` is the trade's credit from fills, else the candidate's entry mid;
+    ``qty`` is the spreads held (``_spreads_held``), derived from ``positions`` if None.
     Returns True only when a close order was actually accepted (not on Error),
     so the caller can broadcast an exit once and not re-attempt every cadence.
     """
     net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
-    max_credit = float(candidate.credit_mid or 0)
-    target = _tp_target(tp, max_credit)
-    if net_pnl < target:
+    credit = float(fill_credit if fill_credit else (candidate.credit_mid or 0))
+    if not tp_should_close(tp, credit, spread_mark(state, candidate), net_pnl):
         return False
+    if qty is None:
+        qty = _spreads_held(positions, {})
     # Marketable close: BUY back the short at ask, SELL the long at bid. The
     # framework needs a real per-leg limit (LMT validation in handle_place_order);
     # _place_multi_leg recomputes the signed BAG limit from per-leg prices.
@@ -919,7 +955,8 @@ async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=
          "secType": "OPT", "trading_class": trading_class},
     ]
     payload = {"legs": legs, "orderType": "LMT", "tif": "GTC" if gth else "DAY", "comboAction": "BUY",
-               "comboLmtPrice": round_signed_to_tick(net, tick), "comboQuantity": 1, "outsideRth": bool(gth)}
+               "comboLmtPrice": round_signed_to_tick(net, tick), "comboQuantity": max(1, int(qty)),
+               "outsideRth": bool(gth)}
     resp = await handle_place_order(ib, state, payload, ws=None, refresh_fn=refresh_account_state)
     status = (resp.get("data") or {}).get("status", "")
     return status not in ("Error",)
@@ -943,10 +980,15 @@ async def take_profit_loop(ib, state, broadcast_fn):
                 positions = find_strategy_positions(cand, state)
                 if len(positions) < 2:
                     continue
-                closed = await maybe_flatten_at_take_profit(ib, state, cand, positions, tp,
-                                                            gth=getattr(strat, "gth", False))
+                rt = get_runtime(state, name)
+                trade = rt.trade or {}
+                if trade:
+                    _refresh_trade_credit(state, trade)
+                closed = await maybe_flatten_at_take_profit(
+                    ib, state, cand, positions, tp, gth=getattr(strat, "gth", False),
+                    qty=_spreads_held(positions, trade),
+                    fill_credit=trade.get("credit") or cand.credit_mid)
                 if closed:
-                    rt = get_runtime(state, name)
                     rt.done = True
                     if rt.trade is not None:
                         rt.trade["close_ts"] = time.monotonic()
