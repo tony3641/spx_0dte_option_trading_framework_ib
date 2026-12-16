@@ -23,7 +23,7 @@ from spx_trade_desk.market.price_bars import snapshot_payload
 from spx_trade_desk.ib.account import refresh_account_state, build_account_payload
 from spx_trade_desk.ib.orders import handle_place_order, handle_cancel_order
 from spx_trade_desk.ib.connection import update_vix
-from spx_trade_desk.strategy.engine import reset_strategy_runtime
+from spx_trade_desk.strategy.engine import mode_switch_error, reset_strategy_runtime
 from spx_trade_desk.strategy.store import load_strategies, save_strategy, delete_strategy
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.web import push
@@ -355,7 +355,8 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
                         body = json.loads(msg.split(":", 1)[1])
                         try:
                             strat = Strategy.from_dict(body)
-                            err = _budget_error(state, strat.budget)
+                            err = (_budget_error(state, strat.budget)
+                                   or mode_switch_error(state, state.strategies.get(strat.name), strat))
                             if not err:
                                 save_strategy(None, strat)   # raises on a rule problem
                         except ValueError as e:   # field / wave / live-rule validation

@@ -236,9 +236,13 @@ How the simulator and the live engine treat the piece-2 rules:
   every strategy. A close is read once the slot's spreads are gone on two complete position
   refreshes: a stop counts toward the daily cap and frees the slot for a re-entry while
   re-entries are left inside the window; a take profit, expiry or manual close ends the slot
-  for the day. The day roll clears every slot without an open spread and zeroes the stop
-  count; a wave removed by an edit keeps its open spread tracked until it closes. Strategies
-  without waves keep the strategy-level path unchanged.
+  for the day; a stop counts toward the daily cap as soon as IB shows it filling. Flat reads
+  count only after the spread's legs were seen held (or its stop or take-profit close
+  filled). No automated entry is placed until IB's account download has completed. The day
+  roll clears every slot (a previous session's spread is closed out as expired) and zeroes
+  the stop count; a wave removed by an edit keeps its open spread tracked until it closes,
+  and adding or removing all waves is refused while the strategy holds a working entry or
+  an open spread. Strategies without waves keep the strategy-level path unchanged.
 
 ### Data & costs drawer
 

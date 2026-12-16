@@ -345,6 +345,7 @@ async def test_eval_loop_skips_strategy_with_open_position(monkeypatch, mock_ib,
     from spx_trade_desk.strategy.engine import strategy_evaluation_loop, StrategyEval, Candidate
 
     app_state.connected = True
+    app_state.positions_complete = True    # IB's account download is done: entries may place
     app_state.account_summary = {"ExcessLiquidity": 100000.0}   # margin check passes
     app_state.expirations = [now_et().date().strftime("%Y%m%d")]  # today is tradeable (holiday gate passes)
 
@@ -403,6 +404,7 @@ async def test_eval_loop_broadcasts_candidates_for_auto_execute(monkeypatch, moc
     from spx_trade_desk.strategy.engine import strategy_evaluation_loop, StrategyEval, Candidate
 
     app_state.connected = True
+    app_state.positions_complete = True    # IB's account download is done: entries may place
     app_state.account_summary = {"ExcessLiquidity": 100000.0}   # margin check passes
     app_state.expirations = [now_et().date().strftime("%Y%m%d")]  # today is tradeable
 
@@ -957,6 +959,7 @@ async def test_eval_loop_child_enters_once_eligible(monkeypatch):
 
     state = type("S", (), {})()
     state.connected = True
+    state.positions_complete = True     # IB's account download is done: entries may place
     state.account_summary = {"ExcessLiquidity": 100000.0}
     state.expirations = [date.today().strftime("%Y%m%d")]
     state.strategy_open_positions = {}

@@ -14,9 +14,10 @@ from tests.conftest import MockIBClient
 
 class _Handle:
     """Order handle stand-in: the attributes the pending check and stop watcher read."""
-    def __init__(self, status="Submitted", filled=0.0):
+    def __init__(self, status="Submitted", filled=0.0, remaining=0.0):
         self.status = status
         self.filled = filled
+        self.remaining = remaining
 
 
 def _cand(short, long, mid):
@@ -43,6 +44,7 @@ class _WaveRig:
         self.state.connected = True
         self.state.account_summary = {"ExcessLiquidity": excess} if excess is not None else {}
         self.state.positions = []
+        self.state.positions_complete = True
         self.state.active_trades = {}
         self.name = name
         self.strat = Strategy(name=name, direction="bull_put", conditions=[], armed=True,
@@ -204,8 +206,9 @@ async def test_reentry_after_stop_waits_for_flat_and_counts(monkeypatch, app_sta
     assert s.entries == 1 and s.reentries_used == 0 and s.trade is not None
     rig.stop(0, legs_gone=False)                     # the stop filled; positions still lag
     await rig.tick("10:02", 6)
+    assert rig.rt.stops_today == 1                   # counted at the stop's fill
     await rig.tick("10:03", 9)
-    assert len(rig.placed) == 1 and s.trade is not None and rig.rt.stops_today == 0
+    assert len(rig.placed) == 1 and s.trade is not None and rig.rt.stops_today == 1
     rig.legs_gone(0)
     await rig.tick("10:04", 12)                      # one flat refresh is not enough
     assert len(rig.placed) == 1
@@ -239,7 +242,7 @@ async def test_take_profit_ends_slot_no_reentry(monkeypatch, app_state):
     closes = []
 
     async def fake_flatten(ib, state, candidate, positions, tp, gth=False, qty=None,
-                           fill_credit=None):
+                           fill_credit=None, trade=None):
         closes.append((candidate.short_strike, qty))
         return True
 
@@ -369,25 +372,128 @@ async def test_edit_waves_midday_keeps_open_slot(monkeypatch, app_state):
 
 
 @pytest.mark.asyncio
-async def test_daily_reset_keeps_open_slot_clears_others(monkeypatch, app_state):
+async def test_daily_reset_closes_prior_session_slots_as_expired(monkeypatch, app_state):
+    """At the day roll every slot starts fresh: a spread from the previous session is closed
+    out as expired (its expired legs may still be listed), the stop count is zeroed and no
+    counter, release or first fill carries into the new day."""
     from spx_trade_desk.strategy.engine import _daily_reset
     rig = _WaveRig(monkeypatch, app_state,
-                   [WaveSpec("10:00", "11:00"), WaveSpec("10:00", "11:00")])
+                   [WaveSpec("10:00", "11:00", budget=15000, max_lots=2),
+                    WaveSpec("10:00", "11:00", carry_surplus=True, wait_for_previous=True)],
+                   budget=10000)
     await rig.tick("10:00", 0)
     rig.fill(0)
-    rig.fill(1)
     await rig.tick("10:01", 3)
-    rig.stop(1)
+    rig.fill(1)
     await rig.tick("10:02", 6)
+    rig.stop(1)
     await rig.tick("10:03", 9)
+    await rig.tick("10:04", 12)
+    assert rig.rt.stops_today == 1 and rig.slot(1).trade is not None
+    old_trade = rig.slot(1).trade
+    _daily_reset(rig.state)                          # legs of wave 1 still listed
+    assert rig.rt.slots == {} and rig.rt.stops_today == 0
+    assert old_trade["close_reason"] == "expire"
+    assert not any(k.startswith("WaveTest#") for k in rig.state.strategy_open_positions)
+    # the new day: wave 2 waits for today's wave 1 and carries nothing from yesterday
+    rig.legs.clear()
+    rig._sync_positions()
+    rig.cands = []
+    await rig.tick("10:00", 1000)
+    assert rig.slot(2).released_at is None and rig.slot(1).first_fill_qty is None
+    assert rig.slot(1).entries == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_fill_counts_toward_cap_before_flat(monkeypatch, app_state):
+    """The cap binds from the stop's fill, not from the later flat reads."""
+    rig = _WaveRig(monkeypatch, app_state,
+                   [WaveSpec("10:00", "10:29"), WaveSpec("10:30", "11:00")], cap=1)
+    await rig.tick("10:00", 0)
+    rig.fill(0)
+    await rig.tick("10:01", 3)
+    rig.stop(0, legs_gone=False)                     # stop filled at 10:29:55, legs still listed
+    await rig.tick("10:29", 6)
     assert rig.rt.stops_today == 1
-    await rig.tick("11:05", 12)                      # past the windows: no more entries
-    _daily_reset(rig.state)
-    assert set(rig.rt.slots) == {1}                  # wave 1's spread is still open
-    assert rig.slot(1).trade is not None
-    assert rig.rt.stops_today == 0
-    assert "WaveTest#w1" in rig.state.strategy_open_positions
-    assert "WaveTest#w2" not in rig.state.strategy_open_positions
+    await rig.tick("10:30", 9)                       # wave 2's window opens
+    assert len(rig.placed) == 1
+    rig.legs_gone(0)
+    await rig.tick("10:31", 12)
+    await rig.tick("10:32", 15)                      # flat confirmed: not counted twice
+    assert rig.rt.stops_today == 1 and rig.slot(1).trade["close_reason"] == "stop_loss"
+    assert len(rig.placed) == 1
+
+
+def _stop_cancels(rig):
+    return [c["orderId"] for c in rig.ib.call_log if c["method"] == "cancel_order"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waves", [True, False])
+async def test_handle_fill_before_legs_show_is_not_a_close(monkeypatch, app_state, waves):
+    """An entry promoted from its order handle before positions show the legs keeps its stop
+    and stays tracked; it closes only after the legs were seen and then vanish twice."""
+    rig = _WaveRig(monkeypatch, app_state, [WaveSpec("10:00", "11:00")] if waves else [],
+                   tp=TakeProfit(mode="pct_credit", value=0.5))
+    await rig.tick("10:00", 0)
+    o = rig.order(0)
+    h = rig.state.active_trades[o["oid"]]
+    h.status, h.filled = "Filled", 1.0               # filled; the portfolio lags
+    rig.state.active_trades[o["oid"] + 1] = _Handle("PreSubmitted", 0.0, remaining=1.0)
+    key = "WaveTest#w1" if waves else "WaveTest"
+    for i in range(4):
+        await rig.tick(f"10:0{1 + i}", 3 + 3 * i)
+    trade = rig.slot(1).trade if waves else rig.rt.trade
+    assert trade is not None and trade["close_reason"] is None
+    assert not trade.get("stop_retired") and _stop_cancels(rig) == []
+    assert key in rig.state.strategy_open_positions  # take profit still follows it
+    rig.hold(o["short"], o["long"], 1)               # the legs appear
+    await rig.tick("10:06", 30)
+    rig.legs_gone(0)
+    await rig.tick("10:07", 33)
+    if waves:
+        assert trade["close_reason"] is None         # one flat read is not enough
+    await rig.tick("10:08", 36)
+    assert trade["close_reason"] == "manual"
+    assert _stop_cancels(rig) == [o["oid"] + 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waves", [True, False])
+async def test_no_entry_until_positions_complete(monkeypatch, app_state, waves):
+    rig = _WaveRig(monkeypatch, app_state, [WaveSpec("10:00", "11:00")] if waves else [])
+    rig.hold(5100.0, 5050.0, 1)                      # held by hand, not yet downloaded
+    rig.state.positions = []
+    rig.state.positions_complete = False             # boot / reconnect
+    await rig.tick("10:00", 0, refresh=False)
+    await rig.tick("10:01", 3, refresh=False)
+    assert rig.placed == []
+    rig._sync_positions()
+    await rig.tick("10:02", 6)                       # the download completes
+    assert [o["short"] for o in rig.placed] == ([5090.0] if waves else [5100.0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_waves", [True, False])
+async def test_mode_switch_refused_while_busy(monkeypatch, app_state, to_waves):
+    from spx_trade_desk.strategy.engine import mode_switch_error
+    waves = [WaveSpec("10:00", "11:00")]
+    rig = _WaveRig(monkeypatch, app_state, [] if to_waves else waves)
+    await rig.tick("10:00", 0)                       # a working entry in the current mode
+    edited = Strategy.from_dict({**rig.strat.to_dict(),
+                                 "waves": [w.to_dict() for w in waves] if to_waves else []})
+    err = mode_switch_error(rig.state, rig.strat, edited)
+    assert err == ("strategy WaveTest: waves can't be added or removed while it has a working "
+                   "entry or an open spread; save again once it is flat")
+    # editing the waves while keeping waves stays allowed
+    if not to_waves:
+        moved = Strategy.from_dict({**rig.strat.to_dict(),
+                                    "waves": [WaveSpec("10:00", "11:30").to_dict()]})
+        assert mode_switch_error(rig.state, rig.strat, moved) is None
+    # once nothing is held, the switch is allowed
+    rig.state.runtime.clear()
+    rig.state.strategy_open_positions.clear()
+    assert mode_switch_error(rig.state, rig.strat, edited) is None
 
 
 @pytest.mark.asyncio

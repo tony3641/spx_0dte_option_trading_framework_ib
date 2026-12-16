@@ -339,3 +339,25 @@ async def test_strategy_save_returns_wave_rule_errors(app_state, tmp_path, monke
                     "wave 1: start must not be after end"]
     assert "WaveTest" not in app_state.strategies and "WaveBad" not in app_state.strategies
     assert not p.exists()
+
+
+@pytest.mark.asyncio
+async def test_strategy_save_refuses_adding_waves_while_a_trade_is_working(app_state, tmp_path,
+                                                                         monkeypatch):
+    from spx_trade_desk.strategy.engine import get_runtime
+    p = tmp_path / "strategies.json"
+    monkeypatch.setattr(store, "STRATEGIES_PATH", p)
+    app_state.strategies["WaveTest"] = Strategy.from_dict(_body("WaveTest"))
+    get_runtime(app_state, "WaveTest").pending = {"order_id": 501, "candidate": {}, "qty": 1}
+    body = _body("WaveTest")
+    body["waves"] = [{"start": "13:00", "end": "13:30"}]
+    body["exit_rules"] = {"stop_loss": {"multiplier": 3.0}}
+    ws = FakeWS([f"strategy_save:{json.dumps(body)}"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    msgs = [e["data"]["message"] for e in ws.sent_by_type("strategy_error")]
+    assert msgs == ["strategy WaveTest: waves can't be added or removed while it has a working "
+                    "entry or an open spread; save again once it is flat"]
+    assert app_state.strategies["WaveTest"].waves == []
+    assert not p.exists()

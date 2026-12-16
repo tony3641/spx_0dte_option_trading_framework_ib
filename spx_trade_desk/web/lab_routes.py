@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from spx_trade_desk import resources
 from spx_trade_desk.sim import fillcal, history, lab_jobs
 from spx_trade_desk.strategy import lab_store
+from spx_trade_desk.strategy.engine import mode_switch_error
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.strategy.store import save_strategy
 from spx_trade_desk.web import uploads
@@ -141,7 +142,8 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
         except lab_store.PromoteError as e:
             return _err(409, str(e))
         for s in strategies:
-            err = _budget_error(state, s.budget)
+            err = (_budget_error(state, s.budget)
+                   or mode_switch_error(state, state.strategies.get(s.name), s))
             if err:
                 return _err(409, f"'{s.name}': {err}")
         check = _promote_check(drafts, name)
