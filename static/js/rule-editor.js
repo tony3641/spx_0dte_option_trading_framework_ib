@@ -53,7 +53,7 @@ const RuleEditor = (function () {
             ],
         },
         short_distance: {
-            help: 'Distance of the short strike below spot, in VIX1D-implied standard moves of the time left today. Replay reads the day's raw 1-minute VIX1D; Monte Carlo derives VIX1D from each path's ATM IV and the library ATM/VIX1D ratio (a warning when there is none). A bar without VIX1D takes no entry.',
+            help: 'Distance of the short strike below spot, in VIX1D-implied standard moves of the time left today. Replay reads the raw 1-minute VIX1D of the day; Monte Carlo derives VIX1D from the ATM IV of each path and the library ATM/VIX1D ratio (a warning when there is none). A bar without VIX1D takes no entry.',
             opDriven: false,
             keepNull: true,   // blank bounds are saved as null (unbounded), matching the server shape
             fields: [
