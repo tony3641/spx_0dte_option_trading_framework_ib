@@ -2,6 +2,13 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 15, 2026 - Sim workers use the performance cores on hybrid CPUs
+
+- **What changed:** replay and tune (and Monte Carlo) worker processes were confined to the efficiency cores on a 4-efficiency + 6-performance core Windows 11 laptop: a 10-worker pool ran on 4 cores at 100% while the 6 performance cores stayed idle. Root cause: Windows 11 treats the dashboard server (started from a hidden/background shell) and its spawned workers as background work and puts them into EcoQoS (execution-speed power throttling), which pins their threads to the efficiency cores. The sim pool now clears that throttle.
+  - **Worker initializer** (`sim/parallel.py`): `spawn_pool` passes `initializer=_clear_power_throttling`; on Windows each worker calls `SetProcessInformation(ProcessPowerThrottling, ...)` with the execution-speed throttle off (`_clear_windows_power_throttling`, best-effort, a no-op off Windows) before taking chunks. `resolve_workers` was already using `os.cpu_count()` (10 here); the worker count was right, the scheduler was the limit. Measured on the laptop: a 10-worker burn used 4 cores (the efficiency ones) before the change and all 10 cores after it.
+  - **Docs:** README "Parallel execution" notes the hybrid-CPU behavior and the initializer (and the module path `sim/parallel.py`).
+- **Tests:** `tests/test_sim_parallel.py` (the pool is created with the throttle-clearing initializer; the helper is a no-op off Windows and the Windows call succeeds). Scoped run: `tests/test_sim_parallel.py -q` — 19 passed in 296.82s. The full suite was not run.
+
 ## Session: December 15, 2026 - Tune VIX refusal and stale Try values
 
 - **What changed:** two Tune-page fixes found while trying the Tune page on a history store without 1-minute VIX.

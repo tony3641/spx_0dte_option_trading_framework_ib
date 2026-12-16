@@ -240,8 +240,15 @@ show inside the box the job belongs to, and a reload picks up a running job thro
 ### Parallel execution
 
 A run is split into `(sweep cell, chunk)` tasks and executed on a **process pool**
-(`sim_parallel.py`), so a full-size run uses every CPU core. Processes rather than
+(`sim/parallel.py`), so a full-size run uses every CPU core. Processes rather than
 threads: the exit scan is a per-path Python loop, which the GIL would serialize.
+
+- **All cores on hybrid CPUs (P-cores and E-cores):** Windows 11 can put a process it
+  treats as background — the dashboard server launched from a hidden shell, and the
+  workers it spawns — into EcoQoS, which keeps its threads on the efficiency cores
+  only while the performance cores sit idle. Every pool worker clears that throttle at
+  startup (`parallel._clear_power_throttling`), so replay, tune and Monte Carlo runs
+  spread across every core.
 
 - **Workers**: set in the gear menu (Settings → Simulator → *Worker processes*), or
   `SIM_WORKERS` in `.env`. `0` = auto = CPU count; `1` = serial.

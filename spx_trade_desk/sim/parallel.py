@@ -15,6 +15,7 @@ shipped too, so a worker never reads the fill calibration itself.
 """
 import multiprocessing as mp
 import os
+import sys
 from typing import List
 
 import numpy as np
@@ -109,10 +110,57 @@ def chunk_payloads(cfg: SimRunConfig, model: CalibratedModel, strategy: Strategy
     return out
 
 
+_WINDOWS = sys.platform == "win32"
+# Windows PROCESS_INFORMATION_CLASS.ProcessPowerThrottling and
+# PROCESS_POWER_THROTTLING_STATE {Version, ControlMask, StateMask}.
+_PROCESS_POWER_THROTTLING = 4
+_EXECUTION_SPEED = 1
+
+
+def _clear_windows_power_throttling() -> bool:
+    """Turn off Windows' execution-speed power throttle (EcoQoS) for this process.
+
+    Windows 11 puts a process it treats as background — the dashboard server launched
+    from a hidden/background shell, and the pool workers it spawns — into EcoQoS, which
+    keeps its threads on the efficiency cores: on a hybrid CPU a 10-worker pool then
+    runs on the 4 efficiency cores while the 6 performance cores stay idle. Clearing
+    the throttle in each worker lets the scheduler use every core. Returns whether the
+    OS accepted the setting; best-effort, never raises.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PowerThrottlingState(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetProcessInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetProcessInformation.restype = wintypes.BOOL
+        state = PowerThrottlingState(1, _EXECUTION_SPEED, 0)   # version 1, speed, off
+        ok = kernel32.SetProcessInformation(kernel32.GetCurrentProcess(),
+                                            _PROCESS_POWER_THROTTLING,
+                                            ctypes.byref(state), ctypes.sizeof(state))
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def _clear_power_throttling() -> bool:
+    """Pool worker initializer: clear the Windows power throttle on this worker."""
+    if not _WINDOWS:
+        return False
+    return _clear_windows_power_throttling()
+
+
 def spawn_pool(workers: int):
     """Spawn-context worker pool.
 
     Explicit spawn on every platform: the sim runs inside the server's threaded
-    process, and fork would inherit its locks and IB sockets.
+    process, and fork would inherit its locks and IB sockets. Every worker runs
+    ``_clear_power_throttling`` before taking chunks so hybrid CPUs use all cores.
     """
-    return mp.get_context("spawn").Pool(workers)
+    return mp.get_context("spawn").Pool(workers, initializer=_clear_power_throttling)
