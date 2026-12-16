@@ -224,3 +224,21 @@ def test_promote_check_hashes_the_whole_family_tree(client):
     check = client.get("/api/lab/drafts/MyStrategy/promote-check").json()
     assert check["status"] == "ok" and check["held_out_net"] == pytest.approx(42.0)
     assert client.post("/api/lab/drafts/MyStrategy/promote", json={}).status_code == 200
+
+
+def test_promote_refuses_adding_waves_while_a_trade_is_working(client, monkeypatch):
+    from spx_trade_desk.strategy.engine import get_runtime
+    monkeypatch.setattr(server.state, "runtime", {})
+    monkeypatch.setattr(server.state, "strategy_open_positions", {})
+    server.state.strategies["MyStrategy"] = Strategy.from_dict(_strat())
+    get_runtime(server.state, "MyStrategy").pending = {"order_id": 501, "candidate": {}, "qty": 1}
+    s = _strat()
+    s["waves"] = [{"start": "13:00", "end": "13:30"}]
+    s["exit_rules"] = {"stop_loss": {"multiplier": 3.0}}
+    client.put("/api/lab/drafts/MyStrategy", json=s)
+    r = client.post("/api/lab/drafts/MyStrategy/promote", json={"on_clash": "overwrite"})
+    assert r.status_code == 409
+    assert r.json()["detail"] == ("'MyStrategy': strategy MyStrategy: waves can't be added or "
+                                  "removed while it has a working entry or an open spread; "
+                                  "save again once it is flat")
+    assert server.state.strategies["MyStrategy"].waves == []

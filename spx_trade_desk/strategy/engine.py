@@ -925,7 +925,7 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
         return
     if now_mono < rt.retry_after_mono:
         return                               # a rejected entry backs off before retrying
-    if not getattr(state, "positions_complete", False):
+    if not _positions_ready(state, name):
         return                               # positions unknown (boot/reconnect): no baseline yet
     best = ev.candidates[0]
     if not _has_margin(state, best, budget=strat.budget):
@@ -1005,6 +1005,42 @@ def _slot_busy(state, slot: SlotState) -> bool:
     return slot.pending is not None or _slot_trade_open(state, slot.trade)
 
 
+# Blocker reason while IB's account download (after boot or a reconnect) has not completed.
+POSITIONS_LOADING = "positions_loading"
+
+
+def _positions_ready(state, name: str) -> bool:
+    """True once IB's account download completed (``state.positions_complete``). Until then
+    no automated entry is placed: the account-strike check and the leg baseline would read an
+    empty portfolio. The block is logged once per strategy and episode with blocker
+    ``positions_loading`` and recorded in ``state.strategy_entry_blockers``."""
+    blockers = getattr(state, "strategy_entry_blockers", None)
+    if blockers is None:
+        blockers = {}
+        try:
+            state.strategy_entry_blockers = blockers
+        except AttributeError:
+            pass
+    if getattr(state, "positions_complete", False):
+        blockers.pop(name, None)
+        return True
+    if blockers.get(name) != POSITIONS_LOADING:
+        blockers[name] = POSITIONS_LOADING
+        logger.info(f"{name}: auto entry blocked ({POSITIONS_LOADING}): waiting for IB's "
+                    f"account download to complete")
+    return False
+
+
+def _legacy_stop_working(state, trade: Optional[dict]) -> bool:
+    """A legacy trade's stop may still be working: it has one that was neither retired by the
+    stop watcher nor filled."""
+    if trade is None:
+        return False
+    stop_id = trade.get("stop_order_id")
+    return (stop_id is not None and not trade.get("stop_retired")
+            and not _stop_order_filled(state, stop_id))
+
+
 def mode_switch_error(state, old: Optional[Strategy], new: Strategy) -> Optional[str]:
     """The save error for an edit that adds or removes waves (none <-> some) while the
     strategy holds a working entry or an open spread in either mode, else None. Changing the
@@ -1014,8 +1050,9 @@ def mode_switch_error(state, old: Optional[Strategy], new: Strategy) -> Optional
     rt = getattr(state, "runtime", {}).get(new.name)
     if rt is None:
         return None
-    legacy_busy = rt.pending is not None or (
-        rt.trade is not None and not rt.done) or new.name in state.strategy_open_positions
+    legacy_busy = (rt.pending is not None or (rt.trade is not None and not rt.done)
+                   or new.name in state.strategy_open_positions
+                   or _legacy_stop_working(state, rt.trade))   # done, its stop not yet retired
     slots_busy = any(_slot_busy(state, s) for s in rt.slots.values())
     if legacy_busy or slots_busy:
         return (f"strategy {new.name}: waves can't be added or removed while it has a working "
@@ -1277,7 +1314,7 @@ async def _wave_strategy_tick(ib, state, name: str, strat: Strategy, broadcast_f
                                  "eligible_waves": [i + 1 for i in eligible]}})
     if not (strat.auto_execute and ev.candidates):
         return
-    if not getattr(state, "positions_complete", False):
+    if not _positions_ready(state, name):
         return              # positions unknown (boot/reconnect): the strike check would be blind
     excess = _excess_liquidity(state)
     for i in eligible:
@@ -1606,8 +1643,7 @@ async def _update_parent_role(name: str, state, broadcast_fn=None, now=None) -> 
     trade = rt.trade
     cand = Candidate(**trade["candidate"])
     positions = find_strategy_positions(cand, state)
-    if len(positions) >= 2 and getattr(state, "positions_complete", False):
-        trade["legs_seen"] = True
+    _observe_legs(state, trade)    # this trade's own lots (over its baseline), never others'
     if len(positions) >= 2:
         # still open: refresh actual credit + water marks + time latches
         _sync_entry_fill(state, trade)

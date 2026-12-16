@@ -497,6 +497,67 @@ async def test_mode_switch_refused_while_busy(monkeypatch, app_state, to_waves):
 
 
 @pytest.mark.asyncio
+async def test_legacy_fill_on_top_of_held_lots_keeps_its_stop_while_positions_lag(monkeypatch,
+                                                                                 app_state):
+    """Lots already held at the strikes are not this trade's legs: they never let a lagging
+    flat read cancel its stop."""
+    rig = _WaveRig(monkeypatch, app_state, [], tp=TakeProfit(mode="pct_credit", value=0.5))
+    rig.hold(5100.0, 5090.0, 1)                      # held by hand at the strikes A picks
+    await rig.tick("10:00", 0)
+    o = rig.order(0)
+    assert o["short"] == 5100.0
+    h = rig.state.active_trades[o["oid"]]
+    h.status, h.filled = "Filled", 1.0               # filled; the portfolio lags
+    rig.state.active_trades[o["oid"] + 1] = _Handle("PreSubmitted", 0.0, remaining=1.0)
+    for i in range(4):
+        await rig.tick(f"10:0{1 + i}", 3 + 3 * i)
+    trade = rig.rt.trade
+    assert trade is not None and not trade.get("legs_seen")
+    assert not trade.get("stop_retired") and _stop_cancels(rig) == []
+    assert not rig.rt.done and "WaveTest" in rig.state.strategy_open_positions
+    rig.hold(5100.0, 5090.0, 1)                      # the trade's lot shows
+    await rig.tick("10:06", 30)
+    assert trade.get("legs_seen")
+    rig.hold(5100.0, 5090.0, -1)                     # closed by hand; the old lot stays
+    await rig.tick("10:07", 33)
+    await rig.tick("10:08", 36)
+    assert _stop_cancels(rig) == [o["oid"] + 1]
+
+
+def test_mode_switch_refused_while_a_done_legacy_trade_has_a_working_stop(app_state):
+    from spx_trade_desk.strategy.engine import get_runtime, mode_switch_error
+    old = Strategy(name="WaveTest", direction="bull_put", conditions=[],
+                   exit_rules=ExitRules(stop_loss=StopLoss(3.0)))
+    new = Strategy.from_dict({**old.to_dict(), "waves": [WaveSpec("10:00", "11:00").to_dict()]})
+    rt = get_runtime(app_state, "WaveTest")
+    rt.entered = rt.done = True                      # take profit accepted, map entry popped
+    rt.trade = {"candidate": A.to_dict(), "qty": 1, "stop_order_id": 77,
+                "close_reason": "take_profit"}
+    app_state.active_trades = {77: _Handle("PreSubmitted", 0.0, remaining=1.0)}
+    assert mode_switch_error(app_state, old, new) is not None
+    rt.trade["stop_retired"] = True                  # the stop watcher retired it
+    assert mode_switch_error(app_state, old, new) is None
+    rt.trade.pop("stop_retired")
+    app_state.active_trades[77].status = "Filled"    # or the stop itself filled
+    assert mode_switch_error(app_state, old, new) is None
+
+
+@pytest.mark.asyncio
+async def test_positions_loading_blocker_is_logged_once(monkeypatch, app_state, caplog):
+    import logging
+    rig = _WaveRig(monkeypatch, app_state, [WaveSpec("10:00", "11:00")])
+    rig.state.positions_complete = False
+    with caplog.at_level(logging.INFO, logger="spx_trade_desk.strategy.engine"):
+        await rig.tick("10:00", 0, refresh=False)
+        await rig.tick("10:01", 3, refresh=False)
+    msgs = [r.getMessage() for r in caplog.records if "positions_loading" in r.getMessage()]
+    assert len(msgs) == 1 and msgs[0].startswith("WaveTest:")
+    assert rig.state.strategy_entry_blockers == {"WaveTest": "positions_loading"}
+    await rig.tick("10:02", 6)
+    assert rig.state.strategy_entry_blockers == {} and len(rig.placed) == 1
+
+
+@pytest.mark.asyncio
 async def test_legacy_strategy_unchanged_through_run_strategy_tick(monkeypatch, app_state):
     rig = _WaveRig(monkeypatch, app_state, [], budget=2000.0)
     rig.strat.conditions = [Condition(kind="entry_window",
