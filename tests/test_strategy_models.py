@@ -178,3 +178,98 @@ def test_runtime_state_defaults():
     assert rt.trade is None
     assert rt.time_met is False
     assert rt.parent_cycle == 0
+
+
+# ---------------------------------------------------------------------------
+# Waves, distance and daily stop cap (piece 2)
+# ---------------------------------------------------------------------------
+
+import re
+
+
+def test_strategy_without_waves_round_trips_unchanged():
+    d = Strategy(name="MyStrategy", direction="bull_put", conditions=[]).to_dict()
+    assert d["waves"] == [] and d["daily_stop_cap"] is None
+    assert Strategy.from_dict({k: v for k, v in d.items() if k not in ("waves", "daily_stop_cap")}).waves == []
+
+
+def test_waves_round_trip():
+    w = [{"start": "13:00", "end": "13:45", "budget": 9000, "carry_surplus": False,
+          "min_lots": 1, "max_lots": 2, "reentries": 1, "wait_for_previous": False},
+         {"start": "13:30", "end": "14:30", "budget": None, "carry_surplus": True,
+          "min_lots": None, "max_lots": 3, "reentries": 0, "wait_for_previous": True}]
+    s = Strategy.from_dict({"name": "WaveTest", "direction": "bull_put", "conditions": [], "waves": w,
+                            "daily_stop_cap": 2})
+    assert s.to_dict()["waves"] == w and s.daily_stop_cap == 2
+
+
+def test_first_wave_wait_and_carry_saved_false():
+    s = Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [],
+                            "waves": [{"start": "13:00", "end": "13:30", "wait_for_previous": True,
+                                       "carry_surplus": True}]})
+    assert s.waves[0].wait_for_previous is False and s.waves[0].carry_surplus is False
+
+
+def test_carry_surplus_forces_wait():
+    s = Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [], "waves": [
+        {"start": "13:00", "end": "13:30"}, {"start": "13:15", "end": "14:00", "carry_surplus": True}]})
+    assert s.waves[1].wait_for_previous is True
+
+
+@pytest.mark.parametrize("wave,msg", [
+    ({"start": "1300", "end": "13:30"}, "wave 1: start and end must be HH:MM"),
+    ({"start": "14:00", "end": "13:30"}, "wave 1: start must not be after end"),
+    ({"start": "09:00", "end": "10:00"}, "wave 1: times must be within 09:30-16:00"),
+    ({"start": "13:00", "end": "13:30", "budget": 0}, "wave 1: budget must be greater than 0"),
+    ({"start": "13:00", "end": "13:30", "min_lots": 3, "max_lots": 2}, "wave 1: min spreads must not exceed max spreads"),
+    ({"start": "13:00", "end": "13:30", "reentries": 11}, "wave 1: re-entries must be a whole number from 0 to 10"),
+])
+def test_wave_validation_messages(wave, msg):
+    with pytest.raises(ValueError, match=re.escape(msg)):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [], "waves": [wave]})
+
+
+@pytest.mark.parametrize("wave,msg", [
+    ({"start": "13:00", "end": "13:30", "min_lots": 0}, "wave 1: min spreads must be a whole number of at least 1"),
+    ({"start": "13:00", "end": "13:30", "max_lots": 1.5}, "wave 1: max spreads must be a whole number of at least 1"),
+    ({"start": "13:00", "end": "13:30", "reentries": -1}, "wave 1: re-entries must be a whole number from 0 to 10"),
+    ({"start": "13:00", "end": "16:30"}, "wave 1: times must be within 09:30-16:00"),
+])
+def test_wave_validation_more_messages(wave, msg):
+    with pytest.raises(ValueError, match=re.escape(msg)):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [], "waves": [wave]})
+
+
+def test_wave_messages_are_numbered_from_one():
+    with pytest.raises(ValueError, match=re.escape("wave 2: budget must be greater than 0")):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [], "waves": [
+            {"start": "13:00", "end": "13:30"}, {"start": "13:30", "end": "14:00", "budget": -5}]})
+
+
+def test_waves_and_entry_window_conflict():
+    with pytest.raises(ValueError, match="has no entry window condition"):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "waves": [{"start": "13:00", "end": "13:30"}],
+                            "conditions": [{"kind": "entry_window", "params": {"start": "10:00", "end": "11:00"}}]})
+
+
+def test_distance_max_below_min():
+    with pytest.raises(ValueError, match="max moves must not be below min moves"):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [
+            {"kind": "short_distance", "params": {"min_sd": 2.0, "max_sd": 1.5}}]})
+
+
+def test_distance_with_one_side_blank_is_ok():
+    s = Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [
+        {"kind": "short_distance", "params": {"min_sd": 2.0, "max_sd": None, "min_points": 30}}]})
+    assert s.conditions[0].kind == "short_distance"
+
+
+@pytest.mark.parametrize("cap", [0, -1, 1.5, "2"])
+def test_daily_stop_cap_must_be_whole_number(cap):
+    with pytest.raises(ValueError, match=re.escape("daily stop cap must be a whole number of at least 1")):
+        Strategy.from_dict({"name": "W", "direction": "bull_put", "conditions": [], "daily_stop_cap": cap})
+
+
+def test_condition_kinds_include_short_distance():
+    from spx_trade_desk.strategy.models import CONDITION_KINDS
+    assert "short_distance" in CONDITION_KINDS and "entry_window" in CONDITION_KINDS

@@ -353,13 +353,17 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
                 elif msg.startswith("strategy_save:"):
                     try:
                         body = json.loads(msg.split(":", 1)[1])
-                        strat = Strategy.from_dict(body)
-                        err = _budget_error(state, strat.budget)
+                        try:
+                            strat = Strategy.from_dict(body)
+                            err = _budget_error(state, strat.budget)
+                            if not err:
+                                save_strategy(None, strat)   # raises on a rule problem
+                        except ValueError as e:   # field / wave / live-rule validation
+                            err = str(e)
                         if err:
                             out.send_message({"type": "strategy_error", "data": {"message": err}})
                             continue
                         state.strategies[strat.name] = strat
-                        save_strategy(None, strat)
                         out.send_message(_strategy_list_payload(state))
                     except Exception as e:
                         logger.error(f"strategy_save error: {e}", exc_info=True)

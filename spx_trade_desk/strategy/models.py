@@ -9,10 +9,13 @@ BUCKET_OPS = ("above", "below", "range")
 
 DEFAULT_RUN_DAYS = [0, 1, 2, 3, 4]   # Mon=0 .. Fri=4 (all weekdays)
 
+CONDITION_KINDS = ("entry_window", "short_delta", "short_distance", "spread_width",
+                   "credit", "trend", "volatility")
+
 
 @dataclass
 class Condition:
-    kind: str                                    # entry_window|short_delta|spread_width|credit|trend|volatility
+    kind: str                                    # one of CONDITION_KINDS
     enabled: bool = True
     params: Dict[str, Any] = field(default_factory=dict)
 
@@ -99,6 +102,71 @@ class TriggerSpec:
         return cls(kind=d["kind"], enabled=d.get("enabled", True), params=dict(d.get("params") or {}))
 
 
+def _whole_or_raw(v: Any) -> Any:
+    """An integral number as int (9 or 9.0 -> 9); anything else unchanged so
+    ``rules.wave_problems`` can report it. Booleans are never whole numbers."""
+    if isinstance(v, float) and not isinstance(v, bool) and v.is_integer():
+        return int(v)
+    return v
+
+
+@dataclass
+class WaveSpec:
+    """One entry wave: its own ET window, size and re-entry allowance (spec 5.1)."""
+    start: str                      # "HH:MM" ET, inclusive
+    end: str                        # "HH:MM" ET, inclusive
+    budget: Optional[float] = None  # margin for one entry of this wave; None = strategy budget
+    carry_surplus: bool = False     # wave 2+: add wave N-1's unused budget
+    min_lots: Optional[int] = None  # fewest spreads worth opening; None = 1
+    max_lots: Optional[int] = None  # most spreads to open; None = no cap beyond the budget
+    reentries: int = 0              # new spreads allowed after this wave's own stops (0..10)
+    wait_for_previous: bool = False  # wave 2+ only
+
+    def to_dict(self) -> dict:
+        return {
+            "start": self.start,
+            "end": self.end,
+            "budget": self.budget,
+            "carry_surplus": self.carry_surplus,
+            "min_lots": self.min_lots,
+            "max_lots": self.max_lots,
+            "reentries": self.reentries,
+            "wait_for_previous": self.wait_for_previous,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict, index: int) -> "WaveSpec":
+        """Parse wave ``index`` (0-based). Normalizes wave 1's wait/carry to False and
+        makes ``carry_surplus`` force ``wait_for_previous``. Raises ValueError only on a
+        value that cannot be read at all; the range rules live in ``rules.wave_problems``."""
+        n = index + 1
+        if not isinstance(d, dict):
+            raise ValueError(f"wave {n}: start and end must be HH:MM")
+        budget = d.get("budget")
+        if budget is not None:
+            try:
+                budget = float(budget)
+            except (TypeError, ValueError):
+                raise ValueError(f"wave {n}: budget must be greater than 0") from None
+        carry = bool(d.get("carry_surplus", False))
+        wait = bool(d.get("wait_for_previous", False))
+        if index == 0:
+            carry = wait = False
+        elif carry:
+            wait = True
+        reentries = d.get("reentries", 0)
+        return cls(
+            start=d.get("start", ""),
+            end=d.get("end", ""),
+            budget=budget,
+            carry_surplus=carry,
+            min_lots=_whole_or_raw(d.get("min_lots")),
+            max_lots=_whole_or_raw(d.get("max_lots")),
+            reentries=_whole_or_raw(0 if reentries is None else reentries),
+            wait_for_previous=wait,
+        )
+
+
 @dataclass
 class RuntimeState:
     cycle: int = 0                 # current arming cycle (increments on re-arm / day roll)
@@ -127,6 +195,8 @@ class Strategy:
     parent_name: str = ""                                # "" = master (standalone)
     subsequent_triggers: List[TriggerSpec] = field(default_factory=list)
     trigger_logic: str = "any"                           # "any" | "all"
+    waves: List[WaveSpec] = field(default_factory=list)  # [] = one implicit wave (spec 5.2)
+    daily_stop_cap: Optional[int] = None                 # None = off; no new entries after N stops today
 
     def to_dict(self) -> dict:
         return {
@@ -146,6 +216,8 @@ class Strategy:
             "parent_name": self.parent_name,
             "subsequent_triggers": [t.to_dict() for t in self.subsequent_triggers],
             "trigger_logic": self.trigger_logic,
+            "waves": [w.to_dict() for w in self.waves],
+            "daily_stop_cap": self.daily_stop_cap,
         }
 
     @classmethod
@@ -172,7 +244,8 @@ class Strategy:
         for t in triggers:
             if t.kind not in TRIGGER_KINDS:
                 raise ValueError(f"Invalid trigger kind: {t.kind}")
-        return cls(
+        waves = [WaveSpec.from_dict(w, i) for i, w in enumerate(d.get("waves") or [])]
+        s = cls(
             name=d["name"],
             direction=direction,
             conditions=[Condition.from_dict(c) for c in d.get("conditions", [])],
@@ -189,4 +262,11 @@ class Strategy:
             parent_name=d.get("parent_name", ""),
             subsequent_triggers=triggers,
             trigger_logic=trigger_logic,
+            waves=waves,
+            daily_stop_cap=_whole_or_raw(d.get("daily_stop_cap")),
         )
+        from spx_trade_desk.strategy.rules import wave_problems   # rules imports this module
+        problems = wave_problems(s)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return s

@@ -320,3 +320,22 @@ async def test_strategy_disarm_sends_strategy_list(app_state, tmp_path, monkeypa
     assert len(lists) == 2
     assert lists[0]["data"]["strategies"][0]["armed"] is True
     assert lists[-1]["data"]["strategies"][0]["armed"] is False
+
+
+@pytest.mark.asyncio
+async def test_strategy_save_returns_wave_rule_errors(app_state, tmp_path, monkeypatch):
+    p = tmp_path / "strategies.json"
+    monkeypatch.setattr(store, "STRATEGIES_PATH", p)
+    no_stop = _body("WaveTest")
+    no_stop["waves"] = [{"start": "13:00", "end": "13:30"}]
+    bad_wave = _body("WaveBad")
+    bad_wave["waves"] = [{"start": "14:00", "end": "13:30"}]
+    ws = FakeWS([f"strategy_save:{json.dumps(no_stop)}", f"strategy_save:{json.dumps(bad_wave)}"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    msgs = [e["data"]["message"] for e in ws.sent_by_type("strategy_error")]
+    assert msgs == ["a strategy with waves needs a stop-loss multiplier (and can't hold to expiry)",
+                    "wave 1: start must not be after end"]
+    assert "WaveTest" not in app_state.strategies and "WaveBad" not in app_state.strategies
+    assert not p.exists()

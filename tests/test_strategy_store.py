@@ -1,4 +1,4 @@
-import os, pytest
+import os, re, pytest
 from spx_trade_desk.strategy.models import Strategy, Condition, ExitRules, TriggerSpec
 from spx_trade_desk.strategy.store import load_strategies, save_strategy, delete_strategy
 
@@ -74,3 +74,65 @@ def test_load_applies_validation(tmp_path):
         "orphan": _child("orphan", "gone"),
     })
     assert set(load_strategies(str(p))) == {"master"}
+
+
+# ---------------------------------------------------------------------------
+# Live rules for wave strategies (piece 2)
+# ---------------------------------------------------------------------------
+
+from spx_trade_desk.strategy.models import StopLoss, WaveSpec
+
+STOP_MSG = "a strategy with waves needs a stop-loss multiplier (and can't hold to expiry)"
+FAMILY_MSG = "a strategy with waves can't be a parent or a child"
+
+
+def _wave_strategy(name="WaveTest", stop=True, hold=False, parent=""):
+    return Strategy(name=name, direction="bull_put", conditions=[],
+                    exit_rules=ExitRules(stop_loss=StopLoss(multiplier=4.0) if stop else None,
+                                         hold_to_expire=hold),
+                    waves=[WaveSpec(start="13:00", end="13:30")],
+                    parent_name=parent,
+                    subsequent_triggers=([TriggerSpec(kind="parent_exit_reason",
+                                                      params={"reason": "stop_loss"})]
+                                         if parent else []))
+
+
+def test_save_refuses_wave_strategy_without_stop(tmp_path):
+    p = str(tmp_path / "strategies.json")
+    with pytest.raises(ValueError, match=re.escape(STOP_MSG)):
+        save_strategy(p, _wave_strategy(stop=False))
+    with pytest.raises(ValueError, match=re.escape(STOP_MSG)):
+        save_strategy(p, _wave_strategy(hold=True))
+    assert load_strategies(p) == {}
+
+
+def test_save_refuses_wave_strategy_in_family(tmp_path):
+    p = str(tmp_path / "strategies.json")
+    save_strategy(p, Strategy(name="master", direction="bull_put", conditions=[]))
+    with pytest.raises(ValueError, match=re.escape(FAMILY_MSG)):
+        save_strategy(p, _wave_strategy(parent="master"))
+    # A wave strategy that another strategy names as its parent.
+    save_strategy(p, _wave_strategy(name="WaveParent"))
+    with pytest.raises(ValueError, match=re.escape(FAMILY_MSG)):
+        save_strategy(p, _child("kid", "WaveParent"))
+    assert set(load_strategies(p)) == {"master", "WaveParent"}
+
+
+def test_save_accepts_valid_wave_strategy(tmp_path):
+    p = str(tmp_path / "strategies.json")
+    save_strategy(p, _wave_strategy())
+    out = load_strategies(p)
+    assert out["WaveTest"].waves == [WaveSpec(start="13:00", end="13:30")]
+
+
+def test_validate_drops_wave_strategy_failing_live_rules():
+    strat = {"WaveTest": _wave_strategy(stop=False), "ok": _wave_strategy(name="ok")}
+    assert set(validate_strategy_tree(strat)) == {"ok"}
+
+
+def test_live_rule_problems_lists_every_problem():
+    from spx_trade_desk.strategy.rules import live_rule_problems, wave_problems
+    s = _wave_strategy(stop=False, parent="master")
+    assert wave_problems(s) == []
+    assert live_rule_problems(s, {"master": Strategy(name="master", direction="bull_put",
+                                                     conditions=[])}) == [FAMILY_MSG, STOP_MSG]
