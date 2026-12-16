@@ -201,39 +201,6 @@
 .budget-liquidity { color: var(--text-faint); font-size: 11px; margin: 4px 0 2px; }
 .budget-liquidity span { color: var(--up); font-weight: 600; }
 
-/* Validation modal preview (reuses .order-modal-* shell) */
-#stratValidateBody h4.strat-validate-h {
-    margin: 12px 0 4px;
-    color: var(--text-strong);
-    font-size: 13px;
-}
-#stratValidateBody .strat-validate-list {
-    margin: 0 0 6px;
-    padding-left: 18px;
-    color: var(--text);
-    font-size: 12px;
-}
-#stratValidateBody .strat-validate-list li { margin: 2px 0; }
-#stratValidateBody .strat-validate-ok {
-    background: var(--up-bg);
-    color: var(--up);
-    border: 1px solid var(--up);
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-    margin-bottom: 10px;
-}
-#stratValidateBody .strat-validate-errors {
-    background: var(--down-bg);
-    color: var(--down);
-    border: 1px solid var(--down);
-    border-radius: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-    margin-bottom: 10px;
-}
-#stratValidateBody .strat-validate-errors ul { margin: 4px 0 0; padding-left: 18px; }
-
 /* ---------------------------------------------------------------------------
    Strategy run-days toggle (Mon..Fri pill buttons)
    --------------------------------------------------------------------------- */
@@ -258,3 +225,21 @@
     font-weight: 600;
 }
 #strategyEditor label.caps + label.caps { margin-top: 4px; }
+
+/* "?" help chips in the live-desk rules pane (same pattern as lab.css). */
+#strategyRules .help {
+  display: inline-block; margin-left: 4px; vertical-align: middle; background: var(--bg-raised);
+  color: var(--text-muted); border-radius: 50%; width: 18px; height: 18px; line-height: 18px;
+  text-align: center; font-size: 12px; cursor: default; position: relative;
+}
+#strategyRules .help:focus { outline: 2px solid var(--border-strong); }
+#strategyRules .help .tooltip {
+  display: none; position: absolute; top: 26px; left: 50%; transform: translateX(-50%);
+  background: var(--bg-overlay); color: var(--text-strong); padding: 8px 10px; border-radius: 6px; font-size: 12px;
+  width: 280px; z-index: 460; text-align: left; line-height: 1.25; white-space: normal; font-weight: 400;
+}
+#strategyRules .help:hover .tooltip, #strategyRules .help:focus .tooltip { display: block; }
+#strategyRules .rs-row { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; font-size: 12px; }
+#strategyRules .rs-h { margin-top: 8px; font-weight: 600; color: var(--text-strong); font-size: 12px; }
+#strategyRules .rs-list { margin: 2px 0; padding-left: 18px; font-size: 12px; }
+#strategyRules > button { margin-top: 10px; }

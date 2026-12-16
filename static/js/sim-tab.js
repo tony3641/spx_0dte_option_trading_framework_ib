@@ -7,6 +7,7 @@
     let pollTimer = null;
     let pollFailures = 0;   // consecutive status-fetch failures (bounded retry in poll())
     let activeJobId = null;
+    let currentDraft = null; // the selected Lab draft, as handed over by draftChanged()
 
     const $ = (id) => document.getElementById(id);
 
@@ -28,11 +29,13 @@
         }).filter(v => v !== null);
     }
 
-    function buildConfig() {
+    function buildConfig(draft) {
         const spot = num('simSpot');
         return {
-            strategy_name: $('simStrategy').value,
-            mode: $('simMode').value,
+            strategy_name: draft.strategy.name,
+            strategy: draft.strategy,
+            children: draft.children,
+            mode: ($('simWithChildren').checked && draft.children.length) ? 'family' : 'single',
             source: $('simSource').value,
             csv_path: $('simCsvPath').value.trim(),
             bar_size: $('simBarSize').value,
@@ -54,8 +57,39 @@
         };
     }
 
+    // A child's entries depend on its parent: the replay and tune pages and the jobs refuse
+    // a child named on its own, so the Monte Carlo page does too. Run is off with the reason
+    // and a hint to select or create the parent.
+    function childReason(draft) {
+        const s = draft && draft.strategy;
+        if (!s || !s.parent_name) return '';
+        return '\'' + s.name + '\' is a child of \'' + s.parent_name + '\'; run its parent, which runs the ' +
+            'whole family. Select or create \'' + s.parent_name + '\' (top left).';
+    }
+
+    function updateRunEnabled() {
+        const reason = childReason(currentDraft);
+        const why = $('simWhy');
+        if (why) why.textContent = reason;
+        if ($('simRun')) $('simRun').disabled = !!reason || pollTimer !== null;
+    }
+
     async function run() {
-        const cfg = buildConfig();
+        const draft = StrategyLab.getDraft();
+        currentDraft = draft;
+        const childWhy = childReason(draft);
+        if (childWhy) {
+            $('simStatus').className = 'sim-status error';
+            $('simStatus').textContent = childWhy;
+            updateRunEnabled();
+            return;
+        }
+        if (!draft.strategy) {
+            $('simStatus').className = 'sim-status error';
+            $('simStatus').textContent = 'Select or create a draft first (picker above).';
+            return;
+        }
+        const cfg = buildConfig(draft);
         clearReport();          // every run starts from a blank report — no stale charts
         currentConfig = cfg;
         $('simStatus').className = 'sim-status';
@@ -73,11 +107,13 @@
             }
             const { job_id } = await r.json();
             activeJobId = job_id;
+            StrategyLab.markRun('mc', draft.hash);
+            refreshStale();
             poll(job_id);
         } catch (err) {
             $('simStatus').className = 'sim-status error';
             $('simStatus').textContent = String(err.message || err);
-            $('simRun').disabled = false;
+            updateRunEnabled();
             $('simCancel').disabled = true;
         }
     }
@@ -117,7 +153,7 @@
             if (terminal) {
                 clearInterval(pollTimer);
                 pollTimer = null;
-                $('simRun').disabled = false;
+                updateRunEnabled();
                 $('simCancel').disabled = true;
                 if (state && state.state === 'error') $('simStatus').className = 'sim-status error';
             }
@@ -126,7 +162,8 @@
 
     async function cancel() {
         clearInterval(pollTimer);
-        $('simRun').disabled = false;
+        pollTimer = null;
+        updateRunEnabled();
         $('simCancel').disabled = true;
         if (activeJobId) await fetch(`/api/sim/cancel/${activeJobId}`, { method: 'POST' });
     }
@@ -161,8 +198,24 @@
         $('simStatus').className = 'sim-status';
         $('simStatus').textContent = '';
         $('simExport').disabled = true;
-        $('simRun').disabled = false;
+        updateRunEnabled();
         $('simCancel').disabled = true;
+        StrategyLab.markRun('mc', null);
+        refreshStale();
+    }
+
+    // Stale banner: the numbers stay visible, the banner says they predate the current draft.
+    function refreshStale() {
+        $('simStale').style.display = StrategyLab.isStale('mc') ? '' : 'none';
+    }
+
+    // Called by the Lab page when the selected draft or its rules change.
+    function draftChanged(draft) {
+        currentDraft = draft;
+        $('simChildrenRow').style.display = draft && draft.children.length ? '' : 'none';
+        if (!(draft && draft.children.length)) $('simWithChildren').checked = false;
+        updateRunEnabled();
+        refreshStale();
     }
 
     // -------- rendering --------
@@ -425,15 +478,6 @@
         URL.revokeObjectURL(a.href);
     }
 
-    function refreshStrategies() {
-        const sel = $('simStrategy');
-        if (!sel || !Array.isArray(state.strategies)) return;
-        const prev = sel.value;
-        sel.innerHTML = state.strategies.map(s =>
-            `<option value="${s.name}">${s.name}${s.parent_name ? ' (child)' : ''}</option>`).join('');
-        if (prev && state.strategies.some(s => s.name === prev)) sel.value = prev;
-    }
-
     function pricingText(r) {
         const days = r.library
             ? `${r.library.days} days, last ${r.library.last_capture || 'none'}` : 'no library';
@@ -449,7 +493,6 @@
 
     async function onShow() {
         if (_simNeedsRetheme) { _simNeedsRetheme = false; render(); }
-        refreshStrategies();
         if (!$('simPricingInfo').textContent) {
             try {
                 const resp = await fetch('/api/sim/pricing');
@@ -483,14 +526,15 @@
         $('simClear').addEventListener('click', clearReport);
         $('simExport').addEventListener('click', exportReport);
         $('simRebuildPricing').addEventListener('click', rebuildPricing);
+        updateRunEnabled();
     }
 
     document.addEventListener('DOMContentLoaded', init);
     let _simNeedsRetheme = false;
     window.addEventListener('themechange', () => {
         if (!currentResult) return;
-        if (state.activeTab === 'sim') render(); else _simNeedsRetheme = true;
+        if (state.activeTab === 'lab') render(); else _simNeedsRetheme = true;
     });
 
-    window.SimTab = { init, onShow };
+    window.SimTab = { init, onShow, draftChanged };
 })();

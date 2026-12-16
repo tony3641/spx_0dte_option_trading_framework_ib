@@ -356,3 +356,20 @@ async def test_mock_live_bars_return_the_initial_bars_and_push_until_cancelled()
     mock.push_live_bar(req_id, "bar-2")
     assert got == ["bar-1"] and errors == [162] and mock.live_bar_subs == {}
     assert mock.count_calls("cancel_historical_bars") == 1
+
+
+@pytest.mark.asyncio
+async def test_mock_paced_historical_bars_wait_on_the_pacer_and_log_the_request():
+    class CountingPacer:
+        acquired = 0
+
+        async def acquire(self, n=1):
+            self.acquired += n
+            return 0.0
+
+    mock = MockIBClient()
+    mock.pacer = CountingPacer()
+    bars = await mock.req_historical_bars_paced(_contract(), duration="1 D", bar_size="1 min")
+    assert bars == [] and mock.pacer.acquired == 1
+    assert mock.call_log[-1]["method"] == "req_historical_bars"
+    assert mock.call_log[-1]["duration"] == "1 D"

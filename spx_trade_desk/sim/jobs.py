@@ -7,16 +7,18 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from spx_trade_desk.market.hours import ET
 from spx_trade_desk.sim import library as sim_library
 from spx_trade_desk.sim.calibrate import CalibratedModel, calibrate
-from spx_trade_desk.sim.config import SimRunConfig, sweep_cells
+from spx_trade_desk.sim.config import BAR_SECONDS, SimRunConfig, sweep_cells
 from spx_trade_desk.sim.data import BarSeries, load_bars
+from spx_trade_desk.sim.engine import resolve_costs
 from spx_trade_desk.sim.parallel import chunk_payloads, compute_chunk, resolve_workers, spawn_pool
+from spx_trade_desk.sim.price_source import ZModelSource
 from spx_trade_desk.sim.pricing import build_ladder
 from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.sim.risk import build_cell_payload, spot_fan_quantiles
@@ -29,16 +31,18 @@ _CALIB_CACHE: Dict[tuple, CalibratedModel] = {}
 
 _registry: Dict[str, dict] = {}
 _busy: Optional[str] = None
+_busy_label = "simulation"       # kind name of the slot holder; default keeps the old message
 _lock = threading.Lock()
 _REGISTRY_MAX_KEPT = 10          # spec §7: keep the last ~10 finished results in memory
 _TERMINAL_STATES = ("done", "error", "cancelled")
 
 
 def reset_registry() -> None:
-    global _busy
+    global _busy, _busy_label
     with _lock:
         _registry.clear()
         _busy = None
+        _busy_label = "simulation"
 
 
 def _prune_registry(max_keep: int = _REGISTRY_MAX_KEPT) -> None:
@@ -74,19 +78,77 @@ def cancel(job_id: str) -> bool:
     return True
 
 
-def start_run(cfg_dict: dict, state=None, ib=None) -> dict:
+def claim_slot(job_id: str, label: str = "simulation") -> None:
+    """Take the single heavy-job slot for ``job_id``; raises when another job holds it.
+
+    A held slot whose registry entry is not there yet counts as busy (the claimer is about
+    to register it). ``label`` names the kind for the busy message; the default keeps the
+    original "a simulation job is already running" text so existing callers are unchanged.
+    """
+    global _busy, _busy_label
+    with _lock:
+        if _busy is not None and _registry.get(_busy, {"state": "queued"}).get("state") in (
+                "queued", "loading", "calibrating", "simulating"):
+            raise RuntimeError(f"a {_busy_label} job is already running")
+        _busy = job_id
+        _busy_label = label
+
+
+def release_slot(job_id: str) -> None:
+    """Free the slot if ``job_id`` still owns it (a no-op for anyone else)."""
     global _busy
+    with _lock:
+        if _busy == job_id:
+            _busy = None
+
+
+def _inline_strategy(value, what: str):
+    """A Strategy from an inline dict; malformed input is a ValueError (HTTP 400), not a
+    500 from a missing key or a wrong type."""
+    from spx_trade_desk.strategy.models import Strategy
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} must be an object with the strategy's rules")
+    try:
+        return Strategy.from_dict(value)
+    except KeyError as e:
+        raise ValueError(f"{what} is missing the field {e}") from None
+    except (TypeError, ValueError, AttributeError) as e:
+        raise ValueError(f"{what} is not valid: {e}") from None
+
+
+def _inline_override(cfg_dict: dict):
+    """Pop the optional inline ``strategy`` / ``children`` dicts (Strategy Lab drafts) off the
+    config dict and build Strategy objects; None when no inline strategy was given. A child
+    draft is refused as the root: its entries depend on its parent, so it cannot run on its
+    own (the Lab pages disable Run for one; this also guards direct API callers)."""
+    strategy = cfg_dict.pop("strategy", None)
+    children = cfg_dict.pop("children", None)
+    if strategy is None:
+        return None
+    strat = _inline_strategy(strategy, "strategy")
+    if strat.parent_name:
+        raise ValueError(f"strategy {strat.name!r} is a child of {strat.parent_name!r}; "
+                         f"run its parent, which runs the whole family")
+    if children is not None and not isinstance(children, list):
+        raise ValueError("children must be a list of strategies")
+    kids = [_inline_strategy(child, f"child {i}")
+            for i, child in enumerate(children or [], 1)]
+    return (strat, kids)
+
+
+def start_run(cfg_dict: dict, state=None, ib=None) -> dict:
+    cfg_dict = dict(cfg_dict)
+    override = _inline_override(cfg_dict)
     cfg = SimRunConfig.from_dict(cfg_dict)
     cfg.validate()
+    job_id = uuid.uuid4().hex[:12]
+    claim_slot(job_id)
     with _lock:
-        if _busy is not None and _registry.get(_busy, {}).get("state") in (
-                "queued", "loading", "calibrating", "simulating"):
-            raise RuntimeError("a simulation job is already running")
-        job_id = uuid.uuid4().hex[:12]
-        _busy = job_id
         _registry[job_id] = dict(id=job_id, cfg=cfg, state="queued", progress=0.0,
                                  message="", result=None, cancelled=False,
                                  created=time.time())
+        if override is not None:
+            _registry[job_id]["strategy_override"] = override
     job = _registry[job_id]
     try:
         loop = asyncio.get_running_loop()
@@ -111,9 +173,7 @@ def start_run(cfg_dict: dict, state=None, ib=None) -> dict:
     except Exception as e:
         # A failed start would strand `_busy` (nothing reaches _execute's finally to
         # clear it) and leave a queued job that can never finish. Reset and error it.
-        with _lock:
-            if _busy == job_id:
-                _busy = None
+        release_slot(job_id)
         job["state"] = "error"
         job["message"] = f"failed to start sim worker thread: {e}"
     return {"job_id": job_id}
@@ -158,7 +218,8 @@ def _calib_key(cfg: SimRunConfig) -> tuple:
 
 def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
                      spot0: float, cancel_check: Optional[Callable[[], bool]] = None,
-                     state=None) -> dict:
+                     state=None,
+                     strategy_override: Optional[Tuple["Strategy", List["Strategy"]]] = None) -> dict:
     """Full pipeline over all sweep cells. Deterministic per (cfg, bars, spot0).
 
     Chunks run on a process pool when the resolved worker count allows; both
@@ -177,19 +238,26 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
         # anchor): keep it out of the cache so the next run retries the lookup.
         if model.vix1d_prev is not None:
             _CALIB_CACHE[key] = model
-    strat = _get_strategy(cfg, state)
-    children = []
-    if cfg.mode == "family" and state is not None:
-        children = [s for s in state.strategies.values() if s.parent_name == strat.name]
+    if strategy_override is not None:
+        # Inline strategy (Strategy Lab draft): never looked up, never cached.
+        strat, children = strategy_override[0], list(strategy_override[1])
+    else:
+        strat = _get_strategy(cfg, state)
+        children = []
+        if cfg.mode == "family" and state is not None:
+            children = [s for s in state.strategies.values() if s.parent_name == strat.name]
     ladder = build_ladder(spot0, cfg.ladder_range_pct)
     pricer = build_pricing_model(model, cfg)   # per-run dials + anchor; NOT cached with the model
     run_warnings = list(model.warnings)
     if pricer.anchor_source == "garch" and model.vix1d_prev is None:
         run_warnings.append("pricing: ATM anchor = GARCH level (no VIX1D prior close)")
+    costs = resolve_costs(cfg)              # once, in the parent: workers never read the file
+    run_warnings.extend(costs[3])
     cells = sweep_cells(cfg)
     n_chunks = (cfg.n_paths + cfg.chunk_size - 1) // cfg.chunk_size
-    payloads = chunk_payloads(cfg, model, strat, children, ladder, pricer, cells,
-                              n_chunks, spot0)
+    source = ZModelSource(pricer, cfg.steps_per_day(), BAR_SECONDS[cfg.bar_size])
+    payloads = chunk_payloads(cfg, model, strat, children, ladder, source, cells,
+                              n_chunks, spot0, costs)
     workers = resolve_workers(cfg, len(payloads))
 
     # Index-keyed aggregation: a cell's payload is built only once every one of
@@ -257,6 +325,10 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
                            flat_iv=cfg.flat_iv, atm_iv=cfg.atm_iv,
                            vol_cap_mult=cfg.vol_cap_mult, skew_beta=cfg.skew_beta,
                            budget_beta=cfg.budget_beta, pricing_tier=cfg.pricing_tier),
+                costs=dict(commission_open=costs[0], commission_close=costs[1],
+                           stop_slippage=costs[2], stop_fill=cfg.stop_fill,
+                           stop_check=cfg.stop_check, entry_fill=cfg.entry_fill,
+                           entry_concession=cfg.entry_concession),
                 workers=workers, cancelled=cancelled)
     # SPX path fan: a property of the market simulation, not of any sweep cell (spot
     # dynamics ignore SL/k), so the first cell's full path set represents the run. A
@@ -274,7 +346,6 @@ def _execute(job_id: str, state, ib=None) -> None:
     ``ib`` is UNUSED / reserved: the simulator rejects ``source='ib'`` in
     SimRunConfig.validate(), so bar data here always comes from csv/yfinance.
     """
-    global _busy
     job = _registry[job_id]
     cfg: SimRunConfig = job["cfg"]
 
@@ -303,6 +374,8 @@ def _execute(job_id: str, state, ib=None) -> None:
         # children + strategy resolution); pure/scripted runs (state=None) must not — the
         # test suite's stub execute_pipeline has no `state` parameter.
         kwargs = {} if state is None else {"state": state}
+        if job.get("strategy_override") is not None:
+            kwargs["strategy_override"] = job["strategy_override"]
         result = execute_pipeline(cfg, bars, progress, spot0,
                                   cancel_check=lambda: job["cancelled"], **kwargs)
         job["result"] = result
@@ -314,9 +387,7 @@ def _execute(job_id: str, state, ib=None) -> None:
         logger.exception("sim job failed")
         job["state"], job["message"] = "error", str(e)
     finally:
-        with _lock:
-            if _busy == job_id:
-                _busy = None
+        release_slot(job_id)
 
 
 def _push_ws(job: dict, progress: float, message: str) -> None:

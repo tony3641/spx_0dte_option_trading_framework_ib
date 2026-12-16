@@ -21,6 +21,7 @@
     <link rel="stylesheet" href="/static/css/settings.css">
     <link rel="stylesheet" href="/static/css/mobile.css">
     <link rel="stylesheet" href="/static/css/sim.css">
+    <link rel="stylesheet" href="/static/css/lab.css">
 </head>
 <body>
     <!-- Header -->
@@ -104,7 +105,7 @@
         <button class="tab-btn" data-tab="chain" onclick="switchTab('chain')">Option Chain</button>
         <button class="tab-btn" data-tab="account" onclick="switchTab('account')">Account</button>
         <button class="tab-btn" data-tab="strategies" onclick="switchTab('strategies')">Strategies</button>
-        <button class="tab-btn" data-tab="sim" onclick="switchTab('sim')">Simulation</button>
+        <button class="tab-btn" data-tab="lab" onclick="switchTab('lab')">Strategy Lab</button>
         <button class="tab-btn" data-tab="log" onclick="switchTab('log')">Log</button>
     </div>
 
@@ -462,9 +463,8 @@
             <div class="strat-list-pane">
                 <h3>Strategies</h3>
                 <div id="strategyNav"></div>
-                <button class="btn btn-primary" onclick="newStrategy()">+ New Strategy</button>
             </div>
-            <div class="strat-editor-pane" id="strategyEditor"></div>
+            <div class="strat-editor-pane" id="strategyRules"></div>
             <div class="strat-scanner-pane" id="strategyScanner"></div>
         </div>
     </div>
@@ -481,21 +481,59 @@
         </div>
     </div>
 
-    <!-- Simulation Tab -->
-    <div class="tab-panel" id="simTab" style="display:none;">
+    <!-- Strategy Lab Tab -->
+    <div class="tab-panel" id="labTab" style="display:none;">
+      <div class="lab-shell">
+        <div class="lab-head">
+          <label class="lab-field">Draft
+            <select id="labPicker"></select>
+            <span class="lab-tag" id="labDraftTag"></span>
+            <span class="help" tabindex="0" aria-label="Draft picker explanation">?<span class="tooltip" role="tooltip">The Lab works on drafts: private copies of strategy rules kept in their own file. Drafts never trade and never appear in the live Strategies list until you promote one. A draft that is triggered by another draft is shown nested under its parent.</span></span>
+          </label>
+          <button id="labNew">New</button>
+          <span class="help" tabindex="0" aria-label="New draft explanation">?<span class="tooltip" role="tooltip">Start a blank draft with the same defaults as a new strategy on the Strategies tab.</span></span>
+          <select id="labCopySelect" aria-label="Live strategy to copy"></select>
+          <span class="help" tabindex="0" aria-label="Live strategy to copy explanation">?<span class="tooltip" role="tooltip">The live strategy (and its child strategies) that Copy from live copies into a new draft. The live strategy is not changed.</span></span>
+          <button id="labCopy">Copy from live</button>
+          <span class="help" tabindex="0" aria-label="Copy from live explanation">?<span class="tooltip" role="tooltip">Copy a live strategy (and its child strategies) into drafts. The copies are always disarmed and never auto-execute. The live strategy is not changed.</span></span>
+          <button id="labDelete">Delete</button>
+          <span class="help" tabindex="0" aria-label="Delete draft explanation">?<span class="tooltip" role="tooltip">Remove the selected draft and any draft that depends on it. Live strategies are never touched. You are asked to confirm first.</span></span>
+          <button id="labPromote" class="lab-primary">Promote to live</button>
+          <span class="help" tabindex="0" aria-label="Promote explanation">?<span class="tooltip" role="tooltip">Write the selected draft (and its children) to the live Strategies list. Promoted strategies always arrive disarmed with auto-execute off, so nothing trades until you arm it on the Strategies tab. If a live strategy has the same name you choose to overwrite it (only while it is disarmed) or to rename the draft.</span></span>
+          <span class="lab-runs" id="labRuns">
+            <button type="button" id="labRunsBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="labRunsMenu">Recent runs</button>
+            <span class="help" tabindex="0" aria-label="Recent runs explanation">?<span class="tooltip" role="tooltip">Reload a saved Replay or Tune run from this Lab. Choosing one opens its page with the saved numbers again and shows the draft-changed banner when the selected draft's rules differ from the run's. It never starts a run and never changes a draft; uploaded files and statements are never listed here.</span></span>
+            <div class="lab-runs-menu hidden" id="labRunsMenu" role="menu" aria-label="Recent runs"></div>
+          </span>
+          <span class="lab-spacer"></span>
+          <button type="button" class="lab-chip chip" id="labChipData" aria-haspopup="dialog" aria-expanded="false">Data: ...</button>
+          <span class="help tip-end" tabindex="0" aria-label="Data status explanation">?<span class="tooltip" role="tooltip">How many days of 1-minute SPX and VIX1D price history Replay can use: green with the day count when there are days to replay, amber when there are none. Click it to open the Data &amp; costs panel, where you fetch history from IB or import CSV files.</span></span>
+          <button type="button" class="lab-chip chip" id="labChipCosts" aria-haspopup="dialog" aria-expanded="false">Costs: ...</button>
+          <span class="help tip-end" tabindex="0" aria-label="Costs status explanation">?<span class="tooltip" role="tooltip">Whether a fill-cost calibration is stored for replays: green when calibrated (commission and stop slippage fitted from your IBKR statements), amber when not calibrated. Click it to open the Data &amp; costs panel, where you fit the costs and can remove a calibration.</span></span>
+          <button id="labRulesToggle" aria-expanded="false">Rules</button>
+          <span class="help" tabindex="0" aria-label="Rules drawer explanation">?<span class="tooltip" role="tooltip">On narrow windows the rules column is hidden; this button opens it as a drawer.</span></span>
+        </div>
+        <div class="lab-seg" id="labSeg" role="tablist" style="display:none;"></div>
+        <div class="lab-body">
+          <div class="lab-main" id="labMain">
+            <div id="labPages"></div>
+            <div id="labSimPage">
       <div class="sim-layout">
         <div class="sim-panel">
-          <h3>Simulation run</h3>
-          <label>Strategy root
-            <select id="simStrategy"></select>
-          </label>
-          <label>Mode
-            <select id="simMode">
-              <option value="single">Single strategy</option>
-              <option value="family">Family (parent + children)</option>
-            </select>
-          </label>
+          <h3>Monte Carlo run</h3>
+          <label class="sim-check" id="simChildrenRow" style="display:none;"><input id="simWithChildren" type="checkbox"> With children
+            <span class="help" tabindex="0" aria-label="With children explanation">?
+              <span class="tooltip" role="tooltip">Simulate the draft together with the child drafts that depend on it (parent plus follow-up entries), instead of the parent alone. Shown only when the selected draft has children.</span>
+            </span></label>
+          <details class="lab-run-settings" id="simRunSettings">
+          <summary>Run settings
+            <span class="help" tabindex="0" aria-label="Run settings explanation">?
+              <span class="tooltip" role="tooltip">Data source, path count, seed, pricing dials and the stop and strike sweeps. The strategy itself always comes from the selected draft above; nothing here changes it.</span>
+            </span></summary>
           <label>Data source
+            <span class="help" tabindex="0" aria-label="Data source explanation">?
+              <span class="tooltip" role="tooltip">Where the Monte Carlo gets its daily bars for calibration: Auto tries the CSV path first, then yfinance, then IB; the other choices force one source. The Tune page has the same choice when evaluating on Monte Carlo.</span>
+            </span>
             <select id="simSource">
               <option value="auto">Auto (CSV → yfinance → IB)</option>
               <option value="csv">CSV</option>
@@ -552,7 +590,7 @@
             <input id="simRuinPct" type="number" value="20" step="1"></label>
           <label>Stop slippage (pts)
             <span class="help" tabindex="0" aria-label="Stop slippage explanation">?
-              <span class="tooltip" role="tooltip">Added to the stop trigger price (you exit at trigger + this), modeling market-order slippage through the spread.</span>
+              <span class="tooltip" role="tooltip">Market-order slippage on a stop, in option points. A stop fills at the higher of the stop trigger and the spread's mark on the bar that tripped it (a gap fills at the gap), plus this, capped at the spread width. The fill calibration's slippage is not used here: it is measured against the replay model's prices, so it is the replay's default only.</span>
             </span>
             <input id="simStopExtra" type="number" value="0.10" step="0.05"></label>
           <h4>Stress dials</h4>
@@ -595,19 +633,25 @@
               <span class="tooltip" role="tooltip">Short-strike distance in standard deviations of the simulated day. One sweep row per value. The same k maps to very different deltas depending on the data's volatility &mdash; compare rows, not absolutes.</span>
             </span>
             <input id="simKList" placeholder="0.4, 0.6, 0.8"></label>
+          </details>
           <div class="sim-actions">
-            <button id="simRun" class="sim-run-btn">Run</button>
+            <button id="simRun" class="sim-run-btn" aria-describedby="simWhy">Run</button>
+            <span class="help" tabindex="0" aria-label="Run explanation">?
+              <span class="tooltip" role="tooltip">Run the Monte Carlo for the selected draft. A child draft cannot be run on its own: select or create its parent instead, because a child's entries depend on its parent and the run would not mean anything on its own.</span>
+            </span>
             <button id="simCancel" disabled>Cancel</button>
             <button id="simClear">Clear</button>
             <span class="help" tabindex="0" aria-label="Clear report explanation">?
               <span class="tooltip" role="tooltip">Wipes the report back to its initial blank state &mdash; charts, tiles, sweep table, status. Your form inputs are kept. A run already in flight keeps running on the server; every new Run also starts from a blank report automatically.</span>
             </span>
           </div>
+          <div class="lab-why" id="simWhy" role="status"></div>
           <div class="sim-progress-wrap"><div id="simProgress"></div></div>
           <div id="simStatus" class="sim-status"></div>
           <div id="simDataInfo" class="sim-datainfo"></div>
         </div>
         <div class="sim-results">
+          <div id="simStale" class="lab-stale" style="display:none;" role="status">Draft changed since this run; numbers below are from the earlier version.</div>
           <div class="sim-report-head">
             <h3>Simulation report</h3>
             <p class="sim-report-note">Each row in the sweep table is one (SL&nbsp;&times;,&nbsp;k) configuration; the SPX fan at the top shows the simulated market for the whole run, and the charts below show the selected row's outcome distribution. Hover the “?” circles — next to every control and chart — for plain-language explanations.</p>
@@ -663,6 +707,450 @@
           </div>
         </div>
       </div>
+            </div>
+            <!-- Replay page (static/js/lab-replay.js): this markup is moved into the Lab's page area when the page first opens. -->
+            <div id="labReplayPage" style="display:none;">
+              <div class="lab-rp" data-run="idle">
+                <div class="lab-rp-panel">
+                  <h3>Replay</h3>
+                  <p class="lab-rp-intro">Re-run the selected draft on the real days in your price history. It only reads the price store: nothing is sent to IB and nothing is traded.</p>
+                  <div class="lab-rp-row">
+                    <label class="lab-rp-field">From <input type="date" id="labRpFrom"></label>
+                    <span class="help" tabindex="0" aria-label="From date explanation">?<span class="tooltip" role="tooltip">The first day to replay. It starts as the first day in your price history; pick a later day to replay a shorter range. Leave it empty to start at the first day.</span></span>
+                  </div>
+                  <div class="lab-rp-row">
+                    <label class="lab-rp-field">To <input type="date" id="labRpTo"></label>
+                    <span class="help" tabindex="0" aria-label="To date explanation">?<span class="tooltip" role="tooltip">The last day to replay. It starts as the last day in your price history. Leave it empty to run to the last day. A range with fewer than 40 replayed days is too short to hold any days out.</span></span>
+                  </div>
+                  <div class="lab-rp-row" id="labRpChildrenRow" hidden>
+                    <label class="lab-rp-check"><input type="checkbox" id="labRpChildren" checked> With children</label>
+                    <span class="help" tabindex="0" aria-label="With children explanation">?<span class="tooltip" role="tooltip">Replay the draft together with the child drafts that depend on it (the parent plus its follow-up entries) instead of the parent alone. Shown only when the selected draft has children.</span></span>
+                  </div>
+                  <details class="lab-rp-settings" id="labRpSettings">
+                    <summary>Run settings <span class="help" tabindex="0" aria-label="Run settings explanation">?<span class="tooltip" role="tooltip">Options for this replay. The rules always come from the selected draft; nothing here changes them.</span></span></summary>
+                    <div class="lab-rp-row">
+                      <label class="lab-rp-check"><input type="checkbox" id="labRpAllDays"> Use all days for ranking</label>
+                      <span class="help" tabindex="0" aria-label="Use all days explanation">?<span class="tooltip" role="tooltip">Turn the hold-out off: every replayed day counts as tuned and no days are kept apart to check the rules on, so the result is labeled not held out. Leave it unticked unless you have a reason: a hold-out lowers the risk of fitting noise but does not remove it.</span></span>
+                    </div>
+                  </details>
+                  <div class="lab-rp-row lab-rp-actions">
+                    <button type="button" id="labRpRun" class="lab-primary" aria-describedby="labRpWhy">Run</button>
+                    <span class="help" tabindex="0" aria-label="Run explanation">?<span class="tooltip" role="tooltip">Replay the selected draft on the days from From to To, using the real prices in your history. It runs in the background and can be cancelled. The Lab runs one heavy job at a time, so a run is refused while a fetch, an import or another run is still going. A child draft is not replayed on its own, because its entries depend on its parent: select the parent, which replays the whole family.</span></span>
+                    <button type="button" id="labRpCancel" disabled>Cancel</button>
+                    <span class="help" tabindex="0" aria-label="Cancel explanation">?<span class="tooltip" role="tooltip">Stop the running replay. It stops between chunks of 20 days, so it can take a moment. A cancelled replay saves nothing.</span></span>
+                  </div>
+                  <div class="lab-why" id="labRpWhy" role="status"></div>
+                  <div class="lab-job" id="labRpJob" hidden>
+                    <div class="lab-job-line"><span id="labRpJobTitle">Replaying the draft</span><span id="labRpJobPct" class="lab-faint"></span></div>
+                    <div class="lab-progress" id="labRpJobBar" role="progressbar" aria-label="Replay progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labRpJobFill"></div></div>
+                    <div class="lab-job-msg" id="labRpJobMsg"></div>
+                  </div>
+                  <div class="lab-outcome" id="labRpStatus" role="status" data-tone="" hidden></div>
+                </div>
+                <div class="lab-rp-results">
+                  <div class="lab-stale" id="labRpStale" role="status" hidden>Draft changed since this run; numbers below are from the earlier version.</div>
+                  <p class="lab-rp-empty" id="labRpEmpty">Run a replay to see its results here: the numbers, an equity curve, results by year and by VIX1D level, and one row for every day.</p>
+                  <div class="lab-rp-out" id="labRpResults" hidden>
+                    <div class="lab-rp-banner" id="labRpBanner" role="note" aria-label="Warnings and caveats for these numbers">
+                      <strong>Read this before trusting the numbers</strong>
+                      <ul id="labRpBannerList"></ul>
+                    </div>
+                    <div class="lab-rp-mix" id="labRpMix"></div>
+                    <div class="lab-rp-notice" id="labRpNotice" role="status" hidden></div>
+                    <div class="lab-rp-tiles" id="labRpTiles">
+                      <div class="lab-rp-tile" data-tile="net"><div class="k">Net P&amp;L<span class="help" tabindex="0" aria-label="Net explanation">?<span class="tooltip" role="tooltip">Total profit or loss of every replayed day, after the commissions and stop slippage the engine used. The banner says whether those costs were calibrated.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="win_rate"><div class="k">Win rate<span class="help" tabindex="0" aria-label="Win rate explanation">?<span class="tooltip" role="tooltip">The share of traded days that ended with a profit.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="max_dd"><div class="k">Max drawdown<span class="help" tabindex="0" aria-label="Max drawdown explanation">?<span class="tooltip" role="tooltip">The largest fall of the running total from a peak to a later low, in dollars. It is the worst stretch you would have had to sit through.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="stops"><div class="k">Stops<span class="help" tabindex="0" aria-label="Stops explanation">?<span class="tooltip" role="tooltip">How many trades were closed by the stop loss. On model-priced days replay finds stops less often and later than real trading would (the banner says when that applies), so treat the count as a floor.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="worst_day"><div class="k">Worst day<span class="help" tabindex="0" aria-label="Worst day explanation">?<span class="tooltip" role="tooltip">The single worst day of the replay, with its date and how the trade ended.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="cvar5"><div class="k">CVaR 5%<span class="help" tabindex="0" aria-label="CVaR explanation">?<span class="tooltip" role="tooltip">The average result of the worst 5% of traded days: how bad the bad days are on average, not only the single worst one.</span></span></div><div class="v"></div><div class="s"></div></div>
+                      <div class="lab-rp-tile" data-tile="days"><div class="k">Days traded<span class="help" tabindex="0" aria-label="Days traded explanation">?<span class="tooltip" role="tooltip">Days with a trade, out of all the sessions in the range. The other days were skipped; the day table says why for each one.</span></span></div><div class="v"></div><div class="s"></div></div>
+                    </div>
+                    <section class="lab-rp-block" id="labRpSpansBlock" hidden>
+                      <div class="lab-rp-head">Tuned span and held-out span<span class="help" tabindex="0" aria-label="Held-out span explanation">?<span class="tooltip" role="tooltip">The replayed days are split in time: the first 75% are the tuned span (the days to tune and rank rules on), the last 25% the held-out span (days kept apart to check them). A held-out result far below the tuned one is a sign the rules fit the tuned days by chance. The split reduces over-tuning; it does not remove it.</span></span></div>
+                      <table class="lab-rp-table" id="labRpSpans">
+                        <thead><tr><th>Span</th><th>Days traded</th><th>Net</th><th>Win rate</th><th>Max drawdown</th><th>Stops</th><th>CVaR 5%</th></tr></thead>
+                        <tbody></tbody>
+                      </table>
+                    </section>
+                    <section class="lab-rp-block">
+                      <div class="lab-rp-head">Equity curve<span class="help" tabindex="0" aria-label="Equity curve explanation">?<span class="tooltip" role="tooltip">The running total of net profit and loss, day by day; skipped days stay flat. The shaded band, when there is one, is the held-out span.</span></span></div>
+                      <div class="lab-rp-chart" id="labRpChart" role="img" aria-label="Equity curve of the replay"></div>
+                      <div class="lab-rp-note" id="labRpSpanNote" hidden></div>
+                    </section>
+                    <div class="lab-rp-two">
+                      <section class="lab-rp-block">
+                        <div class="lab-rp-head">By year<span class="help" tabindex="0" aria-label="By year explanation">?<span class="tooltip" role="tooltip">Trades, net profit and loss and win rate for each calendar year in the range.</span></span></div>
+                        <table class="lab-rp-table" id="labRpYears">
+                          <thead><tr><th>Year</th><th>Trades</th><th>Net</th><th>Win rate</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </section>
+                      <section class="lab-rp-block">
+                        <div class="lab-rp-head">By VIX1D at entry<span class="help" tabindex="0" aria-label="By VIX1D explanation">?<span class="tooltip" role="tooltip">The same figures grouped by the VIX1D level when the trade was entered. VIX1D is the market's own estimate of the day's expected move; a higher level means a more volatile day.</span></span></div>
+                        <table class="lab-rp-table" id="labRpRegimes">
+                          <thead><tr><th>VIX1D</th><th>Trades</th><th>Net</th><th>Win rate</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </section>
+                    </div>
+                    <section class="lab-rp-block">
+                      <div class="lab-rp-head">Day table <span class="lab-faint" id="labRpDayCount"></span><span class="help" tabindex="0" aria-label="Day table explanation">?<span class="tooltip" role="tooltip">One row for every session in the range. A skipped day shows why: the strategy's own schedule, a half day, an FOMC or NFP day, or too little price data. Price source says how the day's option prices were made: from recorded option chains, or from the model.</span></span>
+                        <span class="lab-spacer"></span>
+                        <button type="button" id="labRpCsv">Download CSV</button><span class="help" tabindex="0" aria-label="Download CSV explanation">?<span class="tooltip" role="tooltip">Save the day table as a CSV file: one row per day, with the span (tuned or held out) and the price source. The file is made in your browser and is not stored on the server.</span></span>
+                      </div>
+                      <div class="lab-rp-scroll">
+                        <table class="lab-rp-table" id="labRpDays">
+                          <thead><tr><th>Date</th><th>Result</th><th>Entry</th><th>Short / long</th><th>Qty</th><th>Credit</th><th>Exit</th><th>Net</th><th>Price source</th><th>Span</th></tr></thead>
+                          <tbody></tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <!-- Tune page (static/js/lab-tune.js): this markup is moved into the Lab's page area when the page first opens. -->
+            <div id="labTunePage" style="display:none;">
+              <div class="lab-tn" data-run="idle">
+                <div class="lab-tn-panel">
+                  <h3>Tune</h3>
+                  <p class="lab-tn-intro">Try a few values for the rules you picked with Try... in the Rules column. Each value is a variant compared with the baseline. Nothing here trades, and nothing changes the draft until you Apply to draft.</p>
+                  <div class="lab-tn-notice" id="labTnFamilyNotice" role="status" hidden>Family draft: tuning runs the parent without its children. The variants compare the parent's rules alone.</div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-field">Evaluate on
+                      <select id="labTnEvaluateOn">
+                        <option value="replay">Replay (real days in your price history)</option>
+                        <option value="mc">Monte Carlo (simulated paths)</option>
+                      </select>
+                    </label>
+                    <span class="help" tabindex="0" aria-label="Evaluate on explanation">?<span class="tooltip" role="tooltip">Replay runs every variant on the real days in your price history, the same way the Replay page does. Monte Carlo runs the simulator, one seed to rank and (with the hold-out on) two more seeds kept apart to check the winner. The rules always come from the selected draft.</span></span>
+                  </div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-field">Mode
+                      <select id="labTnMode">
+                        <option value="one_at_a_time">One at a time</option>
+                        <option value="combine">Combine</option>
+                      </select>
+                    </label>
+                    <span class="help" tabindex="0" aria-label="Mode explanation">?<span class="tooltip" role="tooltip">One at a time changes each tried value on its own against the baseline (sum of the value counts: the usual choice). Combine changes every tried rule together, one variant for every combination (product of the value counts) &mdash; handy for two rules that interact, but the count grows fast.</span></span>
+                  </div>
+                  <div id="labTnReplayRange">
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">From <input type="date" id="labTnFrom"></label>
+                      <span class="help" tabindex="0" aria-label="From date explanation">?<span class="tooltip" role="tooltip">The first day to replay every variant on. It starts as the first day in your price history; leave it empty to start at the first day.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">To <input type="date" id="labTnTo"></label>
+                      <span class="help" tabindex="0" aria-label="To date explanation">?<span class="tooltip" role="tooltip">The last day to replay every variant on. It starts as the last day in your price history. A range with fewer than 40 replayed days is too short to hold any days out.</span></span>
+                    </div>
+                  </div>
+                  <div id="labTnMcRows" hidden>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Data source
+                        <select id="labTnMcSource">
+                          <option value="auto">Auto (CSV &rarr; yfinance &rarr; IB)</option>
+                          <option value="csv">CSV</option>
+                          <option value="yfinance">yfinance</option>
+                        </select>
+                      </label>
+                      <span class="help" tabindex="0" aria-label="Data source explanation">?<span class="tooltip" role="tooltip">Where the Monte Carlo gets its daily bars for calibration, the same choices as the Monte Carlo page. Auto tries the CSV path first, then yfinance, then IB.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">CSV path <input id="labTnMcCsv" placeholder="tests/fixtures/SPX_1min_10d.csv"></label>
+                      <span class="help" tabindex="0" aria-label="CSV path explanation">?<span class="tooltip" role="tooltip">Timestamped OHLC file (ET) used when the source is CSV or Auto finds it. Leave blank to let Auto use yfinance or IB as the Monte Carlo page does.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Paths <input id="labTnMcPaths" type="number" value="10000" min="10" step="100"></label>
+                      <span class="help" tabindex="0" aria-label="Paths explanation">?<span class="tooltip" role="tooltip">Monte Carlo paths per run. More paths give steadier estimates and take longer; the default is the Monte Carlo page's 10,000.</span></span>
+                    </div>
+                    <div class="lab-tn-row">
+                      <label class="lab-tn-field">Seed <input id="labTnMcSeed" type="number" value="42"></label>
+                      <span class="help" tabindex="0" aria-label="Seed explanation">?<span class="tooltip" role="tooltip">Ranking seed (the Monte Carlo page's default is 42). With the hold-out on, the next two seeds run too and are shown as held-out columns; with it off, only this seed runs.</span></span>
+                    </div>
+                  </div>
+                  <div class="lab-tn-row">
+                    <label class="lab-tn-check"><input type="checkbox" id="labTnAllDays"> Use all days for ranking</label>
+                    <span class="help" tabindex="0" aria-label="Use all days explanation">?<span class="tooltip" role="tooltip">Turn the hold-out off: for Replay every day counts as tuned; for Monte Carlo only the ranking seed runs. No days or seeds are kept apart to check the result, so the results are labeled not held out. Leave it unticked unless you have a reason: a hold-out reduces, but does not remove, over-fitting.</span></span>
+                  </div>
+                  <div class="lab-tn-row lab-tn-actions">
+                    <button type="button" id="labTnRun" class="lab-primary" aria-describedby="labTnWhy" disabled>Run</button>
+                    <span class="help" tabindex="0" aria-label="Run tune explanation">?<span class="tooltip" role="tooltip">Run the tried values against the baseline on the chosen evaluation, using the selected draft's rules. The button shows how many variants the tries make; over 60 variants it is off with the reason. The job runs in the background and can be cancelled. The Lab runs one heavy job at a time.</span></span>
+                    <button type="button" id="labTnCancel" disabled>Cancel</button>
+                    <span class="help" tabindex="0" aria-label="Cancel tune explanation">?<span class="tooltip" role="tooltip">Stop the running tune. It stops after the variant in progress, saves nothing, and frees the Lab for the next job.</span></span>
+                  </div>
+                  <div class="lab-why" id="labTnWhy" role="status"></div>
+                  <div class="lab-tn-tries" id="labTnTries"></div>
+                  <div class="lab-job" id="labTnJob" hidden>
+                    <div class="lab-job-line"><span id="labTnJobTitle">Tuning the draft</span><span id="labTnJobPct" class="lab-faint"></span></div>
+                    <div class="lab-progress" id="labTnJobBar" role="progressbar" aria-label="Tune progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labTnJobFill"></div></div>
+                    <div class="lab-job-msg" id="labTnJobMsg"></div>
+                  </div>
+                  <div class="lab-outcome" id="labTnStatus" role="status" data-tone="" hidden></div>
+                </div>
+                <div class="lab-tn-results">
+                  <div class="lab-stale" id="labTnStale" role="status" hidden>Draft changed since this run; numbers below are from the earlier version.</div>
+                  <p class="lab-tn-empty" id="labTnEmpty">Add values with Try... on a rule in the Rules column, then run a tune to see the variants here: one row per variant, the change versus baseline, the held-out columns, and a curve when one rule has three or more values.</p>
+                  <div class="lab-tn-out" id="labTnResults" hidden>
+                    <div class="lab-tn-banner" id="labTnBanner" role="note" aria-label="Warnings and caveats for these numbers">
+                      <strong>Read this before trusting the numbers</strong>
+                      <ul id="labTnBannerList"></ul>
+                    </div>
+                    <div class="lab-tn-notice" id="labTnNotice" role="status" hidden></div>
+                    <section class="lab-tn-block" id="labTnCurveBlock" hidden>
+                      <div class="lab-tn-head">Curve view <span class="lab-tn-sub" id="labTnCurveTitle"></span><span class="help" tabindex="0" aria-label="Curve view explanation">?<span class="tooltip" role="tooltip">Shown when one rule has three or more values tried one at a time. One line is the tuned span (or all days when not held out); the other is the held-out span, plotted separately so a plateau and a spike look different.</span></span></div>
+                      <div class="lab-tn-chart" id="labTnCurve" role="img" aria-label="Curve view of the tune results"></div>
+                    </section>
+                    <section class="lab-tn-block">
+                      <div class="lab-tn-head">Results <span class="lab-tn-sub" id="labTnInfo"></span><span class="help" tabindex="0" aria-label="Results table explanation">?<span class="tooltip" role="tooltip">One row per variant with its changed rule(s). The baseline (labeled parent only for a family draft) is pinned first; the rest start sorted by the tuned span. The change versus baseline sits beside each number, and the held-out columns are shown beside the tuned ones but never used for ranking or the best mark. Click a column heading to sort by that tuned-span figure. Apply to draft copies a row's values into the draft as a normal edit; it never promotes.</span></span></div>
+                      <div class="lab-tn-scroll">
+                        <table class="lab-rp-table lab-tn-table" id="labTnTable">
+                          <thead></thead>
+                          <tbody></tbody>
+                        </table>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <aside class="lab-rules" id="labRules">
+            <div class="lab-rules-head">
+              <h3>Rules <span class="help" tabindex="0" aria-label="Rules column explanation">?<span class="tooltip" role="tooltip">A read-only summary of the selected draft: main parameters, conditions, triggers and child strategies. Use Edit all rules to change them; every edit is saved to the draft immediately.</span></span></h3>
+              <button id="labRulesClose" aria-label="Close rules">Close</button>
+              <span class="help" tabindex="0" aria-label="Close rules explanation">?<span class="tooltip" role="tooltip">Close the rules drawer. The rules are unchanged; reopen it with the Rules button, or make the window wider.</span></span>
+            </div>
+            <div class="lab-rule-name" id="labRuleName">No draft selected</div>
+            <div id="labSummary" class="lab-summary"></div>
+            <button id="labEditRules" disabled>Edit all rules...</button>
+            <span class="help" tabindex="0" aria-label="Edit rules explanation">?<span class="tooltip" role="tooltip">Open the full rule editor on this draft. Changes are saved to the draft as you make them.</span></span>
+          </aside>
+        </div>
+      </div>
+      <div class="lab-rule-panel" id="labRulePanel" style="display:none;">
+        <div class="lab-rule-panel-head"><strong id="labRulePanelTitle">Edit rules</strong>
+          <button id="labRuleDone">Done</button>
+          <span class="help" tabindex="0" aria-label="Done explanation">?<span class="tooltip" role="tooltip">Close the rule editor. Every valid edit is already saved to the draft; invalid edits are listed at the top and are not saved.</span></span></div>
+        <div id="labRuleErrors" class="lab-errors"></div>
+        <div id="labRuleHost" class="strat-editor-pane"></div>
+      </div>
+      <div class="order-modal-backdrop hidden" id="labPromoteModal">
+        <div class="order-modal">
+          <div class="order-modal-title">Promote to live</div>
+          <div class="order-modal-body" id="labPromoteBody"></div>
+          <div class="order-modal-footer">
+            <span class="lab-modal-btn"><button class="order-modal-cancel" id="labPromoteCancel">Cancel</button>
+              <span class="help" tabindex="0" aria-label="Cancel promote explanation">?<span class="tooltip" role="tooltip">Close this dialog without promoting anything. The draft and the live Strategies list stay as they are.</span></span></span>
+            <span class="lab-modal-btn"><button class="order-modal-confirm" id="labPromoteConfirm">Promote (disarmed)</button>
+              <span class="help" tabindex="0" aria-label="Promote confirmation explanation">?<span class="tooltip" role="tooltip">Write the draft (and its child drafts) to the live Strategies list, always disarmed with auto-execute off. Nothing trades until you arm it on the Strategies tab.</span></span></span>
+          </div>
+        </div>
+      </div>
+      <div class="order-modal-backdrop hidden" id="labConfirm">
+        <div class="order-modal">
+          <div class="order-modal-title">Delete draft?</div>
+          <div class="order-modal-body" id="labConfirmBody"></div>
+          <div class="order-modal-footer">
+            <span class="lab-modal-btn"><button class="order-modal-cancel" id="labConfirmNo">Keep</button>
+              <span class="help" tabindex="0" aria-label="Keep draft explanation">?<span class="tooltip" role="tooltip">Keep the draft. Nothing is deleted.</span></span></span>
+            <span class="lab-modal-btn"><button class="order-modal-confirm" id="labConfirmYes">Delete</button>
+              <span class="help" tabindex="0" aria-label="Delete draft confirmation explanation">?<span class="tooltip" role="tooltip">Delete the selected draft and every draft that depends on it. Live strategies are never touched.</span></span></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Data & costs drawer (static/js/lab-data.js): three boxes stacked top to bottom (price history,
+           your costs, check prices), then one line of chain-recording status. -->
+      <div class="lab-drawer-scrim hidden" id="labDataScrim"></div>
+      <aside class="lab-drawer hidden" id="labDataDrawer" role="dialog" aria-modal="true" aria-labelledby="labDataTitle" tabindex="-1">
+        <div class="lab-drawer-head">
+          <strong id="labDataTitle">Data &amp; costs</strong>
+          <span class="help" tabindex="0" aria-label="Data and costs explanation">?<span class="tooltip" role="tooltip">The data the Strategy Lab needs besides your rules. Replay re-runs a draft on real past days, so it needs 1-minute SPX and VIX1D price history; this panel shows what you have and lets you add more.</span></span>
+          <span class="lab-spacer"></span>
+          <button type="button" id="labDataClose">Close</button>
+          <span class="help" tabindex="0" aria-label="Close explanation">?<span class="tooltip" role="tooltip">Close this panel. A fetch or import that is running carries on in the background; open the panel again from the Data chip to see how it is doing.</span></span>
+        </div>
+        <div class="lab-drawer-body">
+          <section class="lab-box" id="labBox1" data-box="1" aria-labelledby="labBox1Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">1</span>
+              <h3 id="labBox1Title">Price history</h3>
+              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labHistPill">...</span>
+            </div>
+            <p class="lab-status" id="labHistStatus" role="status"></p>
+            <div class="lab-row lab-top" id="labCoverageRow" hidden>
+              <details class="lab-coverage" id="labCoverage">
+                <summary>Excluded and missing days <span id="labCoverageCount"></span></summary>
+                <ul class="lab-coverage-list" id="labCoverageList"></ul>
+              </details>
+              <span class="help" tabindex="0" aria-label="Excluded days explanation">?<span class="tooltip" role="tooltip">Days Replay skips because their prices are incomplete: too many SPX bars missing, a session with no SPX bars at all, or no VIX1D prices. Fetching or importing the missing prices brings them back.</span></span>
+            </div>
+            <div class="lab-job" id="labJob" hidden>
+              <div class="lab-job-line"><span id="labJobTitle"></span><span id="labJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labJobBar" role="progressbar" aria-label="Job progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labJobFill"></div></div>
+              <div class="lab-job-msg" id="labJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel explanation">?<span class="tooltip" role="tooltip">Stop the running job. A fetch or an import keeps what it has already saved; running it again only adds what is still missing.</span></span>
+              </div>
+              <div class="lab-faint" id="labJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labOutcome" role="status" data-tone="" hidden></div>
+            <div class="lab-why" id="labBusyWhy" role="status"></div>
+
+            <div class="lab-row">
+              <label class="lab-field">From (optional) <input type="date" id="labFetchSince"></label>
+              <span class="help" tabindex="0" aria-label="First day to fetch explanation">?<span class="tooltip" role="tooltip">The first day to fetch. Leave it blank to continue from the last day already stored; an empty store needs a first day. A recent start (a few weeks back) is quick, and a long range takes longer.</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labFetch" class="lab-primary" aria-describedby="labFetchWhy">Fetch from IB</button>
+              <span class="help" tabindex="0" aria-label="Fetch from IB explanation">?<span class="tooltip" role="tooltip">Download the missing 1-minute SPX, VIX1D and VIX bars from Interactive Brokers through the dashboard's own connection. It only reads market data and never places an order. It runs in the background and can take several minutes. It holds the one heavy-job slot, so replays and tunes wait until it ends. Cancel stops it; what it already saved stays.</span></span>
+            </div>
+            <div class="lab-why" id="labFetchWhy" role="status"></div>
+
+            <hr class="lab-sep">
+            <div class="lab-row">
+              <div class="lab-drop" id="labDrop" tabindex="0" role="button" aria-describedby="labStaged">Drop 1-minute CSV files here, or click to choose them</div>
+              <input type="file" id="labFile" accept=".csv,text/csv" multiple hidden>
+              <span class="help" tabindex="0" aria-label="CSV files explanation">?<span class="tooltip" role="tooltip">Choose or drop one or more 1-minute CSV files with the columns ts, open, high, low and close (times in New York time). They go to this dashboard's own server only, are merged into the history store and are deleted afterwards. A time already in the store keeps its stored row and counts as a duplicate. Choosing files again replaces the earlier choice.</span></span>
+            </div>
+            <div class="lab-staged" id="labStaged" aria-live="polite">No files chosen yet.</div>
+            <div class="lab-row">
+              <label class="lab-field">Series
+                <select id="labSeries">
+                  <option value="SPX">SPX</option>
+                  <option value="VIX1D">VIX1D</option>
+                </select>
+              </label>
+              <span class="help" tabindex="0" aria-label="Series explanation">?<span class="tooltip" role="tooltip">Which price series the chosen files hold: SPX (the index) or VIX1D (the one-day VIX). Import one series at a time, SPX files and VIX1D files separately; a day needs both to be usable.</span></span>
+              <label class="lab-field">Times are
+                <select id="labLabel">
+                  <option value="open" selected>bar open</option>
+                  <option value="close">bar close</option>
+                </select>
+              </label>
+              <span class="help" tabindex="0" aria-label="Time stamp meaning explanation">?<span class="tooltip" role="tooltip">What a time stamp in your files means. Bar open: a row stamped 09:30 holds the bar from 09:30 to 09:31. Bar close: that same bar is stamped 09:31. The wrong choice shifts every price by one minute.</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labImport" class="lab-primary" disabled>Import CSV</button>
+              <span class="help" tabindex="0" aria-label="Import explanation">?<span class="tooltip" role="tooltip">Upload the chosen files and merge them into the history store, using the series and time meaning selected above. Rows outside regular trading hours, on days the exchange was closed, not on a whole minute or with bad prices are dropped. The result shows how many bars were added, how many were duplicates and how many were dropped.</span></span>
+            </div>
+          </section>
+          <section class="lab-box" id="labBox2" data-box="2" aria-labelledby="labBox2Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">2</span>
+              <h3 id="labBox2Title">Your costs (optional)</h3>
+              <span class="help" tabindex="0" aria-label="Your costs explanation">?<span class="tooltip" role="tooltip">Optional fill costs for replays: commission per contract and the extra cost a stop pays, fitted from your own trades in IBKR Activity Statement CSV files. Without a calibration replays still run, using no commission and the draft's own stop settings. Fitting uses the heavy-job slot, so other Lab jobs wait until it ends.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labCostsPill">...</span>
+            </div>
+            <p class="lab-status" id="labCostsIntro">Drop your IBKR Activity Statement CSV files to fit commission and stop slippage from your fills. The statements are not kept: the server deletes them when the fit ends and keeps only the fitted numbers (fill_calibration.json).</p>
+            <div class="lab-costs-summary" id="labCostsSummary" hidden>
+              <div class="lab-costs-row"><span class="lab-costs-k">Commission per contract, open</span><span class="lab-costs-v" id="labCostsCommOpen">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Commission per contract, close</span><span class="lab-costs-v" id="labCostsCommClose">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Stop slippage</span><span class="lab-costs-v" id="labCostsSlip">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Months used to fit</span><span class="lab-costs-v" id="labCostsMonthsFit">—</span></div>
+              <div class="lab-costs-row"><span class="lab-costs-k">Months held out</span><span class="lab-costs-v" id="labCostsMonthsHeld">—</span></div>
+            </div>
+            <div class="lab-row">
+              <div class="lab-drop" id="labCostsDrop" tabindex="0" role="button" aria-describedby="labCostsStaged">Drop IBKR Activity Statement CSV files here, or click to choose them</div>
+              <input type="file" id="labCostsFile" accept=".csv,text/csv" multiple hidden>
+              <span class="help" tabindex="0" aria-label="Statement files explanation">?<span class="tooltip" role="tooltip">One or more IBKR Activity Statement CSV files with your SPXW option trades. They go to this dashboard's own server only, are used to fit the costs and are deleted when the job ends; nothing from them is kept. Choosing files again replaces the earlier choice.</span></span>
+            </div>
+            <div class="lab-staged" id="labCostsStaged" aria-live="polite">No statement files chosen yet.</div>
+            <div class="lab-row">
+              <label class="lab-field"><input type="checkbox" id="labCostsAllMonths"> Use all months</label>
+              <span class="help" tabindex="0" aria-label="Use all months explanation">?<span class="tooltip" role="tooltip">Off (default): the fit uses the even calendar months and holds the odd months out for the price check. On: every month in the statements is used for the fit, so no months are held out (holdout none).</span></span>
+            </div>
+            <div class="lab-row">
+              <button type="button" id="labCostsFit" class="lab-primary" disabled>Fit from statements</button>
+              <span class="help" tabindex="0" aria-label="Fit costs explanation">?<span class="tooltip" role="tooltip">Fit commission per contract and stop slippage in ticks from the chosen statement files, then store only the fitted calibration. The statements are deleted when the job ends. The job runs in the background and can be cancelled; the Lab runs one heavy job at a time.</span></span>
+              <button type="button" id="labCostsRemove" disabled>Remove calibration</button>
+              <span class="help" tabindex="0" aria-label="Remove calibration explanation">?<span class="tooltip" role="tooltip">Delete the stored fill calibration. Replays and the price check go back to no commission and the draft's own stop settings; the calibration can be fitted again at any time by uploading statements.</span></span>
+            </div>
+            <div class="lab-why" id="labCostsWhy" role="status"></div>
+            <div class="lab-job" id="labCostsJob" hidden>
+              <div class="lab-job-line"><span id="labCostsJobTitle"></span><span id="labCostsJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labCostsJobBar" role="progressbar" aria-label="Fit progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labCostsJobFill"></div></div>
+              <div class="lab-job-msg" id="labCostsJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labCostsJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel fit explanation">?<span class="tooltip" role="tooltip">Stop the running fit. The step being computed finishes first, then the cancel takes effect: the uploaded statements are deleted, nothing from this run is saved, and a calibration already stored before the fit stays as it was.</span></span>
+              </div>
+              <div class="lab-faint" id="labCostsJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labCostsOutcome" role="status" data-tone="" hidden></div>
+          </section>
+          <section class="lab-box" id="labBox3" data-box="3" aria-labelledby="labBox3Title">
+            <div class="lab-box-head lab-row">
+              <span class="lab-box-num" aria-hidden="true">3</span>
+              <h3 id="labBox3Title">Check prices</h3>
+              <span class="help" tabindex="0" aria-label="Check prices explanation">?<span class="tooltip" role="tooltip">Check replay's modeled option prices against your real fills: entry credit error by time and VIX1D bucket, stop error with the calibrated slippage, and stop incidence. It needs usable price history in box 1 and a fitted calibration in box 2, and asks for the statements again because they were not kept.</span></span>
+              <span class="lab-spacer"></span>
+              <span class="chip" id="labCheckPill">...</span>
+            </div>
+            <p class="lab-status" id="labCheckIntro">Run the price check against your real fills. The statements were deleted after the fit, so they are not kept: drop them again here and they are deleted again when the check ends. Only the full HTML validation report is kept.</p>
+            <div class="lab-why" id="labCheckWhy" role="status"></div>
+            <div class="lab-row">
+              <div class="lab-drop" id="labCheckDrop" tabindex="0" role="button" aria-describedby="labCheckStaged" aria-disabled="true">Drop IBKR Activity Statement CSV files here, or click to choose them</div>
+              <input type="file" id="labCheckFile" accept=".csv,text/csv" multiple hidden disabled>
+              <span class="help" tabindex="0" aria-label="Check statement files explanation">?<span class="tooltip" role="tooltip">One or more IBKR Activity Statement CSV files with your SPXW option trades, the same kind used for the fit. They go to this dashboard's own server only, are used for this check and are deleted when the job ends; nothing from them is kept.</span></span>
+            </div>
+            <div class="lab-staged" id="labCheckStaged" aria-live="polite">No statement files chosen yet.</div>
+            <div class="lab-row">
+              <button type="button" id="labCheckRun" class="lab-primary" disabled>Run check</button>
+              <span class="help" tabindex="0" aria-label="Run check explanation">?<span class="tooltip" role="tooltip">Upload the chosen statement files, compare replay's modeled prices with those real fills using the stored calibration, and write the full HTML report. The statements are deleted when the job ends. The job runs in the background and can be cancelled; the Lab runs one heavy job at a time.</span></span>
+            </div>
+            <div class="lab-job" id="labCheckJob" hidden>
+              <div class="lab-job-line"><span id="labCheckJobTitle"></span><span id="labCheckJobPct" class="lab-faint"></span></div>
+              <div class="lab-progress" id="labCheckJobBar" role="progressbar" aria-label="Check progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="labCheckJobFill"></div></div>
+              <div class="lab-job-msg" id="labCheckJobMsg"></div>
+              <div class="lab-row">
+                <button type="button" id="labCheckJobCancel">Cancel</button>
+                <span class="help" tabindex="0" aria-label="Cancel check explanation">?<span class="tooltip" role="tooltip">Stop the running price check. The step being computed finishes first, then the cancel takes effect: the uploaded statements are deleted, no report is written for this run, and a report from an earlier check stays as it was.</span></span>
+              </div>
+              <div class="lab-faint" id="labCheckJobHint"></div>
+            </div>
+            <div class="lab-outcome" id="labCheckOutcome" role="status" data-tone="" hidden></div>
+            <div class="lab-check-result" id="labCheckResult" hidden>
+              <div class="lab-pills" id="labCheckPills">
+                <div class="lab-pill" id="labCheckTries">
+                  <span class="lab-pill-k">Tries priced</span>
+                  <span class="lab-pill-v" id="labCheckTriesV">—</span>
+                  <span class="lab-pill-s" id="labCheckTriesS"></span>
+                </div>
+                <div class="lab-pill" id="labCheckCredit">
+                  <span class="lab-pill-k">Credit buckets passing (held out)</span>
+                  <span class="lab-pill-v" id="labCheckCreditV">—</span>
+                  <span class="lab-pill-s">median error within 25% before 15:00, 40% after</span>
+                </div>
+                <div class="lab-pill" id="labCheckStop">
+                  <span class="lab-pill-k">Stop error (held out)</span>
+                  <span class="lab-pill-v" id="labCheckStopV">—</span>
+                  <span class="lab-pill-s" id="labCheckStopS"></span>
+                </div>
+                <div class="lab-pill" id="labCheckSlip">
+                  <span class="lab-pill-k">Calibrated slippage</span>
+                  <span class="lab-pill-v" id="labCheckSlipV">—</span>
+                  <span class="lab-pill-s" id="labCheckSlipS"></span>
+                </div>
+              </div>
+              <div class="lab-row">
+                <a id="labCheckReportLink" href="#" target="_blank" rel="noopener">Open full validation report</a>
+                <span class="help" tabindex="0" aria-label="Validation report explanation">?<span class="tooltip" role="tooltip">Open the full standalone validation report in a new tab: the detailed tables, error distributions and stop-incidence counts behind these pills. It is saved under the dashboard's reports/output folder and rebuilt on every check.</span></span>
+              </div>
+            </div>
+          </section>
+          <div class="lab-row lab-rec" id="labRecording">
+            <span class="lab-rec-text" id="labRecordingText" role="status">Checking recording status...</span>
+            <button type="button" id="labRecordingLink">Data recording settings</button>
+            <span class="help" tabindex="0" aria-label="Recording settings explanation">?<span class="tooltip" role="tooltip">Open the gear menu on its Data recording section, where chain recording can be turned on or off and its connection chosen. Recording only reads market data; it never places an order.</span></span>
+          </div>
+        </div>
+      </aside>
     </div>
 
     <!-- Order Confirmation Modal -->
@@ -673,17 +1161,6 @@
             <div class="order-modal-footer">
                 <button class="order-modal-cancel" onclick="dismissOrderModal()">Cancel</button>
                 <button class="order-modal-confirm" id="orderModalConfirmBtn" onclick="confirmOrder()">Confirm Order</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- Strategy Validation Modal -->
-    <div class="order-modal-backdrop hidden" id="stratValidateBackdrop">
-        <div class="order-modal">
-            <div class="order-modal-title">Strategy Preview / Validation</div>
-            <div class="order-modal-body" id="stratValidateBody"></div>
-            <div class="order-modal-footer">
-                <button class="order-modal-cancel" onclick="closeStrategyValidate()">Close</button>
             </div>
         </div>
     </div>
@@ -742,6 +1219,47 @@
                 </div>
             </div>
 
+            <div class="settings-section" id="settingsRecording" tabindex="-1">
+                <div class="settings-section-title">Data recording
+                    <span class="help" tabindex="0" aria-label="Data recording help">?
+                        <span class="tooltip" role="tooltip">Records the SPXW 0DTE option chain to the local chain library on every NYSE session (09:31 to the close), for replay and the simulator's pricing model. After the close the recorder refreshes the price history (also refilling sessions an earlier refresh missed, up to 20 sessions back) and rebuilds the pricing library. The recorder only reads market data; it never places orders.<br><br>Same as dashboard: the dashboard's own TWS / Gateway login records while the dashboard runs. In this mode the after-close refresh and rebuild run only if the scheduled standalone capture runs (Schedule below); the dashboard does not run them itself.<br><br>Separate login: a second, data-only connection (its own host, port and client ID) records instead. It exists because IB blocks a paper login's market data while the live account is logged in elsewhere (error 10197): point it at a login that does get data, for example the TWS you trade from. Use a client ID nothing else uses: on the dashboard's own host and port, the dashboard's client ID (IB_CLIENT_ID) and the standalone capture's (CAPTURE_CLIENT_ID) are refused. Pointed at the dashboard's own host and port, the separate login shares that login's market-data lines with the dashboard's chain; prefer Same as dashboard there.<br><br>Apply saves to .env and restarts the recorder.<br><br>Status: Dark means recording is on during the session and nothing has been recorded for more than 5 minutes. Check the Log tab and the data connection.<br><br>Schedule: a Windows scheduled task runs the standalone capture on weekdays at 09:20 ET, so days the dashboard is closed are recorded too. It stays idle while the dashboard is recording. If Windows refuses to create it, the command to run by hand in cmd.exe is shown here.</span>
+                    </span>
+                </div>
+                <label class="settings-check">
+                    <input type="checkbox" id="setRecEnabled"> Record option chains every trading day
+                </label>
+                <div class="settings-radio-group" role="radiogroup" aria-label="Recording connection">
+                    <label class="settings-check">
+                        <input type="radio" name="setRecConn" id="setRecConnDashboard" value="dashboard" onchange="syncRecConnInputs()"> Same as dashboard
+                    </label>
+                    <label class="settings-check">
+                        <input type="radio" name="setRecConn" id="setRecConnSeparate" value="separate" onchange="syncRecConnInputs()"> Separate login
+                    </label>
+                </div>
+                <label class="settings-field">
+                    <span>Host</span>
+                    <input type="text" id="setRecHost" autocomplete="off">
+                </label>
+                <label class="settings-field">
+                    <span>Port</span>
+                    <input type="number" id="setRecPort" min="1" max="65535">
+                </label>
+                <label class="settings-field">
+                    <span>Client ID</span>
+                    <input type="number" id="setRecClientId" min="0">
+                </label>
+                <div class="settings-schedule">
+                    <button class="order-modal-cancel" id="setRecScheduleBtn" onclick="toggleRecSchedule()">Create daily schedule</button>
+                    <span class="settings-status off" id="setRecScheduleHint">-</span>
+                </div>
+                <div class="settings-status off" id="setRecStatus">-</div>
+                <div class="settings-result" id="setRecResult"></div>
+                <div class="order-modal-footer">
+                    <button class="order-modal-cancel" onclick="closeSettings()">Cancel</button>
+                    <button class="order-modal-confirm" id="setRecApplyBtn" onclick="applyRecordingSettings()">Apply Recording</button>
+                </div>
+            </div>
+
             <div class="settings-section">
                 <div class="settings-section-title">Simulator</div>
                 <label class="settings-field">
@@ -794,9 +1312,16 @@
     <script src="/static/js/order-entry.js"></script>
     <script src="/static/js/chain-table.js"></script>
     <script src="/static/js/strategy-builder.js"></script>
+    <script src="/static/js/rule-editor.js"></script>
     <script src="/static/js/strategy-ui.js"></script>
     <script src="/static/js/log-console.js"></script>
     <script src="/static/js/sim-tab.js"></script>
+    <script src="/static/js/lab.js"></script>
+    <script src="/static/js/lab-jobs.js"></script>
+    <script src="/static/js/lab-mc.js"></script>
+    <script src="/static/js/lab-data.js"></script>
+    <script src="/static/js/lab-replay.js"></script>
+    <script src="/static/js/lab-tune.js"></script>
     <script src="/static/js/main.js"></script>
     <script src="/static/js/settings.js"></script>
 </body>

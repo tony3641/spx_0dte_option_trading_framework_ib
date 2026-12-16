@@ -333,3 +333,147 @@ def test_post_dealer_unknown_model_400(monkeypatch, dealer_state):
     assert ei.value.status_code == 400
     assert dealer_state.dealer_model == "oi_assumed"
     assert calls == []
+
+
+# ---- recording endpoints (Task 11) -------------------------------------------
+REC_KEYS = ("RECORD_CHAINS", "RECORD_CONNECTION", "RECORD_IB_HOST", "RECORD_IB_PORT",
+            "RECORD_IB_CLIENT_ID")
+
+
+class FakeCapture:
+    """Stands in for server.capture_manager: records restarts, never connects."""
+
+    def __init__(self):
+        self.restarts = []
+        self.ib = None
+        self.recorder = None
+        self.running = False
+
+    async def restart(self, s):
+        self.restarts.append(s)
+        self.running = s.enabled and s.connection == "separate"
+
+    async def stop(self):
+        self.running = False
+
+
+@pytest.fixture
+def rec_env(monkeypatch, tmp_path):
+    """A tmp .env, a clean RECORD_* env (restored afterwards) and a fake capture manager."""
+    from spx_trade_desk.core import env_store
+    path = tmp_path / ".env"
+    monkeypatch.setattr(env_store, "DOTENV_PATH", path)
+    monkeypatch.setattr(server.record_settings, "CHAIN_LIBRARY_DIR", tmp_path / "library")
+    for k in REC_KEYS:
+        monkeypatch.setenv(k, "x")
+        monkeypatch.delenv(k)
+    fake = FakeCapture()
+    monkeypatch.setattr(server, "capture_manager", fake)
+    monkeypatch.setattr(server, "state", SimpleNamespace(ib_port=7497, connected=True))
+    monkeypatch.setattr(server.chain_recorder, "active", True)
+    return SimpleNamespace(path=path, capture=fake)
+
+
+def _rec_body(**kw):
+    body = dict(enabled=True, connection="separate", host="10.1.2.3", port=4102, client_id=321)
+    body.update(kw)
+    return server.RecordingSettingsIn(**body)
+
+
+def test_recording_api_localhost_only(monkeypatch, rec_env):
+    import subprocess
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: ran.append(a))
+    for call in (
+        lambda: server.get_recording_settings(_req("10.0.0.9")),
+        lambda: server.post_recording_settings(_rec_body(), _req("10.0.0.9")),
+        lambda: server.get_recording_status(_req("10.0.0.9")),
+        lambda: server.get_recording_schedule(_req("10.0.0.9")),
+        lambda: server.post_recording_schedule(
+            server.RecordingScheduleIn(action="create"), _req("10.0.0.9")),
+    ):
+        with pytest.raises(server.HTTPException) as ei:
+            _run(call())
+        assert ei.value.status_code == 403
+    assert ran == [] and rec_env.capture.restarts == [] and not rec_env.path.exists()
+
+
+def test_get_recording_settings_defaults(rec_env):
+    resp = _run(server.get_recording_settings(_req()))
+    assert resp["enabled"] is True and resp["connection"] == "dashboard"
+    assert resp["client_id"] == 98 and resp["running"] is False
+    assert set(resp) == {"enabled", "connection", "host", "port", "client_id", "running"}
+
+
+def test_post_recording_persists_and_restarts_the_capture(rec_env):
+    resp = _run(server.post_recording_settings(_rec_body(), _req()))
+    assert resp == {"ok": True, "enabled": True, "connection": "separate", "host": "10.1.2.3",
+                    "port": 4102, "client_id": 321, "running": True, "persisted": True}
+    assert "RECORD_CONNECTION=separate" in rec_env.path.read_text(encoding="utf-8")
+    assert [s.connection for s in rec_env.capture.restarts] == ["separate"]
+    assert server.chain_recorder.active is False        # no double recording
+    _run(server.post_recording_settings(_rec_body(connection="dashboard"), _req()))
+    assert server.chain_recorder.active is True
+    _run(server.post_recording_settings(_rec_body(enabled=False, connection="dashboard"), _req()))
+    assert server.chain_recorder.active is False        # RECORD_CHAINS=false disables both
+    assert rec_env.capture.running is False
+
+
+@pytest.mark.parametrize("bad", [dict(connection="both"), dict(port=0), dict(host=" "),
+                                 dict(client_id=-1)])
+def test_post_recording_invalid_400(rec_env, bad):
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_settings(_rec_body(**bad), _req()))
+    assert ei.value.status_code == 400
+    assert rec_env.capture.restarts == [] and not rec_env.path.exists()
+
+
+def test_get_recording_status_shape(rec_env):
+    resp = _run(server.get_recording_status(_req()))
+    assert set(resp) == {"enabled", "mode", "connected", "sweeps_today", "last_record", "dark"}
+    assert resp["mode"] == "dashboard" and resp["connected"] is True
+
+
+def test_post_recording_schedule_failure_returns_the_command(monkeypatch, rec_env):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: SimpleNamespace(
+        returncode=1, stdout="", stderr="ERROR: Access is denied."))
+    resp = _run(server.post_recording_schedule(server.RecordingScheduleIn(action="create"),
+                                               _req()))
+    assert resp["ok"] is False and resp["command"].startswith("schtasks /Create")
+
+
+def test_post_recording_schedule_unknown_action_400(monkeypatch, rec_env):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("ran schtasks"))
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_schedule(server.RecordingScheduleIn(action="run"), _req()))
+    assert ei.value.status_code == 400
+
+
+def test_get_recording_schedule(monkeypatch, rec_env):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: SimpleNamespace(
+        returncode=0, stdout='"\\SPX chain capture","10/6/2026 6:20:00 AM","Ready"\n', stderr=""))
+    assert _run(server.get_recording_schedule(_req())) == {
+        "exists": True, "next_run": "10/6/2026 6:20:00 AM"}
+
+
+@pytest.mark.parametrize("bad", [dict(host="10.1.2.3\nRECORD_CHAINS=false"),
+                                 dict(client_id=2 ** 31)])
+def test_post_recording_rejects_injection_and_out_of_range_ids(rec_env, bad):
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_settings(_rec_body(**bad), _req()))
+    assert ei.value.status_code == 400
+    assert rec_env.capture.restarts == [] and not rec_env.path.exists()
+
+
+@pytest.mark.parametrize("which", ["IB_CLIENT_ID", "CAPTURE_CLIENT_ID"])
+def test_post_recording_rejects_the_dashboard_endpoints_client_ids(rec_env, monkeypatch, which):
+    from spx_trade_desk.core import config
+    body = _rec_body(host=config.IB_HOST, port=config.IB_PORT,
+                     client_id=getattr(config, which))
+    with pytest.raises(server.HTTPException) as ei:
+        _run(server.post_recording_settings(body, _req()))
+    assert ei.value.status_code == 400 and "client id" in ei.value.detail
+    assert rec_env.capture.restarts == [] and not rec_env.path.exists()

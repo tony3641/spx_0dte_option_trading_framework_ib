@@ -187,6 +187,48 @@ def test_pool_is_terminated_when_a_worker_fails(monkeypatch):
     assert pool.terminated
 
 
+# ---- worker power policy ----------------------------------------------------
+def test_spawn_pool_clears_power_throttling_in_every_worker(monkeypatch):
+    # Windows 11 treats a hidden/background server and the workers it spawns as
+    # background work (EcoQoS) and keeps them on the efficiency cores; the pool
+    # must run the throttle-clearing initializer in each worker.
+    seen = {}
+
+    class FakePool:
+        def __init__(self, workers, initializer=None):
+            seen["workers"] = workers
+            seen["initializer"] = initializer
+
+    class FakeCtx:
+        def Pool(self, workers, initializer=None):
+            return FakePool(workers, initializer=initializer)
+
+    def fake_get_context(method):
+        seen["method"] = method
+        return FakeCtx()
+
+    monkeypatch.setattr(parallel.mp, "get_context", fake_get_context)
+    parallel.spawn_pool(3)
+    assert seen == {"method": "spawn", "workers": 3,
+                    "initializer": parallel._clear_power_throttling}
+
+
+def test_clear_power_throttling_is_a_noop_off_windows(monkeypatch):
+    def boom():
+        raise AssertionError("must not call the Windows API off Windows")
+
+    monkeypatch.setattr(parallel, "_WINDOWS", False)
+    monkeypatch.setattr(parallel, "_clear_windows_power_throttling", boom)
+    parallel._clear_power_throttling()                  # no raise, no call
+
+
+def test_clear_power_throttling_succeeds_on_windows():
+    import sys
+    if sys.platform != "win32":
+        pytest.skip("Windows-only power throttle API")
+    assert parallel._clear_power_throttling() is True
+
+
 # ---- worker determinism ----------------------------------------------------
 def test_compute_chunk_is_deterministic():
     cfg = _cfg()
@@ -195,9 +237,20 @@ def test_compute_chunk_is_deterministic():
     from spx_trade_desk.strategy.models import Strategy
     strat = jobs._STRATEGY_CACHE["T"]
     ladder = jobs.build_ladder(SPOT0, cfg.ladder_range_pct)
-    pricer = jobs.build_pricing_model(model, cfg)
+    source = jobs.ZModelSource(jobs.build_pricing_model(model, cfg), cfg.steps_per_day(),
+                               jobs.BAR_SECONDS[cfg.bar_size])
     cell = {"sl_multiplier": None, "k": None}
-    a = parallel.compute_chunk((cfg, model, strat, [], ladder, pricer, cell, 0, 0, 20, SPOT0))
-    b = parallel.compute_chunk((cfg, model, strat, [], ladder, pricer, cell, 0, 0, 20, SPOT0))
+    costs = jobs.resolve_costs(cfg)
+    a = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0, costs))
+    b = parallel.compute_chunk((cfg, model, strat, [], ladder, source, cell, 0, 0, 20, SPOT0, costs))
     assert [t.pnl for t in a["trials"]] == [t.pnl for t in b["trials"]]
     assert (a["spots"] == b["spots"]).all()
+
+
+def test_compute_chunk_rejects_a_payload_without_costs():
+    """Costs are resolved once in the parent; a payload without them fails loudly instead
+    of letting a worker read the fill calibration itself."""
+    cfg = _cfg()
+    with pytest.raises(ValueError):
+        parallel.compute_chunk((cfg, None, None, [], None, None,
+                                {"sl_multiplier": None, "k": None}, 0, 0, 20, SPOT0))

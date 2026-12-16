@@ -347,8 +347,8 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
                     # Push current log backlog so a freshly-opened console fills up.
                     out.send_message({"type": "log_history", "data": list(state.log_buffer)})
 
-                elif msg == "set_tab:sim":
-                    state.active_tab = "sim"
+                elif msg in ("set_tab:lab", "set_tab:sim"):   # sim: legacy alias of the Lab
+                    state.active_tab = "lab"
 
                 elif msg.startswith("strategy_save:"):
                     try:

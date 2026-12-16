@@ -62,6 +62,16 @@ def _body(name="a"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("msg", ["set_tab:lab", "set_tab:sim"])
+async def test_set_tab_lab_and_legacy_sim_alias(app_state, msg):
+    ws = FakeWS([msg])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    assert app_state.active_tab == "lab"
+
+
+@pytest.mark.asyncio
 async def test_set_tab_strategies_sends_strategy_list(app_state, tmp_path, monkeypatch):
     monkeypatch.setattr(store, "STRATEGIES_PATH", tmp_path / "strategies.json")
     ws = FakeWS(["set_tab:strategies"])

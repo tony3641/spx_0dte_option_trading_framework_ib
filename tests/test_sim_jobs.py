@@ -187,3 +187,142 @@ def test_degraded_calibration_is_not_cached_so_a_later_run_gets_vix1d(monkeypatc
     assert second["meta"]["pricing"]["vix1d_prev"] == 15.0
     assert second["meta"]["pricing"]["anchor"] == "vix1d"
     assert not any("regime tiers unavailable" in w for w in second["meta"]["garch_warnings"])
+
+
+def test_pipeline_threads_cost_fallback_warnings_and_reports_costs():
+    """Default costs with no calibration file: one warning (the calibrated commission; the
+    Monte Carlo stop slippage defaults to stop_extra, so it never warns), and the cell
+    reports gross / commission / net."""
+    payload = jobs.execute_pipeline(_cfg(), load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)
+    warns = payload["meta"]["garch_warnings"]
+    assert sum(w.startswith("costs: no fill calibration") for w in warns) == 1
+    assert payload["meta"]["costs"]["commission_open"] == 0.0
+    assert payload["meta"]["costs"]["stop_slippage"] == pytest.approx(_cfg().stop_extra)
+    assert payload["meta"]["costs"]["stop_fill"] == "mark"
+    explicit = jobs.execute_pipeline(_cfg(commission_per_contract=1.0, stop_slippage=1),
+                                     load_bars(_cfg()), lambda p, m: None, spot0=SPOT0)
+    assert not any(w.startswith("costs:") for w in explicit["meta"]["garch_warnings"])
+    costs = explicit["cells"][0]["costs"]
+    assert costs["commission_mean"] >= 2.0            # at least 2 legs x 1 contract at entry
+    assert costs["gross_mean"] - costs["commission_mean"] == pytest.approx(costs["net_mean"])
+
+
+# --- inline strategy (Strategy Lab drafts) --------------------------------------------------
+def _inline(name="T", mult=7.0, **kw):
+    from tests.test_sim_engine import _strategy
+    s = _strategy()
+    s.name = name
+    s.exit_rules.stop_loss.multiplier = mult
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s.to_dict()
+
+
+def _capture_payloads(monkeypatch):
+    seen = {}
+    real = jobs.chunk_payloads
+
+    def spy(cfg, model, strategy, children, *a, **k):
+        seen["strategy"], seen["children"] = strategy, children
+        return real(cfg, model, strategy, children, *a, **k)
+    monkeypatch.setattr(jobs, "chunk_payloads", spy)
+    return seen
+
+
+def _override(strategy_dict, children=()):
+    from spx_trade_desk.strategy.models import Strategy
+    return (Strategy.from_dict(strategy_dict), [Strategy.from_dict(c) for c in children])
+
+
+def test_inline_strategy_overrides_same_named_live(monkeypatch):
+    seen = _capture_payloads(monkeypatch)
+    cfg = _cfg(n_paths=20)
+    jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0,
+                          strategy_override=_override(_inline("T", 7.0)))
+    assert jobs._STRATEGY_CACHE["T"].exit_rules.stop_loss.multiplier == 6.0
+    assert seen["strategy"].exit_rules.stop_loss.multiplier == 7.0
+
+
+def test_inline_family_uses_given_children(monkeypatch):
+    from types import SimpleNamespace
+    seen = _capture_payloads(monkeypatch)
+    live_child = _override(_inline("Other", 3.0, parent_name="T"))[0]
+    state = SimpleNamespace(strategies={"Other": live_child})
+    cfg = _cfg(n_paths=20, mode="family")
+    jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0, state=state,
+                          strategy_override=_override(_inline("T"), [_inline("Kid", 2.0, parent_name="T")]))
+    assert [c.name for c in seen["children"]] == ["Kid"]
+
+
+def test_inline_run_does_not_poison_cache():
+    before = jobs._STRATEGY_CACHE["T"]
+    cfg = _cfg(n_paths=20)
+    jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0,
+                          strategy_override=_override(_inline("T", 7.0)))
+    assert jobs._STRATEGY_CACHE["T"] is before and list(jobs._STRATEGY_CACHE) == ["T"]
+
+
+def test_start_run_inline_keys_reach_pipeline_but_not_config(monkeypatch):
+    got = {}
+
+    def stub(cfg, bars, cb, spot0, cancel_check=None, strategy_override=None):
+        got["ov"] = strategy_override
+        return {"meta": {"strategy": cfg.strategy_name}, "cells": []}
+    monkeypatch.setattr(jobs, "execute_pipeline", stub)
+    monkeypatch.setattr(jobs, "_load_bars_for", lambda cfg: None)
+    monkeypatch.setattr(jobs, "load_bars", lambda cfg: load_bars(_cfg()))
+    job = jobs.start_run({"strategy_name": "T", "source": "csv", "csv_path": FIXTURE,
+                          "n_paths": 10, "strategy": _inline("T", 7.0),
+                          "children": [_inline("Kid", 2.0, parent_name="T")]})
+    import time
+    for _ in range(200):
+        if jobs.get_status(job["job_id"])["state"] == "done":
+            break
+        time.sleep(0.02)
+    assert jobs.get_status(job["job_id"])["state"] == "done"
+    strat, kids = got["ov"]
+    assert strat.exit_rules.stop_loss.multiplier == 7.0 and [k.name for k in kids] == ["Kid"]
+    assert "strategy" not in jobs._registry[job["job_id"]]
+
+
+def test_inline_child_root_is_refused_before_any_run(monkeypatch):
+    """An inline child draft cannot run as a stand-alone Monte Carlo root (the job and
+    /api/sim/run refuse it; only inline overrides carrying a child root are refused)."""
+    def not_called(*args, **kwargs):
+        raise AssertionError("a child strategy must not run as a stand-alone root")
+    monkeypatch.setattr(jobs, "execute_pipeline", not_called)
+    body = {"strategy_name": "MyChild", "source": "csv", "csv_path": FIXTURE, "n_paths": 10,
+            "strategy": _inline("MyChild", 2.0, parent_name="MyStrategy")}
+    with pytest.raises(ValueError) as err:
+        jobs.start_run(body)
+    assert "child of 'MyStrategy'" in str(err.value)
+    assert jobs._busy is None and jobs._registry == {}
+
+
+@pytest.mark.parametrize(("strategy", "children", "needle"), [
+    ("not-a-dict", None, "strategy must be an object"),
+    ({"name": "T"}, None, "missing the field"),
+    (_inline("T"), {"kid": 1}, "children must be a list"),
+    (_inline("T"), ["not-a-dict"], "child 1 must be an object"),
+    (_inline("T"), [{"name": "Kid"}], "child 1 is missing the field"),
+])
+def test_inline_malformed_strategy_is_a_value_error(strategy, children, needle):
+    body = {"strategy_name": "T", "source": "csv", "csv_path": FIXTURE, "n_paths": 10,
+            "strategy": strategy}
+    if children is not None:
+        body["children"] = children
+    with pytest.raises(ValueError) as err:
+        jobs.start_run(body)
+    assert needle in str(err.value)
+    assert jobs._busy is None and jobs._registry == {}
+
+
+def test_claim_slot_busy_message():
+    jobs.claim_slot("j1")
+    with pytest.raises(RuntimeError, match="a simulation job is already running"):
+        jobs.claim_slot("j2")
+    jobs.release_slot("j2")                      # not the owner: no effect
+    with pytest.raises(RuntimeError):
+        jobs.claim_slot("j3")
+    jobs.release_slot("j1")
+    jobs.claim_slot("j3")

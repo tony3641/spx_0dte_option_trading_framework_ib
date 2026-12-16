@@ -89,6 +89,30 @@ def test_run_rejects_bad_config(client):
     assert "strategy_name" in r.json()["detail"]
 
 
+def test_run_rejects_inline_child_root_and_malformed_inline_strategy(client):
+    from tests.test_sim_engine import _strategy
+    child = _strategy().to_dict()
+    child["name"] = "MyChild"
+    child["parent_name"] = "MyStrategy"
+    body = {"strategy_name": "MyChild", "source": "csv", "csv_path": FIXTURE,
+            "n_paths": 10, "strategy": child}
+    r = client.post("/api/sim/run", json=body)
+    assert r.status_code == 400
+    assert "child of 'MyStrategy'" in r.json()["detail"]
+
+    good = _strategy().to_dict()
+    for extra in ({"strategy": "not-an-object"},
+                  {"strategy": {"name": "T"}},
+                  {"strategy": good, "children": {"kid": 1}},
+                  {"strategy": good, "children": ["not-an-object"]},
+                  {"strategy": good, "children": [{"name": "Kid"}]}):
+        body = {"strategy_name": "T", "source": "csv", "csv_path": FIXTURE,
+                "n_paths": 10, **extra}
+        r = client.post("/api/sim/run", json=body)
+        assert r.status_code == 400, (extra, r.status_code, r.text)
+        assert r.json()["detail"]
+
+
 def test_run_second_job_while_busy_conflicts(client, monkeypatch):
     """Deterministic: hold the first job open on an Event so the second POST must 409."""
     import threading

@@ -1,5 +1,6 @@
 """Chunked intraday path generation: GJR-GARCH recursion + standardized-t + U-shape."""
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 
@@ -12,6 +13,7 @@ from spx_trade_desk.sim.config import SimRunConfig
 class SimPaths:
     spots: np.ndarray    # (n, steps): close of bar t
     sigmas: np.ndarray   # (n, steps): per-bar conditional vol used for that bar
+    lows: Optional[np.ndarray] = None   # (n, steps): bar SPX low (replay); None = Monte Carlo
 
 
 def simulate_chunk(model: CalibratedModel, cfg: SimRunConfig, s0: float,

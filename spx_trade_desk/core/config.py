@@ -124,6 +124,42 @@ IB_CLIENT_ID = _get_setting("IB_CLIENT_ID", 1, int)
 CAPTURE_CLIENT_ID = _get_setting("CAPTURE_CLIENT_ID", 97, int)
 
 # ---------------------------------------------------------------------------
+# Chain recorder data connection (market/record_settings.py)
+# ---------------------------------------------------------------------------
+# dashboard: record from the dashboard's own quote book (its TWS login).
+# separate: record over a second, data-only IB login at RECORD_IB_HOST:RECORD_IB_PORT, so a
+# paper login's data block (error 10197 while the live account is logged in) does not stop it.
+# Switchable in the gear menu; record_settings.load_settings() re-reads them at call time.
+RECORD_CONNECTIONS = ("dashboard", "separate")
+
+
+def _record_connection(value: Any) -> str:
+    text = str(value).strip()
+    if text not in RECORD_CONNECTIONS:
+        raise ValueError(f"not a recorder connection: {value!r}")
+    return text
+
+
+def record_settings_values() -> Dict[str, Any]:
+    """The recorder settings resolved now (env var / .env / yaml / default)."""
+    return {
+        "enabled": _get_setting("RECORD_CHAINS", True, _as_bool),
+        "connection": _get_setting("RECORD_CONNECTION", "dashboard", _record_connection),
+        "host": _get_setting("RECORD_IB_HOST", "127.0.0.1", str).strip() or "127.0.0.1",
+        "port": _get_setting("RECORD_IB_PORT", IB_PORT, int),
+        # the in-process capture's id; the standalone capture keeps CAPTURE_CLIENT_ID
+        "client_id": _get_setting("RECORD_IB_CLIENT_ID", 98, int),
+    }
+
+
+_RECORD = record_settings_values()
+RECORD_CHAINS = _RECORD["enabled"]
+RECORD_CONNECTION = _RECORD["connection"]
+RECORD_IB_HOST = _RECORD["host"]
+RECORD_IB_PORT = _RECORD["port"]
+RECORD_IB_CLIENT_ID = _RECORD["client_id"]
+
+# ---------------------------------------------------------------------------
 # Refresh cadences (seconds)
 # ---------------------------------------------------------------------------
 CHAIN_REFRESH_SECONDS = _get_setting("CHAIN_REFRESH_SECONDS", 10, int)
@@ -243,8 +279,8 @@ SPXW_CEASE = _get_time_setting("SPXW_CEASE", "16:00")
 SPX_OPT_GAP_START = _get_time_setting("SPX_OPT_GAP_START", "17:00")
 SPX_OPT_GAP_END = _get_time_setting("SPX_OPT_GAP_END", "20:15")
 
-# FOMC meeting dates (YYYY-MM-DD). Each two-day meeting lists both days; the
-# policy statement is released on day 2. Update annually from the Fed calendar.
+# FOMC policy-decision dates (YYYY-MM-DD): only day 2 of each two-day meeting (the
+# statement and press conference); day 1 is a normal trading day. Update annually.
 FOMC_DATES = [str(x) for x in (_YAML_PARAMS.get("FOMC_DATES", []) or [])]
 
 # ---------------------------------------------------------------------------

@@ -36,9 +36,26 @@ SPXW_CEASE: "16:00"
 SPX_OPT_GAP_START: "17:00"
 SPX_OPT_GAP_END: "20:15"
 
-# FOMC meeting dates (YYYY-MM-DD). Each two-day meeting lists both days; the
-# policy statement is released on day 2. Update annually from the Fed calendar.
+# FOMC policy-decision dates (YYYY-MM-DD): day 2 of each two-day meeting, when the
+# statement and press conference come out. Day 1 is a normal trading day and is not
+# listed. Update annually from the Fed calendar.
 FOMC_DATES:
+  - "2024-01-31"
+  - "2024-03-20"
+  - "2024-05-01"
+  - "2024-06-12"
+  - "2024-07-31"
+  - "2024-09-18"
+  - "2024-11-07"
+  - "2024-12-18"
+  - "2025-01-29"
+  - "2025-03-19"
+  - "2025-05-07"
+  - "2025-06-18"
+  - "2025-07-30"
+  - "2025-09-17"
+  - "2025-10-29"
+  - "2025-12-10"
   - "2026-01-28"
   - "2026-03-18"
   - "2026-04-29"

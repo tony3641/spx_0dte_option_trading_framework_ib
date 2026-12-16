@@ -1,6 +1,7 @@
     // Tab switching
     // ======================================================================
     function switchTab(tab) {
+        tab = getValidTab(tab);
         state.activeTab = getValidTab(tab);
         saveActiveTab(state.activeTab);
         document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -14,7 +15,7 @@
         const account = document.getElementById('accountTab');
         const strategies = document.getElementById('strategiesTab');
         const log = document.getElementById('logTab');
-        const sim = document.getElementById('simTab');
+        const sim = document.getElementById('labTab');
         // Hide all first
         dashboard.style.display = 'none';
         dashboard.classList.remove('active');
@@ -48,9 +49,9 @@
             // set_tab:log is already sent above on every switch; the server
             // replies with log_history (the current backlog).
             if (log) log.classList.add('active');
-        } else if (tab === 'sim') {
+        } else if (tab === 'lab') {
             if (sim) sim.classList.add('active');
-            if (ws && ws.readyState === WebSocket.OPEN) ws.send('set_tab:sim');
+            if (typeof StrategyLab !== 'undefined') StrategyLab.onShow();
             if (window.SimTab) window.SimTab.onShow();
         }
     }

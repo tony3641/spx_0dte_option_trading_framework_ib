@@ -28,6 +28,12 @@ Source: spx_trade_desk/core/config.py
 - PUSH_ORDERED_BACKLOG_MAX = 1000, minimum 10 (a lower value is raised to 10) (unsent critical messages, such as order status, one browser may queue before it is dropped and reconnects to a fresh init; raise it only if a slow but healthy client gets dropped during order bursts)
 - PUSH_SEND_TIMEOUT_S = 5.0, minimum 0.5 (a lower value is raised to 0.5) (one WebSocket send slower than this drops that browser only; raise it for clients on a slow remote link, lower it to shed a stuck tab sooner)
 - DEALER_POSITION_MODEL = "oi_assumed" (`oi_assumed`: dealers long calls and short puts at the open interest; `flow_blend`: open interest less today's net customer volume per strike; set in the gear menu or `.env`, not `params.yaml`; an unknown value falls back to `oi_assumed`; keep `oi_assumed` until the flow tracker has a few days of data)
+- RECORD_CHAINS = true (false stops both the dashboard recorder and the standalone capture; gear menu → Data recording)
+- RECORD_CONNECTION = "dashboard" (`dashboard`: record from the dashboard's own login; `separate`: a second, data-only login, for when error 10197 blocks the dashboard login's data; an unknown value falls back to `dashboard`)
+- RECORD_IB_HOST = "127.0.0.1", RECORD_IB_PORT = IB_PORT (the `separate` login; the standalone capture and `sim.history refresh` use the same endpoint)
+- RECORD_IB_CLIENT_ID = 98 (in-process recorder in `separate` mode, and `sim.history refresh`; 0..2^31-1; refused when it equals IB_CLIENT_ID or CAPTURE_CLIENT_ID on the dashboard's host and port, and a colliding `.env` value keeps the separate-login capture from starting); CAPTURE_CLIENT_ID = 97 stays the standalone capture's
+- RECORD_IB_HOST may not contain spaces or control characters
+- HISTORY_DIR = data/history (resources.py, env var only: the replay history store and `fill_calibration.json`; gitignored)
 
 ## 2) Backend hardcoded tunables (not env-wired today)
 
@@ -210,6 +216,55 @@ Source: spx_trade_desk/core/config.py
 - levels_replay.HORIZONS = (15, 30, 60) (forward SPX return horizons, minutes)
 - levels_replay.TOD_BUCKETS = open 09:30-11:00, mid 11:00-14:00, late 14:00-16:00 (time-of-day buckets for the flow correlations)
 - levels_replay.MIN_CORR_SAMPLES = 10 (fewer paired samples than this gives no correlation)
+
+### spx_trade_desk/market/record_settings.py, capture.py (recorder)
+- CAPTURE_START_ET = 09:20 (the daily Windows task, weekdays, converted to local time when the task is created); TASK_NAME = "SPX chain capture"
+- DARK_AFTER = 5 minutes (status turns dark when the session is open, recording is on and nothing was recorded for longer)
+- SCHTASKS_TIMEOUT_S = 15
+- after-close step: once per day across processes (marker `.after-close-YYYYMMDD` in the chain library), after history_fetch.SETTLED_AFTER_CLOSE; a recorder whose IB client is not connected then does not claim it; in `dashboard` mode only the scheduled standalone capture runs it
+
+### spx_trade_desk/sim/history.py, history_fetch.py (replay history store)
+- MAX_MISSING_FRAC = 0.05 (a day missing more SPX bars than this is excluded; a day without VIX1D is excluded too)
+- FIRST_BAR = 09:31 (bar-close label of the first bar); expected bars 390 on a full day, 210 on a half day
+- import --label default "open" (IB bar-open stamps, shifted +1 minute)
+- history_fetch.MONTH_MIN_MISSING = 3 (fewer missing sessions in a month: '1 D' requests only)
+- history_fetch.REQUEST_GAP_S = 2.0; MONTH_TIMEOUT_S = 120; DAY_TIMEOUT_S = 30
+- history_fetch.STOP_CODES = (162, 10197) (stop the refresh, keep what was written, never retried in a loop)
+- history_fetch.SETTLED_AFTER_CLOSE = 15 minutes
+- history_fetch.CATCH_UP_SESSIONS = 20 (the after-close refresh starts this many sessions back, never before the store's first SPX day, so a missed session heals)
+- a session with no SPX bars between the store's first and last day is listed by `coverage` and excluded by replay as "spx bars 0/N", with a warning
+
+### spx_trade_desk/sim/fillcal.py, historical_source.py (fill calibration, replay prices)
+- fillcal.VERSION = 3 (an older calibration file is ignored with a warning: rebuild it)
+- fillcal default holdout "odd-months" (fit on even months; "none" fits on everything)
+- fillcal.STRESS_VAR = "dd_high" (drawdown from the running high in daily sigmas); historical_source.STRESS_VARS = dd_high, dd_close, vix1d_log
+- fillcal ridge lambdas: SKEW_LAMBDA = 20 (level deviations and slopes), CURVE_LAMBDA = 1, BETA_LAMBDA = 1, GAMMA_LAMBDA = 1; CURVE_TAU = 60 minutes
+- fillcal robust loss "soft_l1", F_SCALE = 0.1 (log IV); SENSITIVITY_FLOOR = 0.5; TICK = 0.05
+- historical_source.Z_CLIP = (-8, 1); HALF_TICK = 0.025 (half-spread floor); IV_BRACKET = (0.001, 8.0); RecordedChainSource max snapshot age 5 minutes
+
+### spx_trade_desk/sim/replay.py, replay_report.py (replay and its validation)
+- replay.CHUNK_DAYS = 20 (days per pool task)
+- replay.AUTO_COVERAGE = 0.80 (price_source "auto" uses recorded snapshots on a day at least this covered)
+- replay.REGIMES (VIX1D at entry): < 12, 12-18, 18-25, >= 25; WORST_DAYS = 10
+- replay_report pass bars: CREDIT_PASS_EARLY = 0.25 (median |credit error| before 15:00), CREDIT_PASS_LATE = 0.40 (at or after 15:00, LATE_TAU_MIN = 60), STOP_PASS = 0.25
+- replay_report ATM anchors compared for stop timing: raw VIX1D, causal EMA 15 and 30 minutes
+
+### spx_trade_desk/sim/holdout.py, lab_jobs.py (Strategy Lab hold-out guard and replay job)
+- holdout.HOLDOUT_FRACTION = 0.25 (the last ceil(n * fraction) replayed days are held out; must be strictly between 0 and 1; read when the job runs)
+- holdout.MIN_DAYS = 40 (fewer replayed days than this are not split: every day is tuned and the result carries a notice; the effective floor is 2, since a split needs a tuned and a held-out day; read when the job runs)
+- the split counts replayed days only: a day the strategy's schedule skips (run_days, half_day, fomc, nfp) or the data excludes has a row in the day table but is in neither span and not in the minimum
+- replay job defaults: price_source = "auto", with_children = true, holdout = true, from / to = the store's first and last day (a null option means its default)
+- replay job progress and Cancel follow replay.CHUNK_DAYS: a cancel takes effect between day chunks, and loading the day bars before the first chunk cannot be interrupted
+
+### spx_trade_desk/sim/config.py: realism fields (Monte Carlo and replay)
+- commission_per_contract = None ($ per contract per leg each way; None = the calibrated open / close medians, else 0 with a warning)
+- stop_slippage = "auto" ("calibrated" on a replay, stop_extra on the Monte Carlo: the calibrated median is measured against the replay model's mid; "calibrated" or ticks opt the Monte Carlo in; None = the legacy stop_extra dollars; "calibrated" without a calibration = stop_extra with a warning)
+- stop_fill = "mark" (max(trigger, mark) + slippage; "trigger" = trigger + slippage); the stop debit is capped at the width
+- stop_check = "extreme" (also the mark at the bar's SPX low; replay only, Monte Carlo paths have no lows; "close")
+- entry_fill = "mid" (tick-floored mid less entry_concession ticks; "natural"); entry_concession = 0
+- price_source = "auto" (replay only: "auto" | "model" | "recorded")
+- legacy values reproducing the pre-realism results: 0.0, "trigger", None, "close", "natural"
+- sim.tune with source "replay": only stop_extra, stop_slippage, tick_size and ladder_range_pct apply as stress keys
 
 ## 3) Frontend hardcoded tunables (static/js)
 

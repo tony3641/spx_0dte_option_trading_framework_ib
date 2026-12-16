@@ -1,30 +1,44 @@
-    // Settings modal (Discord + IB). Values persist to the server-side .env;
-    // applies are hot-applied per section (Discord bot restart / IB reconnect).
+    // Settings modal (Discord, IB, data recording, simulator, dealer model). Values persist to the
+    // server-side .env; applies are hot-applied per section (Discord bot restart / IB reconnect /
+    // recorder restart).
     // ======================================================================
     let settingsLoaded = false;
+    let recStatusPollMs = 10000;             // the recorder status refresh while the modal is open
+    let recStatusTimer = null;
+    let recScheduleExists = false;
 
     async function openSettings() {
         document.getElementById('settingsModalBackdrop').classList.remove('hidden');
+        // The recorder status and the Windows task change on their own: re-read them on every open,
+        // and poll the status only while the modal is open.
+        clearInterval(recStatusTimer);
+        recStatusTimer = setInterval(refreshRecStatus, recStatusPollMs);
+        refreshRecStatus();
+        refreshRecSchedule();
         if (!settingsLoaded) await loadSettings();
     }
 
     function closeSettings() {
         document.getElementById('settingsModalBackdrop').classList.add('hidden');
+        clearInterval(recStatusTimer);
+        recStatusTimer = null;
     }
 
+    const getJson = url => fetch(url).then(r => {
+        if (!r.ok) throw new Error(r.statusText || ('HTTP ' + r.status));
+        return r.json();
+    });
+
     async function loadSettings() {
-        const getJson = url => fetch(url).then(r => {
-            if (!r.ok) throw new Error(r.statusText || ('HTTP ' + r.status));
-            return r.json();
-        });
         // Each section loads on its own: one failing request (a 403 from a non-localhost origin, an older
         // server) must not blank the other sections. A section that failed keeps its Apply disabled, so an
         // Apply never writes the blank fields of a form that did not load.
-        const [discordRes, ibRes, simRes, dealerRes] = await Promise.allSettled([
+        const [discordRes, ibRes, simRes, dealerRes, recRes] = await Promise.allSettled([
             getJson('/api/settings/discord'),
             getJson('/api/settings/ib'),
             getJson('/api/settings/sim'),
             getJson('/api/settings/dealer'),
+            getJson('/api/settings/recording'),
         ]);
         const failed = res => 'Failed to load settings: ' + ((res.reason && res.reason.message) || res.reason);
         const applyBtn = id => document.getElementById(id);
@@ -96,8 +110,24 @@
             applyBtn('setDealerApplyBtn').disabled = true;
         }
 
+        if (recRes.status === 'fulfilled') {
+            const rec = recRes.value;
+            document.getElementById('setRecEnabled').checked = !!rec.enabled;
+            document.getElementById('setRecConnSeparate').checked = rec.connection === 'separate';
+            document.getElementById('setRecConnDashboard').checked = rec.connection !== 'separate';
+            document.getElementById('setRecHost').value = rec.host || '';
+            document.getElementById('setRecPort').value = rec.port;
+            document.getElementById('setRecClientId').value = rec.client_id;
+            syncRecConnInputs();
+            document.getElementById('setRecResult').textContent = '';
+            applyBtn('setRecApplyBtn').disabled = false;
+        } else {
+            setSettingsResult('setRecResult', failed(recRes), false);
+            applyBtn('setRecApplyBtn').disabled = true;
+        }
+
         // Only a fully loaded modal is cached: a partial load is retried on the next open.
-        settingsLoaded = [discordRes, ibRes, simRes, dealerRes].every(res => res.status === 'fulfilled');
+        settingsLoaded = [discordRes, ibRes, simRes, dealerRes, recRes].every(res => res.status === 'fulfilled');
     }
 
     function setSettingsResult(id, text, ok) {
@@ -226,5 +256,139 @@
         } finally {
             btn.disabled = false;
             btn.textContent = 'Apply Workers';
+        }
+    }
+
+    // ---- Data recording ---------------------------------------------------
+
+    // Host, port and client ID belong to the separate login: editable only when Separate is selected.
+    function syncRecConnInputs() {
+        const separate = document.getElementById('setRecConnSeparate').checked;
+        for (const id of ['setRecHost', 'setRecPort', 'setRecClientId']) {
+            document.getElementById(id).disabled = !separate;
+        }
+    }
+
+    function recStatusText(s) {
+        if (!s.enabled) return '○ Recording off';
+        const parts = [
+            s.mode === 'separate' ? 'Separate login' : 'Dashboard login',
+            s.connected ? 'connected' : 'not connected',
+            `${s.sweeps_today} sweep${s.sweeps_today === 1 ? '' : 's'} today`,
+            // last_record is ISO with the ET offset, so its clock part is already ET
+            'last ' + (s.last_record ? s.last_record.slice(11, 19) + ' ET' : 'none yet'),
+        ];
+        return (s.dark ? '● Dark: nothing recorded for over 5 min · ' : '● Recording · ') + parts.join(' · ');
+    }
+
+    async function refreshRecStatus() {
+        const el = document.getElementById('setRecStatus');
+        try {
+            const s = await getJson('/api/recording/status');
+            el.textContent = recStatusText(s);
+            el.className = 'settings-status ' + (!s.enabled ? 'off' : (s.dark ? 'off warn' : 'ok'));
+        } catch (e) {
+            el.textContent = 'Status unavailable: ' + e.message;
+            el.className = 'settings-status off';
+        }
+    }
+
+    async function refreshRecSchedule() {
+        const btn = document.getElementById('setRecScheduleBtn');
+        const hint = document.getElementById('setRecScheduleHint');
+        try {
+            const sch = await getJson('/api/recording/schedule');
+            recScheduleExists = !!sch.exists;
+            btn.textContent = recScheduleExists ? 'Remove schedule' : 'Create daily schedule';
+            hint.textContent = recScheduleExists
+                ? 'Task set · next run ' + (sch.next_run || 'unknown') + ' (local time)'
+                : 'No daily task (weekdays 09:20 ET)';
+            btn.disabled = false;
+        } catch (e) {
+            hint.textContent = 'Schedule unknown: ' + e.message;
+            btn.disabled = true;
+        }
+    }
+
+    async function toggleRecSchedule() {
+        const action = recScheduleExists ? 'delete' : 'create';
+        const btn = document.getElementById('setRecScheduleBtn');
+        btn.disabled = true;
+        try {
+            const r = await fetch('/api/recording/schedule', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.detail || r.statusText || 'Request failed');
+            if (data.ok) {
+                setSettingsResult('setRecResult',
+                    action === 'create' ? 'Daily schedule created.' : 'Daily schedule removed.', true);
+            } else {
+                // schtasks refused (policy, rights): show the exact command so the user can run it by hand.
+                setSettingsResult('setRecResult',
+                    `Could not ${action} the schedule: ${(data.error || 'schtasks failed').trim().replace(/\.+$/, '')}. `
+                    + 'Run this by hand in cmd.exe (PowerShell 5.1 mangles its quoting):', false);
+                if (data.command) {
+                    const code = document.createElement('code');
+                    code.className = 'settings-command';
+                    code.id = 'setRecCommand';
+                    code.textContent = data.command;
+                    document.getElementById('setRecResult').appendChild(code);
+                }
+            }
+        } catch (e) {
+            setSettingsResult('setRecResult', 'Schedule failed: ' + e.message, false);
+        } finally {
+            await refreshRecSchedule();      // re-enables the button with the task's real state
+        }
+    }
+
+    async function applyRecordingSettings() {
+        const enabled = document.getElementById('setRecEnabled').checked;
+        const connection = document.getElementById('setRecConnSeparate').checked ? 'separate' : 'dashboard';
+        const host = document.getElementById('setRecHost').value.trim();
+        const port = parseInt(document.getElementById('setRecPort').value, 10);
+        const client_id = parseInt(document.getElementById('setRecClientId').value, 10);
+        // The server validates the separate login's fields in either mode, so check them here first.
+        if (!host) {
+            setSettingsResult('setRecResult', 'Host must not be empty.', false);
+            return;
+        }
+        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+            setSettingsResult('setRecResult', 'Port must be an integer between 1 and 65535.', false);
+            return;
+        }
+        if (!Number.isInteger(client_id) || client_id < 0) {
+            setSettingsResult('setRecResult', 'Client ID must be an integer >= 0.', false);
+            return;
+        }
+        const btn = document.getElementById('setRecApplyBtn');
+        btn.disabled = true;
+        btn.textContent = 'Applying...';
+        try {
+            const r = await fetch('/api/settings/recording', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled, connection, host, port, client_id }),
+            });
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.detail || r.statusText || 'Apply failed');
+            let msg;
+            if (!data.enabled) msg = 'Applied — recording off.';
+            else if (data.connection === 'separate') {
+                msg = `Applied — recording over the separate login ${data.host}:${data.port} (client ${data.client_id}).`;
+                if (!data.running) msg += ' The capture is not running: see the Log tab.';
+            } else msg = "Applied — recording from the dashboard's login.";
+            if (data.persisted === false) msg += ' Warning: could not write .env — settings lost on restart.';
+            setSettingsResult('setRecResult', msg, true);
+            settingsLoaded = false;              // reload the form on next open
+            refreshRecStatus();
+        } catch (e) {
+            setSettingsResult('setRecResult', 'Apply failed: ' + e.message, false);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = 'Apply Recording';
         }
     }

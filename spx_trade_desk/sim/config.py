@@ -1,11 +1,16 @@
 """Run configuration for the intraday Monte Carlo simulator."""
 from dataclasses import dataclass, field, fields
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Union
 
 BAR_SECONDS = {"5s": 5, "15s": 15, "30s": 30, "1m": 60, "5m": 300}
 _MODES = ("single", "family")
 _SOURCES = ("csv", "yfinance", "ib", "auto")
 _STRIKE_MODES = ("engine", "dynamic_k")
+_STOP_FILLS = ("trigger", "mark")
+_STOP_CHECKS = ("close", "extreme")
+_ENTRY_FILLS = ("natural", "mid")
+_PRICE_SOURCES = ("auto", "model", "recorded")
+_STOP_SLIPPAGE_MODES = ("calibrated", "auto")
 
 # Keys removed by the z-model pricer (SP2). A saved config or tuning spec that still
 # carries one loads; the key is dropped with a warning.
@@ -60,6 +65,19 @@ class SimRunConfig:
     skew_beta: float = 0.0              # wing tilt per unit of the level link L - 1 (>= 0); 0 = off
     budget_beta: float = 1.0            # level-link state sensitivity (1.0 = theory)
     n_workers: int = 0                  # worker processes; 0 = auto (SIM_WORKERS env, else CPU count)
+    # Realism (shared by the Monte Carlo and the replay). The legacy values
+    # (0.0, "trigger", None, "close", "natural") reproduce the pre-realism results bit for bit,
+    # except that a stop debit is now capped at the spread width (trigger + stop_extra > width).
+    commission_per_contract: Optional[float] = None   # $ per contract per leg, each way; None = calibrated
+    stop_fill: str = "mark"             # "trigger": trigger + slippage | "mark": max(trigger, mark) + slippage
+    # ticks | "calibrated" | None = stop_extra dollars | "auto": "calibrated" on a replay,
+    # stop_extra on the Monte Carlo (the calibrated median is measured against the replay
+    # model's mid, so it mostly carries that model's stop-pricing error)
+    stop_slippage: Union[float, str, None] = "auto"
+    stop_check: str = "extreme"         # "close" | "extreme": also the mark at the bar's SPX low (when the paths carry lows)
+    entry_fill: str = "mid"             # "natural": combo rule capped at the natural | "mid": tick-floored mid - concession
+    entry_concession: float = 0.0       # ticks below the tick-floored mid (entry_fill="mid")
+    price_source: str = "auto"          # replay only: "auto" | "model" | "recorded"
     load_warnings: List[str] = field(default_factory=list, compare=False, repr=False)
 
     def steps_per_day(self) -> int:
@@ -111,6 +129,7 @@ class SimRunConfig:
             raise ValueError("atm_iv must be in (0, 5.0) when set (calendar-unit annual IV, decimal)")
         if self.stop_extra < 0 or self.tick_size <= 0:
             raise ValueError("stop_extra must be >= 0 and tick_size > 0")
+        self._validate_realism()
         for v in (self.sl_multipliers or []):
             if not (v > 0):
                 raise ValueError("sl_multipliers entries must be > 0 (use inf for hold)")
@@ -119,6 +138,23 @@ class SimRunConfig:
                 raise ValueError("dynamic_k_values entries must be in (0, 10)")
         if self.source == "csv" and not self.csv_path:
             raise ValueError("csv_path is required when source='csv'")
+
+    def _validate_realism(self) -> None:
+        for name, allowed in (("stop_fill", _STOP_FILLS), ("stop_check", _STOP_CHECKS),
+                              ("entry_fill", _ENTRY_FILLS), ("price_source", _PRICE_SOURCES)):
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}")
+        c = self.commission_per_contract
+        if c is not None and (isinstance(c, (bool, str)) or not c >= 0):
+            raise ValueError("commission_per_contract must be >= 0 (or None = calibrated)")
+        s = self.stop_slippage
+        if s is not None and s not in _STOP_SLIPPAGE_MODES and (isinstance(s, (bool, str))
+                                                                 or not s >= 0):
+            raise ValueError("stop_slippage must be ticks >= 0, 'calibrated', 'auto' "
+                             "(calibrated on a replay, stop_extra on the Monte Carlo), "
+                             "or None (= stop_extra dollars)")
+        if isinstance(self.entry_concession, (bool, str)) or not self.entry_concession >= 0:
+            raise ValueError("entry_concession must be ticks >= 0")
 
     def to_dict(self) -> dict:
         d = {}

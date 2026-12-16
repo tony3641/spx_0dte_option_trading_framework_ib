@@ -33,6 +33,8 @@ from spx_trade_desk.core.perf import perf
 from spx_trade_desk.ib.account import (
     refresh_account_state, build_account_payload,
 )
+from spx_trade_desk.market import record_settings
+from spx_trade_desk.market.capture import InProcessCapture
 from spx_trade_desk.market.chain_recorder import ChainRecorder
 from spx_trade_desk.web.ws import (
     broadcast, drain_detached_tasks, make_broadcast_fn, make_ib_error_handler,
@@ -45,6 +47,7 @@ from spx_trade_desk.discord.settings import (
 )
 from spx_trade_desk.core.env_store import update_env
 from spx_trade_desk.sim import jobs
+from spx_trade_desk.web import lab_routes
 from spx_trade_desk.sim import parallel
 
 # ---------------------------------------------------------------------------
@@ -68,6 +71,20 @@ state = AppState()
 broadcast_fn = None  # set in lifespan
 chain_recorder = ChainRecorder(CHAIN_LIBRARY_DIR, source="dashboard")
 discord_manager: Optional[DiscordSettingsManager] = None
+# Separate-login chain capture: owned here like the Discord bot, outside state.background_tasks.
+capture_manager: Optional[InProcessCapture] = None
+
+
+async def apply_recording(settings: record_settings.RecordSettings) -> None:
+    """Point the chain recorder at the configured connection.
+
+    dashboard: the quote-book recorder writes (unchanged behaviour). separate: the quote-book
+    recorder is inert and the in-process capture records over the data login. RECORD_CHAINS
+    off: neither records.
+    """
+    chain_recorder.active = bool(settings.enabled and settings.connection == "dashboard")
+    if capture_manager is not None:
+        await capture_manager.restart(settings)
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +123,15 @@ async def lifespan(_app):
     except Exception as e:
         logger.error(f"Failed to start Discord bot: {e}", exc_info=True)
 
+    # Chain recorder: in separate mode its capture runs on its own IB login, so it starts
+    # whether or not the dashboard's IB boot below succeeds.
+    global capture_manager
+    capture_manager = InProcessCapture()
+    try:
+        await apply_recording(record_settings.load_settings())
+    except Exception as e:
+        logger.error(f"Failed to start the chain recorder: {e}", exc_info=True)
+
     try:
         await boot_session(ib, state, first_boot=True,
                            error_handler=make_ib_error_handler(state, broadcast_fn))
@@ -126,6 +152,11 @@ async def lifespan(_app):
         await drain_detached_tasks()          # cancel replies and socket closes started by connections
     except Exception as e:
         logger.warning(f"Error draining detached tasks: {e}")
+    if capture_manager is not None:
+        try:
+            await capture_manager.stop()
+        except Exception as e:
+            logger.warning(f"Error stopping the chain capture: {e}")
     if discord_manager is not None:
         try:
             await discord_manager.stop()
@@ -271,6 +302,18 @@ class DealerSettingsIn(BaseModel):
     model: str
 
 
+class RecordingSettingsIn(BaseModel):
+    enabled: bool
+    connection: str
+    host: str = "127.0.0.1"
+    port: int
+    client_id: int
+
+
+class RecordingScheduleIn(BaseModel):
+    action: str
+
+
 @app.get("/api/settings/discord")
 async def get_discord_settings(request: Request):
     if not _is_localhost(request):
@@ -402,6 +445,91 @@ async def post_dealer_settings(body: DealerSettingsIn, request: Request):
     return {"ok": True, "model": model, "persisted": persisted}
 
 
+def _recording_payload(s: record_settings.RecordSettings) -> dict:
+    return {**s.to_dict(),
+            "running": bool(capture_manager is not None and capture_manager.running)}
+
+
+@app.get("/api/settings/recording")
+async def get_recording_settings(request: Request):
+    """Recorder settings. Returns::
+
+        {"enabled": bool, "connection": "dashboard" | "separate", "host": str, "port": int,
+         "client_id": int, "running": bool}
+
+    ``host`` / ``port`` / ``client_id`` are the separate login's (used only in ``separate``
+    mode); ``running`` is whether the in-process separate-login capture task is alive.
+    """
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Localhost only")
+    return _recording_payload(record_settings.load_settings())
+
+
+@app.post("/api/settings/recording")
+async def post_recording_settings(body: RecordingSettingsIn, request: Request):
+    """Validate, hot-apply, persist to .env and restart the capture. Body::
+
+        {"enabled": bool, "connection": "dashboard" | "separate", "host": str, "port": int,
+         "client_id": int}
+
+    Returns the GET shape plus ``"ok": true`` and ``"persisted": bool`` (the .env write);
+    400 with ``detail`` on a bad field.
+    """
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Localhost only")
+    new = record_settings.RecordSettings(
+        enabled=body.enabled, connection=body.connection.strip(), host=body.host.strip(),
+        port=body.port, client_id=body.client_id)
+    try:
+        new.validate()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    persisted = record_settings.save_settings(new)
+    await apply_recording(new)
+    return {"ok": True, **_recording_payload(new), "persisted": persisted}
+
+
+@app.get("/api/recording/status")
+async def get_recording_status(request: Request):
+    """Recorder status line. Returns::
+
+        {"enabled": bool, "mode": "dashboard" | "separate", "connected": bool,
+         "sweeps_today": int, "last_record": "YYYY-MM-DDTHH:MM:SS-04:00" | null, "dark": bool}
+
+    ``dark``: the session is open and nothing was recorded for over 5 minutes.
+    """
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Localhost only")
+    s = record_settings.load_settings()
+    separate = s.connection == "separate"
+    recorder = (getattr(capture_manager, "recorder", None) if separate else chain_recorder)
+    client = getattr(capture_manager, "ib", None) if separate else None
+    return await asyncio.to_thread(record_settings.status, state, settings=s,
+                                   recorder=recorder, capture_client=client)
+
+
+@app.get("/api/recording/schedule")
+async def get_recording_schedule(request: Request):
+    """The daily Windows task. Returns ``{"exists": bool, "next_run": str | null}``
+    (``next_run`` as schtasks prints it, in local time)."""
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Localhost only")
+    return await asyncio.to_thread(record_settings.query_schedule)
+
+
+@app.post("/api/recording/schedule")
+async def post_recording_schedule(body: RecordingScheduleIn, request: Request):
+    """Create or delete the daily task. Body ``{"action": "create" | "delete"}``. Returns
+    ``{"ok": true, "action": ...}`` or ``{"ok": false, "action": ..., "command": "<run this
+    by hand>", "error": "<schtasks message>"}``; 400 for an unknown action."""
+    if not _is_localhost(request):
+        raise HTTPException(status_code=403, detail="Localhost only")
+    if body.action not in record_settings.SCHEDULE_ACTIONS:
+        raise HTTPException(status_code=400,
+                            detail=f"action must be one of {', '.join(record_settings.SCHEDULE_ACTIONS)}")
+    return await asyncio.to_thread(record_settings.run_schedule, body.action)
+
+
 # ---------------------------------------------------------------------------
 # WebSocket endpoint (delegates to ws_handler)
 # ---------------------------------------------------------------------------
@@ -472,6 +600,7 @@ async def api_sim_pricing_rebuild():
 # ---------------------------------------------------------------------------
 # Static files (must be after routes)
 # ---------------------------------------------------------------------------
+app.include_router(lab_routes.make_router(lambda: state, lambda: ib, lambda: broadcast_fn))
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 

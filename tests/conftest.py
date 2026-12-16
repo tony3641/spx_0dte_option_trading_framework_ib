@@ -29,6 +29,7 @@ from spx_trade_desk.ib.client import (
     TickStream,
     _PENDING_STATUSES,
     _TERMINAL_STATUSES,
+    _coerce_bar,
 )
 from spx_trade_desk.ib.line_budget import LineBudget, LineBudgetExceeded
 from spx_trade_desk.ib.pacing import RequestPacer
@@ -65,6 +66,15 @@ class MockOrder:
 @dataclass
 class MockLogEntry:
     message: str = ""
+
+
+@dataclass
+class MockHistoricalReply:
+    """What ``MockIBClient.historical_bars_responder`` may return instead of a plain bar list:
+    the bars delivered before the request ended, and the IB error ``(code, message)`` that ended
+    it (``on_error`` hears it, as on the real client)."""
+    bars: list = field(default_factory=list)
+    error: Optional[tuple] = None
 
 
 @dataclass
@@ -149,6 +159,9 @@ class MockIBClient:
         self.chain_listings: Dict[tuple, list] = {}     # (symbol, expiry, trading_class) -> forced bulk result
         self.live_bars_initial: list = []               # initial bars of every keepUpToDate request
         self.live_bar_subs: Dict[int, tuple] = {}       # req_id -> (on_update, on_error) until cancelled
+        # (contract, end_date_time, duration) -> bars (``date`` = epoch seconds, as TWS sends
+        # with formatDate=2) or a MockHistoricalReply; None = every one-shot request is empty
+        self.historical_bars_responder = None
 
     # -- Connection ----------------------------------------------------------
 
@@ -238,13 +251,30 @@ class MockIBClient:
 
     async def req_historical_bars(self, contract, end_date_time="", duration="1 D",
                                   bar_size="1 min", what_to_show="TRADES",
-                                  use_rth=True, format_date=2):
-        """Minimal fake — returns no bars by default."""
+                                  use_rth=True, format_date=2, timeout=30.0, on_error=None):
+        """Minimal fake — returns no bars unless ``historical_bars_responder`` is set. Bar dates
+        are converted like the real client's (epoch seconds -> tz-aware ET)."""
         self.call_log.append({"method": "req_historical_bars",
                               "symbol": getattr(contract, "symbol", ""),
+                              "secType": getattr(contract, "secType", ""),
+                              "exchange": getattr(contract, "exchange", ""),
+                              "end_date_time": end_date_time,
                               "duration": duration, "bar_size": bar_size,
-                              "what_to_show": what_to_show})
-        return []
+                              "what_to_show": what_to_show, "use_rth": use_rth,
+                              "format_date": format_date})
+        if self.historical_bars_responder is None:
+            return []
+        reply = self.historical_bars_responder(contract, end_date_time, duration)
+        if not isinstance(reply, MockHistoricalReply):
+            reply = MockHistoricalReply(bars=list(reply))
+        if reply.error is not None and on_error is not None:
+            on_error(*reply.error)
+        return [_coerce_bar(b) for b in reply.bars]
+
+    async def req_historical_bars_paced(self, contract, *args, **kwargs):
+        """Data-lane variant: waits on the (disabled) pacer, then answers like the one-shot fake."""
+        await self.pacer.acquire()
+        return await self.req_historical_bars(contract, *args, **kwargs)
 
     async def req_historical_bars_live(self, contract, on_update, on_error=None, *, duration="1 D",
                                        bar_size="1 min", what_to_show="TRADES", use_rth=True,
@@ -659,4 +689,19 @@ def _isolate_sim_pricing_library(tmp_path_factory, monkeypatch):
     from spx_trade_desk.sim import library
     monkeypatch.setattr(library, "MODEL_PATH",
                         tmp_path_factory.getbasetemp() / "no_chain_library" / "pricing_model.json")
+    monkeypatch.setattr(library, "CHAIN_LIBRARY_DIR",
+                        tmp_path_factory.getbasetemp() / "no_chain_library")
     monkeypatch.setattr(sim_data, "load_vix1d_daily", lambda period="2y": {})
+
+
+@pytest.fixture(autouse=True)
+def _isolate_fill_calibration(tmp_path_factory, monkeypatch):
+    """Tests and tracked baselines never read the developer's history store or fill
+    calibration: both point at paths that don't exist, so "calibrated" falls back."""
+    from spx_trade_desk import resources
+    from spx_trade_desk.sim import fillcal, history
+    missing = tmp_path_factory.getbasetemp() / "no_history"
+    monkeypatch.setattr(resources, "HISTORY_DIR", missing)
+    monkeypatch.setattr(history, "HISTORY_DIR", missing)
+    monkeypatch.setattr(resources, "FILL_CALIBRATION_PATH", missing / "fill_calibration.json")
+    monkeypatch.setattr(fillcal, "FILL_CALIBRATION_PATH", missing / "fill_calibration.json")

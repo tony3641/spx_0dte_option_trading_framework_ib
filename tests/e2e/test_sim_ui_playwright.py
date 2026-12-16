@@ -2,6 +2,7 @@
 """UI end-to-end: real server + real browser + real engine (small hermetic run)."""
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -13,9 +14,12 @@ import pytest
 
 pw = pytest.importorskip("playwright.sync_api")
 
+from tests.e2e.hermetic_server import LAB_DRAWER_SEEN_JS   # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "SPX_1min_10d.csv")
-STRAT_PATH = os.path.join(ROOT, "config", "strategies.json")
+_CFG_DIR = tempfile.mkdtemp(prefix="spx-e2e-sim-config-")   # never the real config/
+STRAT_PATH = os.path.join(_CFG_DIR, "strategies.json")
 
 
 def _plot_info(page, chart_id):
@@ -49,7 +53,7 @@ def _ensure_hermetic_strategies() -> bool:
     """Write a minimal strategies.json so the server loads >=1 strategy.
 
     config/strategies.json is git-ignored and absent in a clean checkout; without it the
-    #simStrategy dropdown is empty and select_option(index=0) fails. This is the ONLY thing
+    live strategy list is empty and the Lab cannot copy a draft from it. This is the ONLY thing
     that makes the run possible (the run config is otherwise strategy-agnostic). Returns True
     if we wrote it (so the caller removes it in teardown).
     """
@@ -102,8 +106,13 @@ def server_url():
         # environment where IB is actually reachable that prefetch can blow the 30s deadline.
         # Point IB at a closed port so the connect fails fast (ECONNREFUSED) and the server
         # comes up exactly as it does in CI.
+        env["STRATEGIES_PATH"] = STRAT_PATH
+        env["LAB_DRAFTS_PATH"] = os.path.join(_CFG_DIR, "lab_drafts.json")
         env["IB_HOST"] = "127.0.0.1"
         env["IB_PORT"] = str(port + 1)
+        # Never read the developer's history store or fill calibration (the run's costs
+        # resolve it): point the child at a directory that does not exist.
+        env["HISTORY_DIR"] = os.path.join(tempfile.gettempdir(), "spx-e2e-no-history")
         proc = subprocess.Popen([sys.executable, "-m", "spx_trade_desk.server"], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         url = f"http://127.0.0.1:{port}"
@@ -133,8 +142,54 @@ def server_url():
             os.remove(dotenv)
         # Unconditional hermetic cleanup: always run even when boot failed before yield,
         # so a stray config/strategies.json never leaks into later runs.
-        if wrote_strat and os.path.exists(STRAT_PATH):
-            os.remove(STRAT_PATH)
+        shutil.rmtree(_CFG_DIR, ignore_errors=True)
+
+def _api(url, path, method="GET", body=None):
+    import urllib.request
+    req = urllib.request.Request(
+        url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read() or b"null")
+
+
+def _fresh_draft_of_main(url, multiplier=None):
+    """Replace all drafts with one copy of the live ``Main`` (optionally with its own stop)."""
+    import urllib.parse
+    for d in _api(url, "/api/lab/drafts")["drafts"]:
+        _api(url, "/api/lab/drafts/" + urllib.parse.quote(d["name"]), "DELETE")
+    name = _api(url, "/api/lab/drafts/copy", "POST", {"live_name": "Main"})["names"][0]
+    if multiplier is not None:
+        d = {x["name"]: x for x in _api(url, "/api/lab/drafts")["drafts"]}[name]["strategy"]
+        d["exit_rules"]["stop_loss"] = {"multiplier": multiplier}
+        _api(url, "/api/lab/drafts/" + urllib.parse.quote(name), "PUT", d)
+    return name
+
+
+def _open_mc(page, url, multiplier=None):
+    """Make one draft of the live ``Main`` (the live list loads over the websocket), open the Lab
+    on its Monte Carlo page and expand the run settings."""
+    page.add_init_script(LAB_DRAWER_SEEN_JS)         # no price history here: keep the Data drawer shut
+    page.goto(f"{url}/#lab")
+    page.wait_for_function("() => (state.strategies || []).some(s => s.name === 'Main')",
+                           timeout=30_000)
+    name = _fresh_draft_of_main(url, multiplier)
+    page.click('button[data-tab="lab"]')
+    page.wait_for_function(
+        "document.querySelectorAll('#labPicker option').length > 0", timeout=30_000)
+    page.click("#simRunSettings > summary")
+    page.wait_for_selector("#simSource", state="visible")
+    return name
+
+
+def _small_run_settings(page):
+    page.select_option("#simSource", "csv")
+    page.fill("#simCsvPath", FIXTURE)
+    page.select_option("#simBarSize", "1m")
+    page.fill("#simLookback", "10")
+    page.fill("#simPaths", "40")
+    page.fill("#simSeed", "7")
+    page.fill("#simEquity", "100000")
 
 
 def test_simulation_tab_runs_and_renders(server_url):
@@ -153,19 +208,8 @@ def test_simulation_tab_runs_and_renders(server_url):
             browser = p.chromium.launch()
             context = browser.new_context(accept_downloads=True)
             page = context.new_page()
-            page.goto(f"{server_url}/#sim")
-            page.click('button[data-tab="sim"]')
-            # strategy_list is pushed on WS connect; wait for it to populate the dropdown
-            # (otherwise select_option(index=0) raises on an empty list)
-            page.wait_for_function("document.querySelectorAll('#simStrategy option').length > 0", timeout=30_000)
-            page.select_option("#simStrategy", label=None, index=0)
-            page.select_option("#simSource", "csv")
-            page.fill("#simCsvPath", FIXTURE)
-            page.select_option("#simBarSize", "1m")
-            page.fill("#simLookback", "10")
-            page.fill("#simPaths", "40")
-            page.fill("#simSeed", "7")
-            page.fill("#simEquity", "100000")
+            _open_mc(page, server_url)
+            _small_run_settings(page)
             page.click("#simRun")
             page.wait_for_selector(".sim-tile", timeout=180_000)
             tiles = page.locator(".sim-tile").count()
@@ -267,3 +311,162 @@ def test_settings_modal_exposes_sim_workers(server_url):
     finally:
         if prev_policy is not None:
             asyncio.set_event_loop_policy(prev_policy)
+
+
+def test_sim_tab_posts_its_stop_slippage_as_stop_extra(server_url):
+    """The "Stop slippage (pts)" field is the Monte Carlo's stop slippage: the run request
+    carries it as stop_extra and leaves stop_slippage to the server's default ("auto" =
+    stop_extra on the Monte Carlo). The POST is intercepted: no run starts."""
+    import asyncio
+    prev_policy = None
+    if os.name == "nt":
+        prev_policy = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            posted = {}
+
+            def handle(route):
+                posted.update(json.loads(route.request.post_data))
+                route.fulfill(status=400, content_type="application/json",
+                              body=json.dumps({"detail": "intercepted"}))
+
+            page.route("**/api/sim/run", handle)
+            _open_mc(page, server_url)
+            page.fill("#simStopExtra", "0.35")
+            page.click("#simRun")
+            page.wait_for_function(
+                "() => document.getElementById('simStatus').textContent.includes('intercepted')",
+                timeout=10_000)
+            assert posted["stop_extra"] == 0.35
+            assert "stop_slippage" not in posted
+            help_text = page.locator("#simStopExtra").locator("xpath=..").text_content()
+            assert "trigger + this" not in help_text            # the pre-mark fill rule
+            assert "mark" in help_text and "width" in help_text
+            browser.close()
+    finally:
+        if prev_policy is not None:
+            asyncio.set_event_loop_policy(prev_policy)
+
+
+def _proactor():
+    import asyncio
+    prev = None
+    if os.name == "nt":
+        prev = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    return prev
+
+
+def _restore(prev):
+    import asyncio
+    if prev is not None:
+        asyncio.set_event_loop_policy(prev)
+
+
+def test_run_uses_draft_not_live(server_url):
+    """A live strategy and a same-named draft with a different stop: the run posts the draft's
+    rules (strategy + children), not the live ones. Observable chosen: the POST /api/sim/run body
+    (cells report sl_multiplier null when the sweep is blank, so the result cannot show the stop);
+    the real run is let through and must complete."""
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            posted = {}
+
+            def handle(route):
+                posted.update(json.loads(route.request.post_data))
+                route.continue_()
+
+            page.route("**/api/sim/run", handle)
+            assert _open_mc(page, server_url, multiplier=2.5) == "Main"
+            assert page.locator("#simStrategy").count() == 0      # the strategy picker is gone
+            assert page.locator("#simMode").count() == 0
+            assert not page.is_visible("#simWithChildren")        # draft has no children
+            _small_run_settings(page)
+            page.click("#simRun")
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert posted["strategy_name"] == "Main"
+            assert posted["strategy"]["exit_rules"]["stop_loss"] == {"multiplier": 2.5}
+            assert posted["children"] == [] and posted["mode"] == "single"
+            browser.close()
+    finally:
+        _restore(prev)
+
+
+def test_a_child_draft_is_not_run_on_its_own(server_url):
+    """A child's entries depend on its parent. Replay and Tune refuse a child draft named on
+    its own; the Monte Carlo page turns Run off with the same kind of reason and hint."""
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            _open_mc(page, server_url)
+            drafts = {d["name"]: d for d in _api(server_url, "/api/lab/drafts")["drafts"]}
+            child = json.loads(json.dumps(drafts["Main"]["strategy"]))
+            child["name"] = "MainChild"
+            child["parent_name"] = "Main"
+            _api(server_url, "/api/lab/drafts/MainChild", "PUT", child)
+            page.evaluate("() => StrategyLab.onShow()")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#labPicker option').length >= 2", timeout=10_000)
+            starts = []
+            page.on("request", lambda r: starts.append(r.url)
+                    if r.method == "POST" and r.url.endswith("/api/sim/run") else None)
+            page.select_option("#labPicker", "MainChild")
+            page.wait_for_function("() => document.getElementById('simRun').disabled")
+            why = page.inner_text("#simWhy")
+            assert "'MainChild' is a child of 'Main'" in why
+            assert "run its parent, which runs the whole family" in why
+            assert "Select or create 'Main' (top left)" in why
+            tip = page.locator("#simRun + .help .tooltip").text_content()
+            assert "child draft cannot be run on its own" in tip
+            page.click("#simRun", force=True)
+            page.wait_for_timeout(300)
+            assert starts == []
+            # Selecting the parent turns Run back on and clears the reason.
+            page.select_option("#labPicker", "Main")
+            page.wait_for_function("() => !document.getElementById('simRun').disabled")
+            assert page.inner_text("#simWhy").strip() == ""
+            assert not errors
+            browser.close()
+    finally:
+        _restore(prev)
+
+
+def test_edit_marks_results_stale(server_url):
+    prev = _proactor()
+    try:
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            _open_mc(page, server_url, multiplier=3.0)
+            _small_run_settings(page)
+            assert not page.is_visible("#simStale")
+            page.click("#simRun")
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert not page.is_visible("#simStale")
+            tiles = page.locator(".sim-tile").count()
+            # Edit the draft's stop through the Lab's rule editor.
+            page.click("#labEditRules")
+            page.wait_for_selector("#labRulePanel #slMultiplier", state="visible")
+            page.fill("#labRulePanel #slMultiplier", "4")
+            page.press("#labRulePanel #slMultiplier", "Tab")
+            page.wait_for_selector("#simStale", state="visible", timeout=10_000)
+            assert "earlier version" in page.inner_text("#simStale")
+            assert page.locator(".sim-tile").count() == tiles      # old numbers stay visible
+            page.click("#simRun")
+            page.wait_for_function(
+                "() => !document.querySelector('#simStale').offsetParent", timeout=10_000)
+            page.wait_for_selector(".sim-tile", timeout=180_000)
+            assert not page.is_visible("#simStale")
+            browser.close()
+    finally:
+        _restore(prev)
