@@ -197,6 +197,29 @@
 }
 .cond-group h4 { margin: 0 0 6px; font-size: 12px; color: var(--text-strong); }
 
+/* Waves table in the rule editor (one row per wave + a computed hint row) */
+.wave-wrap { overflow-x: auto; margin: 4px 0; }
+.wave-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.wave-table th { color: var(--text-faint); font-weight: 400; text-align: left; padding: 2px 3px; vertical-align: bottom; }
+.wave-table td { padding: 2px 3px; }
+.wave-table td.wave-n { color: var(--text-muted); }
+.wave-table input[type="text"],
+.wave-table input[type="number"] {
+    width: 100%;
+    min-width: 40px;
+    box-sizing: border-box;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    color: var(--text-strong);
+    border-radius: 4px;
+    padding: 3px 4px;
+    font-size: 11px;
+}
+.wave-table .wave-actions { white-space: nowrap; }
+.wave-table .wave-actions button { padding: 0 3px; font-size: 11px; min-width: 0; }
+.wave-hint { color: var(--text-faint); font-size: 11px; padding: 0 3px 6px; }
+.wave-note { color: var(--text-muted); font-size: 11px; margin: 2px 0 6px; }
+
 /* Budget + excess liquidity */
 .budget-liquidity { color: var(--text-faint); font-size: 11px; margin: 4px 0 2px; }
 .budget-liquidity span { color: var(--up); font-weight: 600; }
