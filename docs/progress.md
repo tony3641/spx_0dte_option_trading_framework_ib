@@ -2,6 +2,12 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 15, 2026 - 1-minute VIX history
+
+- **What changed:** the history refresh backfills a series that has no rows. `_default_since` takes the day after the earliest last stored day of the non-empty series, so VIX (never fetched into an existing SPX/VIX1D store) was never requested: the default start was past its whole span. `history_fetch.refresh` now starts each series with no rows at the store's first SPX day (or at `since` when that is earlier, or when the store has no SPX rows); every other series keeps `since`, and a series whose start is past `until` is skipped with 0 days added. This also applies to the recorder's after-close step and the Lab's `history_fetch` job, so the first of them after this change backfills VIX over the whole store.
+  - **Coverage per series:** `history.coverage()` gains `series` (`{"SPX"|"VIX1D"|"VIX": {first, last, days}}`, stored days over the SPX span); the `coverage` CLI prints a line per series, `GET /api/lab/data` returns it under `history.series` (ISO dates), and the Lab's Price history box shows it as a line under the status (`SPX: first to last (N days) · ... · VIX: none`). The box's "?" help mentions VIX.
+- **Tests:** `tests/test_sim_history_fetch.py` (an empty VIX is backfilled from the first SPX day with fake fetches over an invented 2030 store), `tests/test_sim_history.py` (coverage per series, an empty store, the CLI line), `tests/test_lab_data_jobs.py` (the `/data` shape). Scoped run: `tests/test_sim_history_fetch.py tests/test_sim_history.py tests/test_lab_data_jobs.py tests/test_ui_tokens.py -q` plus `tests/e2e/test_lab_data_playwright.py`, `tests/test_capture_standalone.py tests/test_history_lock.py tests/test_record_settings.py`. The full suite was not run.
+
 ## Session: December 15, 2026 - FOMC days are decision days only
 
 - **What changed:** `FOMC_DATES` in `config/params.yaml` now lists only day 2 of each two-day FOMC meeting (the policy statement and press conference); day 1 was dropped (48 dates to 24, 2024-2026) and is now an ordinary trading day. This changes every `run_on_fomc` consumer: the live strategy schedule gate (`strategy/engine.py`), the history store's day flag and replay skip reason (`sim/history.py`, `sim/replay.py`, so a strategy with *Run on FOMC* off now trades day 1 in replay and tune), and trade-log `run_on_fomc` compliance (`tradelog/analysis/tagging.py`). Comments in `core/config.py` and `market/hours.py` say so.

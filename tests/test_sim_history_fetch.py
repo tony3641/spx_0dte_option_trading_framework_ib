@@ -427,6 +427,50 @@ def test_catch_up_since_is_bounded_by_the_store_and_the_session_count(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_refresh_backfills_an_empty_series_from_the_first_spx_day(tmp_path, monkeypatch):
+    """VIX has no rows: a refresh with the default ``since`` (past the other series' last day)
+    still fills it from the store's first SPX day. Invented 2030 days, past the exchange
+    calendar, so weekdays stand in for sessions."""
+    root = tmp_path / "store"
+    days = [date(2030, 1, 2), date(2030, 1, 3), date(2030, 1, 4)]
+    _store_days(root, days)                                             # SPX + VIX1D, no VIX
+    monkeypatch.setattr(history_fetch, "nyse_sessions", lambda a, b: [
+        a + timedelta(days=i) for i in range((b - a).days + 1)
+        if (a + timedelta(days=i)).weekday() < 5 and a + timedelta(days=i) != date(2030, 1, 1)])
+    requests = []
+
+    def served(series, last, n_back):
+        out = [d for d in days if last - timedelta(days=n_back) < d <= last]
+        frames = [history_fetch._bars_frame(_session_bars(d, BASES[series])) for d in out]
+        import pandas as pd
+        return pd.concat(frames, ignore_index=True) if frames else history_fetch._bars_frame([])
+
+    async def fake_month(ib, series, month_end_utc):
+        last = _end_et(month_end_utc).date()
+        requests.append((series, last))
+        return served(series, last, 30)
+
+    async def fake_day(ib, series, day):
+        requests.append((series, day))
+        return served(series, day, 1)
+
+    async def no_wait(s):
+        pass
+
+    monkeypatch.setattr(history_fetch, "fetch_month", fake_month)
+    monkeypatch.setattr(history_fetch, "fetch_day", fake_day)
+    monkeypatch.setattr(history_fetch, "_sleep", no_wait)
+
+    result = await history_fetch.refresh(None, since=None, root=root, until=date(2030, 1, 4))
+
+    vix = [d for s, d in requests if s == "VIX"]
+    assert vix and all(d in set(days) for d in vix)
+    assert result["VIX"] == 3 and result["SPX"] == 0
+    assert [s for s, _ in requests if s != "VIX"] == []                 # the others are current
+    assert history.series_days("VIX", days[0], days[-1], root) == days
+
+
+@pytest.mark.asyncio
 async def test_after_close_refills_a_session_a_failed_refresh_left_out(tmp_path, mock_ib,
                                                                        no_sleep, monkeypatch):
     from spx_trade_desk.market import capture as cap

@@ -976,11 +976,12 @@
             <div class="lab-box-head lab-row">
               <span class="lab-box-num" aria-hidden="true">1</span>
               <h3 id="labBox1Title">Price history</h3>
-              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
+              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on (1-minute VIX is stored too, but a day does not need it). The line under the summary shows each series' first and last stored day and its day count. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
               <span class="lab-spacer"></span>
               <span class="chip" id="labHistPill">...</span>
             </div>
             <p class="lab-status" id="labHistStatus" role="status"></p>
+            <p class="lab-status" id="labSeriesStatus" hidden></p>
             <div class="lab-row lab-top" id="labCoverageRow" hidden>
               <details class="lab-coverage" id="labCoverage">
                 <summary>Excluded and missing days <span id="labCoverageCount"></span></summary>

@@ -172,10 +172,23 @@ def catch_up_since(day: date, root=None) -> date:
 
 
 def _default_since(root) -> date:
+    """The day after the earliest last stored day of the series that have rows. A series with
+    no rows is left out here: ``refresh`` starts it at the store's first SPX day instead."""
     lasts = [d for d in (history.last_day(s, root) for s in history.SERIES) if d is not None]
     if not lasts:
         raise ValueError("the history store is empty: pass since (--since YYYY-MM-DD)")
     return min(lasts) + timedelta(days=1)
+
+
+def _series_starts(since: date, root) -> dict:
+    """``{series: first day to fill}``: ``since``, except that a series with no rows starts at
+    the store's first SPX day (``since`` if earlier, or when the store has no SPX rows)."""
+    first_spx = history.first_day("SPX", root)
+    starts = {}
+    for series in history.SERIES:
+        empty = history.first_day(series, root) is None
+        starts[series] = min(since, first_spx) if empty and first_spx is not None else since
+    return starts
 
 
 class _Spacer:
@@ -243,7 +256,9 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
 
     ``since`` defaults to the day after the earliest of the series' last stored days (so a
     series an earlier refresh left behind catches up); ``until`` to the last completed
-    session. ``root=None`` is ``history.HISTORY_DIR`` at call time.
+    session. A series with no rows at all (VIX added to an existing store, say) starts at the
+    store's first SPX day, or at ``since`` when that is earlier, so it is backfilled over the
+    whole store. ``root=None`` is ``history.HISTORY_DIR`` at call time.
 
     Returns ``{"SPX": n_days_added, "VIX1D": n, "VIX": n}``, plus ``"missing"``
     (``{series: [iso days]}``) when sessions are still absent, and ``"error"`` when IB refused
@@ -255,24 +270,29 @@ async def refresh(ib, since: Optional[date], root=None, *, until: Optional[date]
     since = since or await _off_loop(_default_since, root)
     until = until or last_complete_session()
     result: dict = {}
-    if until is None or since > until:
+    starts = await _off_loop(_series_starts, since, root)
+    if until is None or min(starts.values()) > until:
         return {s: 0 for s in history.SERIES}
-    with history_lock(root, owner=f"refresh {since}..{until}"):
+    with history_lock(root, owner=f"refresh {min(starts.values())}..{until}"):
         spacer = _Spacer()
         still: dict = {}
         for series in history.SERIES:
-            before = set(await _off_loop(history.series_days, series, since, until, root))
+            start = starts[series]
+            if start > until:
+                result[series] = 0
+                continue
+            before = set(await _off_loop(history.series_days, series, start, until, root))
             try:
-                await _fill_series(ib, series, missing_days(before, since, until), root, spacer)
+                await _fill_series(ib, series, missing_days(before, start, until), root, spacer)
             except HistoryAccessError as e:
-                now = set(await _off_loop(history.series_days, series, since, until, root))
+                now = set(await _off_loop(history.series_days, series, start, until, root))
                 result[series] = len(now - before)
                 result["error"] = (f"{e}: refresh stopped (another session may hold the "
                                    f"market-data entitlement); rerun it later")
                 break
-            after = set(await _off_loop(history.series_days, series, since, until, root))
+            after = set(await _off_loop(history.series_days, series, start, until, root))
             result[series] = len(after - before)
-            left = missing_days(after, since, until)
+            left = missing_days(after, start, until)
             if left:
                 still[series] = [d.isoformat() for d in left]
         if still:

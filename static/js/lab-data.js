@@ -129,6 +129,17 @@ const LabData = (function () {
             (h.missing ? ' (' + h.missing + ' with no SPX prices stored at all)' : '') + '.';
     }
 
+    function seriesText() {
+        const s = data && !dataError && data.history.days ? data.history.series : null;
+        if (!s) return '';
+        return Object.keys(s).map(name => {
+            const c = s[name];
+            if (!c.days) return name + ': none';
+            return name + ': ' + (c.first === c.last ? c.first : c.first + ' to ' + c.last) +
+                ' (' + plural(c.days, 'day') + ')';
+        }).join(' · ');
+    }
+
     // ---- painting ----
     function setChip(el, tone, text) {
         el.className = 'lab-chip chip' + (tone ? ' ' + tone : '');
@@ -384,6 +395,9 @@ const LabData = (function () {
     function render() {
         renderChip();
         $('labHistStatus').textContent = statusText();
+        const series = seriesText();
+        $('labSeriesStatus').textContent = series;
+        $('labSeriesStatus').hidden = !series;
         renderCoverage();
         renderJob();
         renderBusy();

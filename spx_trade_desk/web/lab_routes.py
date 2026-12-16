@@ -185,6 +185,10 @@ def make_router(get_state, get_ib, get_broadcast) -> APIRouter:
                 "last": last.isoformat() if last else None,
                 "excluded": [{"date": day.isoformat(), "reason": reason}
                              for day, reason in sorted(coverage["excluded"].items())],
+                "series": {name: {"first": c["first"].isoformat() if c["first"] else None,
+                                  "last": c["last"].isoformat() if c["last"] else None,
+                                  "days": c["days"]}
+                           for name, c in coverage["series"].items()},
             },
             "calibration": calibration,
             "ib_connected": lab_jobs.ib_connected(get_ib()),

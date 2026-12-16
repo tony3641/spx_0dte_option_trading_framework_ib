@@ -400,9 +400,11 @@ def load_day(day: date, root=None) -> Optional[DayBars]:
 
 def coverage(root=None) -> dict:
     """``{"days": n, "usable": n, "missing": n, "excluded": {date: reason}, "first": d,
-    "last": d}`` over the NYSE sessions from the store's first to its last SPX day. A session
-    with no SPX row at all (a refresh that failed, say) counts as a day, is excluded as
-    ``spx bars 0/N`` and is counted in ``missing``."""
+    "last": d, "series": {...}}`` over the NYSE sessions from the store's first to its last SPX
+    day. A session with no SPX row at all (a refresh that failed, say) counts as a day, is
+    excluded as ``spx bars 0/N`` and is counted in ``missing``. ``series`` maps every series to
+    ``{"first": d, "last": d, "days": n}``: its stored days over that SPX span (None, None, 0
+    when it has none there)."""
     years = years_present("SPX", root)
     days = trading_days(date(years[0], 1, 1), date(years[-1], 12, 31), root) if years else []
     missing = missing_sessions(days[0], days[-1], root) if days else []
@@ -412,9 +414,14 @@ def coverage(root=None) -> dict:
         reason = exclusion_reason(d, root)
         if reason is not None:
             excluded[d] = reason
+    series = {}
+    for name in SERIES:
+        have = series_days(name, days[0], days[-1], root) if days else []
+        series[name] = {"first": have[0] if have else None, "last": have[-1] if have else None,
+                        "days": len(have)}
     return {"days": len(days), "usable": len(days) - len(excluded), "missing": len(missing),
             "excluded": excluded, "first": days[0] if days else None,
-            "last": days[-1] if days else None}
+            "last": days[-1] if days else None, "series": series}
 
 
 # ---------------------------------------------------------------- CLI
@@ -422,6 +429,9 @@ def coverage(root=None) -> dict:
 def _print_coverage(cov: dict) -> None:
     print(f"days: {cov['days']}  usable: {cov['usable']}  "
           f"first: {cov['first']}  last: {cov['last']}")
+    for name, c in cov.get("series", {}).items():
+        span = f"{c['first']}..{c['last']}" if c["days"] else "none"
+        print(f"  {name}: {c['days']} day(s)  {span}")
     print(f"excluded: {len(cov['excluded'])} (sessions with no SPX bars at all: "
           f"{cov.get('missing', 0)})")
     by_reason: dict[str, int] = {}

@@ -485,12 +485,14 @@ It is read-only: nothing here touches IB orders.
 - **History store** (`sim/history.py`; `data/history/`, gitignored; `HISTORY_DIR` moves it).
   One CSV per series and year (`SPX_1m_YYYY.csv`, `VIX1D_1m_YYYY.csv`, optionally
   `VIX_1m_YYYY.csv`) with `ts,open,high,low,close`: ET, regular hours only, stamped at the
-  bar close (09:31 is the 09:30-09:31 bar).
+  bar close (09:31 is the 09:30-09:31 bar). 1-minute VIX is stored like VIX1D (same fetch,
+  same format); a day does not need it to be usable.
   - `python -m spx_trade_desk.sim.history import --series SPX PATH.csv [...]` merges
     1-minute CSVs. Stamps are bar-open by default, as IB sends them (`--label close` for
     bar-close stamps). Rows off a session, outside regular hours or with a bad price are
     dropped; a stamp already stored keeps the stored row.
-  - `python -m spx_trade_desk.sim.history coverage` lists the days, the usable days and
+  - `python -m spx_trade_desk.sim.history coverage` lists the days, the usable days, one
+    line per series (its first and last stored day and day count over the SPX span) and
     each excluded day with its reason. A session between the store's first and last day
     with no SPX bars at all is listed too (`spx bars 0/390`); a replay over it excludes it
     with a warning.
@@ -498,7 +500,10 @@ It is read-only: nothing here touches IB orders.
     fetches missing sessions from TWS (read-only) over the recorder's connection with
     `RECORD_IB_CLIENT_ID` (see "Chain library" below). A month missing 3 or more sessions
     gets one `1 M` request; the rest, and the day after a 31-day month that `1 M` misses,
-    get `1 D` requests. IB error 162 or 10197 stops it and keeps what was written. The
+    get `1 D` requests. A series with no rows at all (VIX added to an existing store, say)
+    is backfilled from the store's first SPX day, whatever `--since` is (an earlier `--since`
+    still wins); every other series starts at `--since`. IB error 162 or 10197 stops it and
+    keeps what was written. The
     recorder's after-close step runs it up to the day, from 20 sessions back (never before
     the store's first day), so a session a failed step left out fills on a later day. Every
     history request waits for a token of the request pacer (`IB_REQUEST_RATE`) first, so a
@@ -516,12 +521,13 @@ It is read-only: nothing here touches IB orders.
     removes an abandoned upload then) or until a job uses it (a job's files and its temp
     directory are removed however it ends, and nothing from an upload is logged).
     `GET /api/lab/data` reports the store's days, usable
-    and missing sessions, first and last day and each excluded day with its reason, plus
-    whether IB is connected.
+    and missing sessions, first and last day, each excluded day with its reason and, under
+    `series`, each series' first and last day and day count, plus whether IB is connected.
   - The Lab's **Data & costs** drawer (the **Data chip** in the Lab header; it opens by itself the
     first time a browser tab opens the Lab with no usable history, and not again after you close
     it) drives these from box 1, **Price history**: the status line (`N usable days from first to
-    last, K excluded`) with an expandable list of the excluded days and why, **Fetch from IB**
+    last, K excluded`), a line per series (`SPX: first to last (N days) · VIX1D: ... · VIX: none`)
+    with an expandable list of the excluded days and why, **Fetch from IB**
     (off, with the reason shown, while IB is not connected or the store is empty and no first day
     is chosen) and **Import CSV** (drop files or pick them, choose SPX or VIX1D and whether the
     times are bar open or bar close; the box shows `added / duplicates / dropped` when it
