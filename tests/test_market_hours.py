@@ -254,9 +254,18 @@ class TestIsNfpDay:
 class TestIsFomcDay:
 
     def test_known_fomc_date(self):
-        # Both days of the Jan 2026 meeting are listed in params.yaml
-        assert is_fomc_day(date(2026, 1, 27)) is True
+        # Jan 27-28, 2026 meeting: only day 2 (the statement day) counts
         assert is_fomc_day(date(2026, 1, 28)) is True
+
+    def test_meeting_day_one_is_not_fomc(self):
+        assert is_fomc_day(date(2026, 1, 27)) is False
+        assert is_fomc_day(date(2024, 1, 30)) is False
+
+    def test_every_listed_date_is_a_decision_day(self):
+        # no listed date is followed by another listed date the next day (day 1 + day 2)
+        from spx_trade_desk.core.config import FOMC_DATES
+        days = sorted(date.fromisoformat(d) for d in FOMC_DATES)
+        assert days and all((b - a).days > 1 for a, b in zip(days, days[1:]))
 
     def test_non_fomc_date(self):
         assert is_fomc_day(date(2026, 2, 1)) is False

@@ -2,6 +2,11 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 15, 2026 - FOMC days are decision days only
+
+- **What changed:** `FOMC_DATES` in `config/params.yaml` now lists only day 2 of each two-day FOMC meeting (the policy statement and press conference); day 1 was dropped (48 dates to 24, 2024-2026) and is now an ordinary trading day. This changes every `run_on_fomc` consumer: the live strategy schedule gate (`strategy/engine.py`), the history store's day flag and replay skip reason (`sim/history.py`, `sim/replay.py`, so a strategy with *Run on FOMC* off now trades day 1 in replay and tune), and trade-log `run_on_fomc` compliance (`tradelog/analysis/tagging.py`). Comments in `core/config.py` and `market/hours.py` say so.
+- **Tests:** `tests/test_market_hours.py` (day 2 is FOMC, day 1 is not, and no listed date is followed by another the next day). Scoped run: `tests/test_market_hours.py tests/test_sim_history.py tests/test_strategy_engine.py tests/test_tradelog_tagging.py tests/test_sim_replay.py -q` — 199 passed. The full suite was not run.
+
 ## Session: December 15, 2026 - Sim workers use the performance cores on hybrid CPUs
 
 - **What changed:** replay and tune (and Monte Carlo) worker processes were confined to the efficiency cores on a 4-efficiency + 6-performance core Windows 11 laptop: a 10-worker pool ran on 4 cores at 100% while the 6 performance cores stayed idle. Root cause: Windows 11 treats the dashboard server (started from a hidden/background shell) and its spawned workers as background work and puts them into EcoQoS (execution-speed power throttling), which pins their threads to the efficiency cores. The sim pool now clears that throttle.

@@ -78,7 +78,7 @@ def is_nfp_day(ref: Optional[date] = None) -> bool:
 
 
 def is_fomc_day(ref: Optional[date] = None) -> bool:
-    """True when ``ref`` (or today) is a scheduled FOMC meeting date."""
+    """True when ``ref`` (or today) is an FOMC decision day (day 2 of the meeting)."""
     d = ref or now_et().date()
     return d.isoformat() in FOMC_DATES
 

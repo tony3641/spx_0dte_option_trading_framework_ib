@@ -279,8 +279,8 @@ SPXW_CEASE = _get_time_setting("SPXW_CEASE", "16:00")
 SPX_OPT_GAP_START = _get_time_setting("SPX_OPT_GAP_START", "17:00")
 SPX_OPT_GAP_END = _get_time_setting("SPX_OPT_GAP_END", "20:15")
 
-# FOMC meeting dates (YYYY-MM-DD). Each two-day meeting lists both days; the
-# policy statement is released on day 2. Update annually from the Fed calendar.
+# FOMC policy-decision dates (YYYY-MM-DD): only day 2 of each two-day meeting (the
+# statement and press conference); day 1 is a normal trading day. Update annually.
 FOMC_DATES = [str(x) for x in (_YAML_PARAMS.get("FOMC_DATES", []) or [])]
 
 # ---------------------------------------------------------------------------
