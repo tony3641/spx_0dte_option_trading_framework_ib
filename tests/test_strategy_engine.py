@@ -1158,3 +1158,91 @@ def test_fresh_adds_the_cache_age_to_the_side_age():
     assert _fresh(row, "P", max_age=180.0, extra_age=79.0)
     assert not _fresh(row, "P", max_age=180.0, extra_age=81.0)
     assert _fresh({"strike": 5300}, "P", max_age=180.0, extra_age=500.0)   # no age: unknown = fresh
+
+
+# ---- short_distance (VIX1D-implied distance of the short strike) ----
+
+def _dist_state(vix1d=15.0, tick_age=0.0, spot=5200.0):
+    import time as _t
+    rows = {"strikes": [
+        {"strike": 5000, "put_bid": 0.10, "put_ask": 0.20, "put_delta": -0.02},
+        {"strike": 5050, "put_bid": 0.40, "put_ask": 0.60, "put_delta": -0.06},
+        {"strike": 5100, "put_bid": 1.40, "put_ask": 1.60, "put_delta": -0.12},
+        {"strike": 5150, "put_bid": 4.40, "put_ask": 4.80, "put_delta": -0.25},
+    ], "spot_price": spot}
+
+    class Stream:
+        pass
+    stream = Stream()
+    stream.last = vix1d
+    stream.last_tick_mono = _t.monotonic() - tick_age
+
+    class S:
+        pass
+    s = S()
+    s.chain_quotes_cache = rows
+    s.spx_price = spot
+    s.vix = 15.0
+    s.price_history = []
+    s.account_summary = {}
+    s.vix1d_stream = stream
+    return s
+
+
+def _dist_strat(params):
+    return Strategy(name="DistTest", direction="bull_put", conditions=[
+        Condition(kind="spread_width", params={"min": 50, "max": 50}),
+        Condition(kind="short_distance", params=params),
+    ])
+
+
+def test_short_distance_blocks_when_vix1d_stale():
+    import datetime as dt
+    now = dt.datetime(2030, 3, 12, 13, 0)
+    strat = _dist_strat({"min_sd": 1.0, "max_sd": None, "min_points": None})
+    ev = evaluate_conditions(strat, _dist_state(tick_age=500.0), now=now)
+    assert ev.status == "blocked"
+    assert ev.blocker == "vix1d_stale"
+    ev = evaluate_conditions(strat, _dist_state(vix1d=None), now=now)
+    assert ev.blocker == "vix1d_stale"
+
+
+def test_short_distance_filters_candidates():
+    import datetime as dt
+    from spx_trade_desk.strategy.distance import distance_sd, passes_distance
+    from spx_trade_desk.sim.clock import minutes_to_close
+    now = dt.datetime(2030, 3, 12, 13, 0)
+    params = {"min_sd": 5.0, "max_sd": None, "min_points": 100}
+    strat = _dist_strat(params)
+    ev = evaluate_conditions(strat, _dist_state(), now=now)
+    assert ev.status == "ready"
+    tau = minutes_to_close(now)
+    expected = {k for k in (5150.0, 5100.0, 5050.0)
+                if passes_distance(distance_sd(5200.0, k, 15.0, tau), 5200.0 - k, params)}
+    assert expected == {5100.0, 5050.0}
+    assert {c.short_strike for c in ev.candidates} == expected
+    assert ev.candidates[0].short_strike == 5100.0          # richest passing credit first
+    for c in ev.candidates:
+        assert c.distance_sd == pytest.approx(distance_sd(5200.0, c.short_strike, 15.0, tau))
+        assert c.to_dict()["distance_sd"] == c.distance_sd
+    # a points floor alone drops the 100-point short too
+    ev = evaluate_conditions(_dist_strat({"min_sd": None, "max_sd": None, "min_points": 120}),
+                             _dist_state(), now=now)
+    assert [c.short_strike for c in ev.candidates] == [5050.0]
+    # nothing passes -> the usual no-candidate blocker
+    ev = evaluate_conditions(_dist_strat({"min_sd": 50.0, "max_sd": None, "min_points": None}),
+                             _dist_state(), now=now)
+    assert ev.blocker == "no_candidate_pass"
+
+
+def test_no_short_distance_unchanged():
+    import datetime as dt
+    now = dt.datetime(2030, 3, 12, 13, 0)
+    strat = Strategy(name="DistTest", direction="bull_put", conditions=[
+        Condition(kind="spread_width", params={"min": 50, "max": 50}),
+    ])
+    st = _dist_state(tick_age=500.0)          # a stale VIX1D does not matter without the condition
+    ev = evaluate_conditions(strat, st, now=now)
+    assert ev.status == "ready"
+    assert [c.short_strike for c in ev.candidates] == [5150.0, 5100.0, 5050.0]
+    assert [c.short_strike for c in generate_candidates(strat, st)] == [5150.0, 5100.0, 5050.0]

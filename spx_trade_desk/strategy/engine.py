@@ -12,6 +12,8 @@ from spx_trade_desk.strategy.conditions import (
     wilder_rsi, percent_change, atm_iv,
 )
 from spx_trade_desk.strategy.models import Strategy, Condition, TriggerSpec, RuntimeState, ExitRules, StopLoss
+from spx_trade_desk.strategy.distance import distance_sd, passes_distance, live_vix1d
+from spx_trade_desk.sim.clock import minutes_to_close
 from spx_trade_desk.market.hours import (
     now_et, is_short_trading_day, is_nfp_day, is_fomc_day, is_pm_settle,
     resolve_trading_expiration,
@@ -40,6 +42,7 @@ class Candidate:
     short_delta: float
     long_delta: float
     atm_iv: Optional[float]
+    distance_sd: Optional[float] = None    # VIX1D-implied moves to the short (None: no live VIX1D)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -92,7 +95,31 @@ def _hi(params: dict, key: str) -> float:
     return float("inf") if v is None else v
 
 
-def generate_candidates(strategy: Strategy, state, max_n: int = 20) -> List[Candidate]:
+# Per-candidate condition kinds: filtered on each candidate after the global conditions.
+PER_CANDIDATE_KINDS = ("short_delta", "short_distance", "spread_width", "credit")
+
+
+def _short_points(direction: str, spot: float, short_strike: float) -> float:
+    """Index points from spot to the short strike, positive out of the money."""
+    return spot - short_strike if direction == "bull_put" else short_strike - spot
+
+
+def _distance_inputs(state, now) -> tuple:
+    """(live VIX1D or None, minutes to the close) for the distance measure."""
+    vix1d = live_vix1d(state, time.monotonic())
+    tau = minutes_to_close(now if now is not None else now_et())
+    return vix1d, tau
+
+
+def _candidate_distance(direction: str, spot: float, short_strike: float,
+                        vix1d: Optional[float], tau: float) -> Optional[float]:
+    if vix1d is None or not spot:
+        return None
+    d = distance_sd(spot, short_strike, vix1d, tau, direction)
+    return None if d != d else d      # NaN (closed session) -> None
+
+
+def generate_candidates(strategy: Strategy, state, max_n: int = 20, now=None) -> List[Candidate]:
     rows = chain_rows(state)
     cache_age = _cache_age(state)
     spot = float(getattr(state, "spx_price", 0) or 0.0)
@@ -100,6 +127,8 @@ def generate_candidates(strategy: Strategy, state, max_n: int = 20) -> List[Cand
     delta_c = cond.get("short_delta")
     width_c = cond.get("spread_width")
     credit_c = cond.get("credit")
+    dist_c = cond.get("short_distance")
+    vix1d, tau = _distance_inputs(state, now)
 
     dmin, dmax = (_lo(delta_c.params, "min"), _hi(delta_c.params, "max")) if delta_c else (0.05, 0.35)
     wmin, wmax = (_lo(width_c.params, "min"), _hi(width_c.params, "max")) if width_c else (5, 50)
@@ -120,6 +149,12 @@ def generate_candidates(strategy: Strategy, state, max_n: int = 20) -> List[Cand
         if sd is None or not (dmin <= abs(sd) <= dmax):
             continue
         if not _fresh(short_row, short_right, extra_age=cache_age):
+            continue
+        dist = _candidate_distance(strategy.direction, spot, s_strike, vix1d, tau)
+        # Filter before the max_n cut so the richest shorts cannot crowd out passing ones.
+        if dist_c is not None and not passes_distance(
+                float("nan") if dist is None else dist,
+                _short_points(strategy.direction, spot, s_strike), dist_c.params):
             continue
         for long_row in rows:
             l_strike = long_row.get("strike")
@@ -147,6 +182,7 @@ def generate_candidates(strategy: Strategy, state, max_n: int = 20) -> List[Cand
                 credit_bid=cr["bid"], credit_ask=cr["ask"], credit_mid=cr["mid"],
                 short_delta=sd, long_delta=ld if ld is not None else 0.0,
                 atm_iv=atm_iv(rows, spot) if spot else None,
+                distance_sd=dist,
             ))
     cands.sort(key=lambda c: c.credit_mid, reverse=True)
     return cands[:max_n]
@@ -242,7 +278,8 @@ def evaluate_conditions(strategy: Strategy, state, now=None, candidates=None) ->
     Global conditions (entry_window, trend, volatility) are checked first, in
     user order; if any fails, return blocked without building candidates.
     Then build candidates and drop any failing per-candidate conditions
-    (short_delta, spread_width, credit). If none remain -> blocked.
+    (short_delta, short_distance, spread_width, credit). If none remain -> blocked.
+    An enabled short_distance without a live VIX1D print blocks with "vix1d_stale".
     """
     import datetime as dt
     now = now or dt.datetime.now()
@@ -251,18 +288,24 @@ def evaluate_conditions(strategy: Strategy, state, now=None, candidates=None) ->
 
     # 1) Global conditions, priority order, short-circuit.
     for cond in enabled:
-        if cond.kind in ("short_delta", "spread_width", "credit"):
+        if cond.kind in PER_CANDIDATE_KINDS:
             continue
         passed, value = _eval_condition(cond, state, now)
         values[cond.kind] = value
         if not passed:
             return StrategyEval(status="blocked", blocker=cond.kind, values=values)
 
+    per = {c.kind: c for c in enabled if c.kind in PER_CANDIDATE_KINDS}
+    vix1d = tau = None
+    if "short_distance" in per:
+        vix1d, tau = _distance_inputs(state, now)
+        if vix1d is None:
+            return StrategyEval(status="blocked", blocker="vix1d_stale", values=values)
+
     # 2) Build candidates, then drop those failing per-candidate conditions.
-    cands = candidates if candidates is not None else generate_candidates(strategy, state)
-    per = {c.kind: c for c in enabled if c.kind in ("short_delta", "spread_width", "credit")}
+    cands = candidates if candidates is not None else generate_candidates(strategy, state, now=now)
     if not per:
-        cands = cands or generate_candidates(strategy, state)
+        cands = cands or generate_candidates(strategy, state, now=now)
         if not cands:
             return StrategyEval(status="blocked", blocker="no_candidate", values=values)
         return StrategyEval(status="ready", candidates=cands, values=values)
@@ -281,6 +324,13 @@ def evaluate_conditions(strategy: Strategy, state, now=None, candidates=None) ->
         if "credit" in per:
             p = per["credit"].params
             if not (_lo(p, "min") <= c.credit_mid <= _hi(p, "max")):
+                ok = False
+        if ok and "short_distance" in per:
+            spot = float(getattr(state, "spx_price", 0) or 0.0)
+            c.distance_sd = _candidate_distance(c.direction, spot, c.short_strike, vix1d, tau)
+            d = float("nan") if c.distance_sd is None else c.distance_sd
+            if not passes_distance(d, _short_points(c.direction, spot, c.short_strike),
+                                   per["short_distance"].params):
                 ok = False
         if ok:
             passing.append(c)
