@@ -631,14 +631,230 @@ def _strategy_should_run_today(strat: Strategy, state, today=None) -> bool:
     return True
 
 
-async def strategy_evaluation_loop(ib, state, broadcast_fn):
-    """On a cadence, evaluate armed strategies and act (scan or auto).
+# An entry is a limit order at the mid credit and may rest unfilled. After this long without
+# a fill it is cancelled and the strategy rescans; a rejected entry waits as long to retry.
+ENTRY_FILL_TIMEOUT_S = 120
+_CANCELLED_STATUSES = ("Cancelled", "ApiCancelled")
 
-    One-shot per strategy per day/cycle: a strategy is skipped once its cycle's
-    trade is used (entered/done) or a position is awaiting close. Children are
-    gated on the parent's close triggers via _child_is_eligible; a positioned
-    strategy's parent role is kept live via _update_parent_role.
-    """
+
+def _leg_key(strike, right: str) -> str:
+    return f"{float(strike)}{right}"
+
+
+def _leg_positions(state, cand: dict) -> dict:
+    """Signed position per leg of the candidate dict ({"5100.0P": -2.0, ...}), 0 when not
+    held. IB aggregates a contract into one position, so lots held by hand are included."""
+    right = short_right_for(cand.get("direction", "bull_put"))
+    held = {_leg_key(cand["short_strike"], right): 0.0, _leg_key(cand["long_strike"], right): 0.0}
+    for pos in getattr(state, "positions", []) or []:
+        c = pos.get("contract") or {}
+        try:
+            key = _leg_key(c.get("strike", 0) or 0, c.get("right", ""))
+            if key in held:
+                held[key] += float(pos.get("position") or 0)
+        except (TypeError, ValueError):
+            continue
+    return held
+
+
+def _entry_handle(state, order_id):
+    """The entry order's handle, or None when it is no longer in ``state.active_trades``."""
+    if order_id is None:
+        return None
+    return (getattr(state, "active_trades", None) or {}).get(order_id)
+
+
+def _handle_status(handle) -> str:
+    return str(getattr(handle, "status", "") or "") if handle is not None else ""
+
+
+def _entry_filled_qty(state, pending: dict, handle) -> int:
+    """Spreads of the pending entry that filled, capped at the order's size.
+
+    The order handle is the source when there is one. Without it, the fill is the increase
+    of both legs over the positions held when the order was placed, so lots that were
+    already held (by hand or by another strategy) are never counted."""
+    qty = int(pending.get("qty") or 0)
+    if handle is not None:
+        try:
+            filled = float(getattr(handle, "filled", 0) or 0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        if _handle_status(handle) == "Filled" and filled <= 0:
+            filled = qty
+        return max(0, min(qty, int(round(filled))))
+    cand = pending["candidate"]
+    right = short_right_for(cand.get("direction", "bull_put"))
+    s_key, l_key = _leg_key(cand["short_strike"], right), _leg_key(cand["long_strike"], right)
+    base = pending.get("leg_baseline") or {}
+    now = _leg_positions(state, cand)
+    short_added = float(base.get(s_key, 0.0)) - now[s_key]    # a short leg grows negative
+    long_added = now[l_key] - float(base.get(l_key, 0.0))
+    return max(0, min(qty, int(round(min(short_added, long_added)))))
+
+
+def new_pending_entry(resp: dict, candidate: dict, qty: int, now_mono: float,
+                      leg_baseline: Optional[dict] = None) -> dict:
+    """The pending-entry record of an entry order that was accepted but has not filled.
+    ``leg_baseline`` is the leg positions held just before the order was placed."""
+    data = resp.get("data") or {}
+    return {"order_id": data.get("orderId"), "candidate": candidate, "qty": int(qty),
+            "placed_mono": float(now_mono), "stop_order_id": data.get("stopOrderId"),
+            "cancel_sent": False, "leg_baseline": dict(leg_baseline or {})}
+
+
+def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> None:
+    """Turn a filled pending entry into the holder's trade record, sized to the fill."""
+    cand = pending["candidate"]
+    holder.trade = {
+        "candidate": cand,
+        "credit": float(cand.get("credit_mid") or 0.0),
+        "qty": int(filled),
+        "stop_order_id": pending.get("stop_order_id"),
+        "entry_order_id": pending.get("order_id"),
+        "open_ts": now_mono,
+        "close_ts": None,
+        "close_reason": None,
+        "high_water_mult": 0.0,
+        "low_water_mult": 0.0,
+    }
+    holder.entered = True
+    holder.pending = None
+
+
+async def check_pending_entry(ib, state, holder, now_mono, window_open: bool) -> str:
+    """Follow the holder's working entry order: ``"filled"``, ``"working"``, ``"cancelled"``
+    or ``"none"`` (no pending entry).
+
+    A fill (order handle, else the leg increase over the placement baseline) promotes the
+    pending entry to the trade, sized to the filled quantity; a partial fill cancels the
+    rest. An order unfilled after ``ENTRY_FILL_TIMEOUT_S``, or still working when the window
+    is over, is cancelled once; when IB confirms (or the order is gone from
+    ``state.active_trades``) with nothing filled, the pending entry is cleared and no entry
+    is used up. Cancelling the parent also removes its bracket stop, as IB does."""
+    pending = getattr(holder, "pending", None)
+    if pending is None:
+        return "none"
+    from spx_trade_desk.ib import orders as ib_orders
+    order_id = pending.get("order_id")
+    handle = _entry_handle(state, order_id)
+    filled = _entry_filled_qty(state, pending, handle)
+    if filled > 0:
+        _promote_pending(holder, pending, filled, now_mono)
+        status = _handle_status(handle)
+        if (filled < int(pending["qty"]) and not pending["cancel_sent"] and order_id is not None
+                and status not in _CANCELLED_STATUSES + ("Filled",)):
+            pending["cancel_sent"] = True
+            await ib_orders.handle_cancel_order(ib, state, order_id)
+        return "filled"
+    if not pending["cancel_sent"]:
+        if _handle_status(handle) in _CANCELLED_STATUSES:
+            # IB cancelled it on its own (a late rejection): retry no sooner than a rejection.
+            holder.pending = None
+            holder.retry_after_mono = now_mono + ENTRY_FILL_TIMEOUT_S
+            return "cancelled"
+        if window_open and now_mono - float(pending["placed_mono"]) < ENTRY_FILL_TIMEOUT_S:
+            return "working"
+        pending["cancel_sent"] = True
+        if order_id is not None:
+            await ib_orders.handle_cancel_order(ib, state, order_id)
+        handle = _entry_handle(state, order_id)
+        filled = _entry_filled_qty(state, pending, handle)
+        if filled > 0:                       # the fill won the race against the cancel
+            _promote_pending(holder, pending, filled, now_mono)
+            return "filled"
+    if handle is None or _handle_status(handle) in _CANCELLED_STATUSES:
+        holder.pending = None
+        return "cancelled"
+    return "working"
+
+
+def _entry_window_open(strat: Strategy, now) -> bool:
+    """False once the end of an enabled entry window has passed (the end minute is open)."""
+    hm = now.strftime("%H:%M")
+    for c in strat.conditions:
+        if c.enabled and c.kind == "entry_window" and hm > c.params.get("end", "15:30"):
+            return False
+    return True
+
+
+async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcast_fn,
+                                 now_mono: float, now=None) -> None:
+    """One cadence of one strategy: follow a working entry, else scan and maybe enter.
+
+    One-shot per strategy per day/cycle: a strategy is skipped once its cycle's trade is
+    used (entered/done) or a position is awaiting close. A working entry is followed even
+    if the strategy was disarmed, so it is never left behind. Children are gated on the
+    parent's close triggers via _child_is_eligible; a positioned strategy's parent role
+    is kept live via _update_parent_role (only once the entry filled: a working entry is
+    never read as a close)."""
+    now = now or now_et()
+    rt = get_runtime(state, name)
+    if rt.pending is not None:
+        state.strategy_candidates[name] = []
+        result = await check_pending_entry(ib, state, rt, now_mono, _entry_window_open(strat, now))
+        if result == "filled":
+            await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "auto_entry"}})
+        elif result == "cancelled":
+            state.strategy_open_positions.pop(name, None)
+            await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "entry_cancelled"}})
+        return
+    if not strat.armed:
+        return
+    if not _strategy_should_run_today(strat, state):
+        state.strategy_candidates[name] = []
+        return
+    if rt.entered or rt.done or name in state.strategy_open_positions:
+        # this cycle's one trade is used (or a position is awaiting
+        # close); keep the parent role live and do not re-enter
+        await _update_parent_role(name, state, broadcast_fn)
+        state.strategy_candidates[name] = []
+        return
+    if strat.parent_name:
+        if not _child_is_eligible(strat, state):
+            state.strategy_candidates[name] = []
+            return
+    ev = evaluate_conditions(strat, state, now=now)
+    state.strategy_candidates[name] = _sort_candidate_views([_candidate_view(c, strat, state) for c in ev.candidates])
+    if ev.status != "ready":
+        return
+    if getattr(state, "auto_trade_kill_switch", False):
+        return
+    # Always publish the live scan so the "Live candidates" pane
+    # reflects it — even for auto-execute strategies, which show an
+    # "(auto)" tag there instead of a Place button. Previously only
+    # non-auto strategies broadcast candidates, so an auto-execute
+    # strategy's scanner stayed empty even while the engine scanned.
+    await broadcast_fn({"type": "strategy_candidate",
+                        "data": {"name": name, "candidates": _sort_candidate_views([_candidate_view(c, strat, state) for c in ev.candidates])}})
+    if not (strat.auto_execute and ev.candidates):
+        return
+    if now_mono < rt.retry_after_mono:
+        return                               # a rejected entry backs off before retrying
+    best = ev.candidates[0]
+    if not _has_margin(state, best, budget=strat.budget):
+        logger.info(f"{strat.name}: insufficient margin/budget, skipping auto entry")
+        return
+    qty = _position_size(state, strat.budget, best.margin)
+    if qty <= 0:
+        return
+    try:
+        baseline = _leg_positions(state, best.to_dict())
+        resp = await place_strategy_entry(ib, state, strat, best, qty=qty)
+        status = (resp.get("data") or {}).get("status", "")
+        if status in ("Error", ""):
+            rt.retry_after_mono = now_mono + ENTRY_FILL_TIMEOUT_S
+            return
+        rt.pending = new_pending_entry(resp, best.to_dict(), qty, now_mono, baseline)
+        if status == "Filled":
+            _promote_pending(rt, rt.pending, qty, now_mono)
+            await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "auto_entry"}})
+    except Exception as e:
+        logger.error(f"Auto entry failed for {name}: {e}")
+
+
+async def strategy_evaluation_loop(ib, state, broadcast_fn):
+    """On a cadence, evaluate every strategy (``evaluate_strategy_tick``) and act."""
     interval = 3.0
     while True:
         try:
@@ -651,61 +867,7 @@ async def strategy_evaluation_loop(ib, state, broadcast_fn):
                 _daily_reset(state)
                 state.day_key = day_key
             for name, strat in list(state.strategies.items()):
-                if not strat.armed:
-                    continue
-                if not _strategy_should_run_today(strat, state):
-                    state.strategy_candidates[name] = []
-                    continue
-                rt = get_runtime(state, name)
-                if rt.entered or rt.done or name in state.strategy_open_positions:
-                    # this cycle's one trade is used (or a position is awaiting
-                    # close); keep the parent role live and do not re-enter
-                    await _update_parent_role(name, state, broadcast_fn)
-                    state.strategy_candidates[name] = []
-                    continue
-                if strat.parent_name:
-                    if not _child_is_eligible(strat, state):
-                        state.strategy_candidates[name] = []
-                        continue
-                ev = evaluate_conditions(strat, state, now=now_et())
-                state.strategy_candidates[name] = _sort_candidate_views([_candidate_view(c, strat, state) for c in ev.candidates])
-                if ev.status != "ready":
-                    continue
-                if getattr(state, "auto_trade_kill_switch", False):
-                    continue
-                # Always publish the live scan so the "Live candidates" pane
-                # reflects it — even for auto-execute strategies, which show an
-                # "(auto)" tag there instead of a Place button. Previously only
-                # non-auto strategies broadcast candidates, so an auto-execute
-                # strategy's scanner stayed empty even while the engine scanned.
-                await broadcast_fn({"type": "strategy_candidate",
-                                    "data": {"name": name, "candidates": _sort_candidate_views([_candidate_view(c, strat, state) for c in ev.candidates])}})
-                if strat.auto_execute and ev.candidates:
-                    best = ev.candidates[0]
-                    if not _has_margin(state, best, budget=strat.budget):
-                        logger.info(f"{strat.name}: insufficient margin/budget, skipping auto entry")
-                        continue
-                    qty = _position_size(state, strat.budget, best.margin)
-                    if qty <= 0:
-                        continue
-                    try:
-                        resp = await place_strategy_entry(ib, state, strat, best, qty=qty)
-                        if (resp.get("data") or {}).get("status", "") not in ("Error", ""):
-                            rt.entered = True
-                            rt.trade = {
-                                "candidate": best.to_dict(),
-                                "credit": float(best.credit_mid),
-                                "qty": qty,
-                                "stop_order_id": (resp.get("data") or {}).get("stopOrderId"),
-                                "open_ts": time.monotonic(),
-                                "close_ts": None,
-                                "close_reason": None,
-                                "high_water_mult": 0.0,
-                                "low_water_mult": 0.0,
-                            }
-                            await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "auto_entry"}})
-                    except Exception as e:
-                        logger.error(f"Auto entry failed for {name}: {e}")
+                await evaluate_strategy_tick(ib, state, name, strat, broadcast_fn, time.monotonic())
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -823,6 +985,20 @@ async def fire_children(parent: Strategy, state, broadcast_fn=None) -> None:
                                     "data": {"name": child.name, "event": "eligible"}})
 
 
+def _sync_entry_fill(state, trade: dict) -> None:
+    """Raise the trade's size when more of its entry order filled after it was promoted
+    (a lot can fill while the cancel of a partial entry's remainder is in flight)."""
+    handle = _entry_handle(state, trade.get("entry_order_id"))
+    if handle is None:
+        return
+    try:
+        filled = int(round(float(getattr(handle, "filled", 0) or 0)))
+    except (TypeError, ValueError):
+        return
+    if filled > int(trade.get("qty") or 0):
+        trade["qty"] = filled
+
+
 async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
     """Maintain a strategy's parent role while positioned; on close, classify the
     reason and fire children. Idempotent via done."""
@@ -835,6 +1011,7 @@ async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
     positions = find_strategy_positions(cand, state)
     if len(positions) >= 2:
         # still open: refresh actual credit + water marks + time latches
+        _sync_entry_fill(state, trade)
         _refresh_trade_credit(state, trade)
         net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
         credit = float(trade.get("credit") or 0.0)
@@ -1005,11 +1182,13 @@ async def take_profit_loop(ib, state, broadcast_fn):
                 tp = strat.exit_rules.take_profit
                 if tp is None:
                     continue
+                rt = get_runtime(state, name)
+                if rt.pending is not None:
+                    continue      # a working entry holds nothing yet: lots there aren't its own
                 cand = Candidate(**cand_dict)
                 positions = find_strategy_positions(cand, state)
                 if len(positions) < 2:
                     continue
-                rt = get_runtime(state, name)
                 trade = rt.trade or {}
                 if trade:
                     _refresh_trade_credit(state, trade)

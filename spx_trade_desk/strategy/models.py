@@ -175,6 +175,8 @@ class RuntimeState:
     trade: Optional[dict] = None   # the single trade record (see strategy_engine)
     time_met: bool = False         # T1: the time window was reached during the parent's current trade
     parent_cycle: int = 0          # the parent cycle time_met was latched against
+    pending: Optional[dict] = None # a working entry order not yet filled (engine.check_pending_entry)
+    retry_after_mono: float = 0.0  # no new entry before this monotonic time (after a rejected entry)
 
 
 @dataclass

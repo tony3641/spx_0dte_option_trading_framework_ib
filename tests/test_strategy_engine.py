@@ -1450,3 +1450,295 @@ def test_tp_usable_credit():
     assert _usable_credit(-0.08, cand) == 0.30
     assert _usable_credit(0.0, cand) == 0.30
     assert _usable_credit(None, cand) == 0.30
+
+
+# ---------------------------------------------------------------------------
+# Working entry orders: an unfilled entry waits ENTRY_FILL_TIMEOUT_S, is then
+# cancelled and the strategy rescans. A fake monotonic clock is passed in; place
+# and cancel are monkeypatched, so nothing reaches IB.
+# ---------------------------------------------------------------------------
+
+class _FakeHandle:
+    """Order handle stand-in: the two attributes the pending check reads."""
+    def __init__(self, status="Submitted", filled=0.0):
+        self.status = status
+        self.filled = filled
+
+
+def _wcand(short=5100.0, long=5090.0, mid=0.40):
+    return Candidate(direction="bull_put", short_strike=short, long_strike=long, width_points=10.0,
+                     margin=1000.0, credit_bid=mid - 0.05, credit_ask=mid + 0.05, credit_mid=mid,
+                     short_delta=-0.10, long_delta=-0.07, atm_iv=15.0)
+
+
+def _legs(cand, n):
+    """Positions for ``n`` spreads of a bull put (short leg negative, as IB reports)."""
+    return [{"contract": {"strike": cand.short_strike, "right": "P"}, "position": -n},
+            {"contract": {"strike": cand.long_strike, "right": "P"}, "position": n}]
+
+
+class _WorkingRig:
+    """One auto-execute strategy, a scripted best candidate, recorded placements/cancels."""
+    T0 = 1000.0
+
+    def __init__(self, monkeypatch, app_state, *, budget=None, conditions=None,
+                 place_status="Submitted", order_id=501, register_handle=True):
+        import spx_trade_desk.strategy.engine as eng
+        self.state = app_state
+        self.state.connected = True
+        self.state.account_summary = {"ExcessLiquidity": 100000.0}
+        self.state.positions = []
+        self.state.active_trades = {}
+        self.strat = Strategy(name="WaveTest", direction="bull_put", conditions=conditions or [],
+                              armed=True, auto_execute=True, budget=budget)
+        self.state.strategies = {"WaveTest": self.strat}
+        self.best = _wcand()
+        self.placed, self.cancelled, self.events = [], [], []
+        self.place_status = place_status
+        self.next_order_id = order_id
+        self.register_handle = register_handle
+        self.handles = {}
+
+        async def fake_place(ib, state, strategy, candidate, qty=1):
+            self.placed.append((candidate.short_strike, qty))
+            if self.place_status == "Error":
+                return {"type": "order_status", "data": {"status": "Error", "message": "rejected"}}
+            oid = self.next_order_id
+            self.next_order_id += 1
+            state.strategy_open_positions[strategy.name] = candidate.to_dict()
+            if self.register_handle:
+                h = _FakeHandle(self.place_status, float(qty) if self.place_status == "Filled" else 0.0)
+                self.handles[oid] = h
+                state.active_trades[oid] = h
+            return {"type": "order_status",
+                    "data": {"status": self.place_status, "orderId": oid, "stopOrderId": oid + 1}}
+
+        async def fake_cancel(ib, state, order_id, refresh_fn=None):
+            self.cancelled.append(order_id)         # IB has not confirmed yet
+            return {"type": "order_status", "data": {"status": "PendingCancel", "orderId": order_id}}
+
+        def fake_eval(strategy, state, now=None, candidates=None):
+            return eng.StrategyEval(status="ready", candidates=[self.best])
+
+        async def bcast(msg):
+            self.events.append(msg)
+
+        self.bcast = bcast
+        monkeypatch.setattr("spx_trade_desk.strategy.engine.place_strategy_entry", fake_place)
+        monkeypatch.setattr("spx_trade_desk.ib.orders.handle_cancel_order", fake_cancel)
+        monkeypatch.setattr("spx_trade_desk.strategy.engine.evaluate_conditions", fake_eval)
+        monkeypatch.setattr("spx_trade_desk.strategy.engine._strategy_should_run_today",
+                            lambda strat, s, today=None: True)
+
+    @property
+    def rt(self):
+        from spx_trade_desk.strategy.engine import get_runtime
+        return get_runtime(self.state, "WaveTest")
+
+    async def tick(self, at, now=None):
+        import datetime as dt
+        from spx_trade_desk.strategy.engine import evaluate_strategy_tick
+        now = now or dt.datetime(2030, 1, 2, 10, 30)
+        await evaluate_strategy_tick(None, self.state, "WaveTest", self.strat, self.bcast,
+                                     now_mono=self.T0 + at, now=now)
+
+
+@pytest.mark.asyncio
+async def test_unfilled_entry_is_not_a_manual_close(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    assert rig.placed == [(5100.0, 1)]
+    for at in (3, 6, 9):                  # no legs for three ticks
+        await rig.tick(at)
+    rt = rig.rt
+    assert rt.done is False
+    assert rt.trade is None               # no trade, so no close reason
+    assert rt.pending is not None and rt.pending["order_id"] == 501
+    assert rig.placed == [(5100.0, 1)]    # no second order while the first works
+    assert rig.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_unfilled_entry_cancelled_after_120s_and_rescans(monkeypatch, app_state):
+    from spx_trade_desk.strategy.engine import ENTRY_FILL_TIMEOUT_S
+    assert ENTRY_FILL_TIMEOUT_S == 120
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    await rig.tick(119)
+    assert rig.cancelled == [] and rig.rt.pending is not None
+    await rig.tick(121)
+    assert rig.cancelled == [501]
+    assert rig.rt.pending is not None and rig.rt.pending["cancel_sent"] is True
+    await rig.tick(124)                   # not confirmed yet: no second cancel, still pending
+    assert rig.cancelled == [501] and rig.rt.pending is not None
+    rig.handles[501].status = "Cancelled" # IB confirms
+    rig.best = _wcand(short=5095.0, long=5085.0, mid=0.45)
+    await rig.tick(127)
+    assert rig.rt.pending is None
+    assert rig.rt.entered is False and rig.rt.done is False
+    assert "WaveTest" not in rig.state.strategy_open_positions
+    assert rig.placed == [(5100.0, 1)]
+    await rig.tick(130)                   # rescans: the current best candidate, not the old one
+    assert rig.placed == [(5100.0, 1), (5095.0, 1)]
+    assert rig.rt.pending["order_id"] == 502
+
+
+@pytest.mark.asyncio
+async def test_fill_promotes_pending_to_trade(monkeypatch, app_state):
+    # No handle for the order: the fill is read from the leg positions.
+    rig = _WorkingRig(monkeypatch, app_state, budget=2000.0, register_handle=False)
+    await rig.tick(0)
+    assert rig.placed == [(5100.0, 2)] and rig.rt.trade is None
+    rig.state.positions = _legs(rig.best, 2)
+    await rig.tick(3)
+    rt = rig.rt
+    assert rt.pending is None and rt.entered is True
+    assert rt.trade["qty"] == 2
+    assert rt.trade["stop_order_id"] == 502
+    assert rt.trade["candidate"]["short_strike"] == 5100.0
+    assert rig.cancelled == []
+    await rig.tick(6)                     # held: not a close
+    assert rt.done is False and rt.trade["close_reason"] is None
+    assert any(m["data"].get("event") == "auto_entry" for m in rig.events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["positions", "handle"])
+async def test_partial_fill_cancels_rest(monkeypatch, app_state, source):
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0,
+                      register_handle=(source == "handle"))
+    await rig.tick(0)
+    assert rig.placed == [(5100.0, 3)]
+    rig.state.positions = _legs(rig.best, 2)
+    if source == "handle":
+        rig.handles[501].filled = 2.0
+    await rig.tick(3)
+    rt = rig.rt
+    assert rt.entered is True and rt.pending is None
+    assert rt.trade["qty"] == 2
+    assert rig.cancelled == [501]
+
+
+@pytest.mark.asyncio
+async def test_rejected_entry_backs_off(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state, place_status="Error")
+    await rig.tick(0)
+    assert len(rig.placed) == 1
+    assert rig.rt.retry_after_mono == rig.T0 + 120
+    rig.place_status = "Submitted"
+    for at in (3, 30, 60, 119):
+        await rig.tick(at)
+    assert len(rig.placed) == 1           # no new placement inside the back-off
+    await rig.tick(121)
+    assert len(rig.placed) == 2
+
+
+@pytest.mark.asyncio
+async def test_window_end_cancels_working_entry(monkeypatch, app_state):
+    import datetime as dt
+    window = [Condition(kind="entry_window", params={"start": "09:30", "end": "10:00"})]
+    rig = _WorkingRig(monkeypatch, app_state, conditions=window)
+    await rig.tick(0, now=dt.datetime(2030, 1, 2, 9, 59))
+    assert len(rig.placed) == 1
+    await rig.tick(30, now=dt.datetime(2030, 1, 2, 10, 0))     # the end minute is still open
+    assert rig.cancelled == []
+    await rig.tick(63, now=dt.datetime(2030, 1, 2, 10, 1))     # well inside 120 s, window over
+    assert rig.cancelled == [501]
+    rig.handles[501].status = "Cancelled"
+    await rig.tick(66, now=dt.datetime(2030, 1, 2, 10, 1))
+    assert rig.rt.pending is None and rig.rt.entered is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("register_handle", [True, False])
+async def test_manual_position_at_same_strikes_does_not_look_filled(monkeypatch, app_state,
+                                                                    register_handle):
+    # The owner already holds one spread by hand at the strikes the strategy picks.
+    rig = _WorkingRig(monkeypatch, app_state, budget=2000.0, register_handle=register_handle)
+    rig.state.positions = _legs(rig.best, 1)
+    await rig.tick(0)
+    assert rig.rt.pending["leg_baseline"] == {"5100.0P": -1.0, "5090.0P": 1.0}
+    for at in (3, 6, 9):
+        await rig.tick(at)
+    assert rig.rt.trade is None and rig.rt.entered is False and rig.rt.pending is not None
+    await rig.tick(121)
+    assert rig.cancelled == [501]
+    if register_handle:                    # with no handle the order is already gone: confirmed
+        assert rig.rt.pending is not None
+        rig.handles[501].status = "Cancelled"
+        await rig.tick(124)
+    # The manual lots are not the strategy's: the cancel clears the pending entry.
+    assert rig.rt.pending is None and rig.rt.trade is None and rig.rt.entered is False
+
+
+@pytest.mark.asyncio
+async def test_fill_on_top_of_manual_position_counts_only_the_increase(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state, budget=2000.0, register_handle=False)
+    rig.state.positions = _legs(rig.best, 1)
+    await rig.tick(0)
+    rig.state.positions = _legs(rig.best, 3)   # 1 manual + 2 filled
+    await rig.tick(3)
+    assert rig.rt.trade["qty"] == 2 and rig.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_filled_response_promotes_at_once(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state, budget=2000.0, place_status="Filled")
+    await rig.tick(0)
+    assert rig.rt.pending is None and rig.rt.entered is True
+    assert rig.rt.trade["qty"] == 2
+
+
+@pytest.mark.asyncio
+async def test_fill_after_cancel_sent_is_promoted(monkeypatch, app_state):
+    """The fill can win the race against the timeout cancel."""
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    await rig.tick(121)
+    assert rig.cancelled == [501]
+    rig.handles[501].status, rig.handles[501].filled = "Filled", 1.0
+    await rig.tick(124)
+    assert rig.rt.pending is None and rig.rt.entered is True and rig.rt.trade["qty"] == 1
+    assert rig.cancelled == [501]
+
+
+@pytest.mark.asyncio
+async def test_late_fill_after_partial_cancel_raises_trade_qty(monkeypatch, app_state):
+    """A lot that filled while the remainder's cancel was in flight still belongs to the trade."""
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0)
+    await rig.tick(0)
+    rig.handles[501].filled = 2.0
+    rig.state.positions = _legs(rig.best, 2)
+    await rig.tick(3)
+    assert rig.rt.trade["qty"] == 2
+    rig.handles[501].status, rig.handles[501].filled = "Filled", 3.0
+    rig.state.positions = _legs(rig.best, 3)
+    await rig.tick(6)
+    assert rig.rt.trade["qty"] == 3
+
+
+@pytest.mark.asyncio
+async def test_take_profit_skips_a_pending_entry(monkeypatch, app_state):
+    """A working entry is not a position: the TP loop must not close lots at its strikes."""
+    import asyncio
+    from spx_trade_desk.strategy.engine import take_profit_loop
+    from spx_trade_desk.strategy.models import TakeProfit
+    rig = _WorkingRig(monkeypatch, app_state)
+    rig.strat.exit_rules.take_profit = TakeProfit(mode="dollar", value=1.0)
+    await rig.tick(0)
+    rig.state.positions = [dict(p, unrealizedPNL=500.0) for p in _legs(rig.best, 1)]
+    rig.rt.pending["placed_mono"] = 1e18   # keep it working whatever the clock
+    calls = []
+
+    async def fake_flatten(*a, **k):
+        calls.append(1)
+        return True
+    monkeypatch.setattr("spx_trade_desk.strategy.engine.maybe_flatten_at_take_profit", fake_flatten)
+    task = asyncio.create_task(take_profit_loop(None, rig.state, rig.bcast))
+    await asyncio.sleep(3.5)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert calls == []
