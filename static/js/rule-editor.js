@@ -230,16 +230,21 @@ const RuleEditor = (function () {
         const base = own !== null ? own : asNumber(s.budget);
         const surplus = w.carry_surplus ? ' + surplus' : '';
         const label = base !== null ? fmtMoney(base) + (own === null ? ' (strategy budget)' : '') + surplus
-                                    : 'no budget cap' + surplus;
+                                    : 'no budget' + surplus;
         const sw = (s.conditions || []).find(c => c.kind === 'spread_width' && c.enabled !== false);
         const width = sw ? asNumber((sw.params || {}).max) : null;
         const maxLots = isWhole(w.max_lots) && w.max_lots >= 1 ? w.max_lots : null;
-        if (width !== null && width > 0 && base !== null) {
+        const where = width !== null && width > 0 ? `at ${width} wide` : 'at the chosen width';
+        if (base === null) {
+            // Spec 5.3: with no budget anywhere a wave opens max spreads, or 1 when that is blank.
+            const n = maxLots !== null ? maxLots : 1;
+            return `${label} → ${n} spread${n === 1 ? '' : 's'} ${where}`;
+        }
+        if (width !== null && width > 0) {
             let n = Math.floor(base / (width * 100));
             if (maxLots !== null) n = Math.min(n, maxLots);
             return `${label} → up to ${n} spread${n === 1 ? '' : 's'} at ${width} wide`;
         }
-        const where = width !== null && width > 0 ? `at ${width} wide` : 'at the chosen width';
         if (maxLots !== null) return `${label} → up to ${maxLots} spread${maxLots === 1 ? '' : 's'} ${where}`;
         return `${label} → as many spreads as fit ${where}`;
     }
@@ -402,6 +407,15 @@ const RuleEditor = (function () {
 
         function syncWaves() { if (S) S.waves = readWaves(); }
 
+        // Write the form-only values (waves, daily stop cap) back into S before a structural edit
+        // re-renders the form, so the re-render (and the save that follows) keeps them.
+        function syncForm() {
+            if (!S) return;
+            syncWaves();
+            const cap = q('stratStopCap');
+            if (cap) S.daily_stop_cap = numOrRaw(String(cap.value).trim());
+        }
+
         // Per-row hints and the overlap note; cheap, so it runs on every form change.
         function refreshWaveInfo() {
             if (!S || !q('waveTable')) return;
@@ -543,6 +557,7 @@ const RuleEditor = (function () {
             },
             addCondition() {
                 if (!S) return;
+                syncForm();
                 S.conditions.push({ kind: 'short_delta', enabled: true, params: { min: 0.05, max: 0.35 } });
                 rerender();
             },
@@ -597,6 +612,7 @@ const RuleEditor = (function () {
             },
             applyCondition(i) {
                 if (!S) return;
+                syncForm();
                 const c = S.conditions[i];
                 if (!c) return;
                 const kind = q('condKind').value;
@@ -661,11 +677,13 @@ const RuleEditor = (function () {
             },
             removeCondition(i) {
                 if (!S) return;
+                syncForm();
                 S.conditions.splice(i, 1);
                 rerender();
             },
             moveCondition(i, dir) {
                 if (!S) return;
+                syncForm();
                 const j = i + dir;
                 if (j < 0 || j >= S.conditions.length) return;
                 const tmp = S.conditions[i];
@@ -677,7 +695,7 @@ const RuleEditor = (function () {
             // ---- waves ----
             addWave() {
                 if (!S) return;
-                syncWaves();
+                syncForm();
                 const waves = S.waves;
                 let start = '09:30', end = '15:30';
                 if (!waves.length) {
@@ -700,7 +718,7 @@ const RuleEditor = (function () {
             },
             removeWave(i) {
                 if (!S) return;
-                syncWaves();
+                syncForm();
                 const w = S.waves[i];
                 if (!w) return;
                 if (S.waves.length === 1) {
@@ -713,7 +731,7 @@ const RuleEditor = (function () {
             },
             moveWave(i, dir) {
                 if (!S) return;
-                syncWaves();
+                syncForm();
                 const j = i + dir;
                 if (j < 0 || j >= S.waves.length) return;
                 const tmp = S.waves[i];
@@ -738,12 +756,14 @@ const RuleEditor = (function () {
             },
             addTrigger() {
                 if (!S) return;
+                syncForm();
                 S.subsequent_triggers = S.subsequent_triggers || [];
                 S.subsequent_triggers.push({ kind: 'time_of_day', enabled: true, params: { start: '09:30', end: '15:30' } });
                 rerender();
             },
             removeTrigger(i) {
                 if (!S) return;
+                syncForm();
                 S.subsequent_triggers.splice(i, 1);
                 rerender();
             },
@@ -778,6 +798,7 @@ const RuleEditor = (function () {
             },
             applyTrigger(i) {
                 if (!S) return;
+                syncForm();
                 const t = S.subsequent_triggers[i];
                 if (!t) return;
                 const kind = q('trgKind').value;

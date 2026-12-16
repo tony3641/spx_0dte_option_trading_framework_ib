@@ -310,3 +310,54 @@ def test_summary_lists_waves(rpage):
     html = page.evaluate("(s) => RuleEditor.summaryHtml(s, [])", s)
     assert "3 waves: 13:00-13:45 (1 re-entry), 13:30-14:30, 14:30-15:15" in html
     assert "Daily stop cap" in html
+
+
+def test_condition_edits_keep_wave_and_stop_cap_values(browser_env):
+    """Structural edits (conditions, triggers) re-render the form: typed wave times and the daily
+    stop cap must survive it and be what is saved to the draft."""
+    p, url = browser_env
+    browser, page = _open(p, url, tab="lab")
+    name = None
+    try:
+        page.click("#labNew")
+        page.wait_for_function("() => document.querySelectorAll('#labPicker option').length >= 1")
+        name = page.input_value("#labPicker")
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #stratName", state="visible")
+        r = "#labRulePanel "
+        page.click(r + "button:has-text('+ Add wave')")
+        page.fill(r + "#wv_start_0", "10:15")
+        page.fill(r + "#wv_end_0", "11:45")
+        page.fill(r + "#wv_max_0", "2")
+        page.fill(r + "#stratStopCap", "3")
+        page.click(r + "button:has-text('+ Add Condition')")
+        assert page.input_value(r + "#wv_start_0") == "10:15"
+        assert page.input_value(r + "#wv_end_0") == "11:45"
+        assert page.input_value(r + "#stratStopCap") == "3"
+        page.click(r + "#stratCondList button:has-text('edit')")
+        page.click(r + "#conditionEditor button:has-text('Apply')")
+        page.click(r + "#stratCondList button:has-text('x')")
+        assert page.input_value(r + "#wv_end_0") == "11:45"
+        page.wait_for_function(
+            "() => (StrategyLab.getDraft().strategy.waves || []).length === 1"
+            " && StrategyLab.getDraft().strategy.waves[0].end === '11:45'"
+            " && (StrategyLab.getDraft().strategy.conditions || []).length === 0", timeout=10000)
+        page.wait_for_timeout(800)
+        saved = _drafts(url)[name]["strategy"]
+        assert saved["waves"][0]["start"] == "10:15" and saved["waves"][0]["end"] == "11:45"
+        assert saved["waves"][0]["max_lots"] == 2
+        assert saved["daily_stop_cap"] == 3
+    finally:
+        if name:
+            _api_delete(url, name)
+        browser.close()
+
+
+def test_wave_hint_without_any_budget(rpage):
+    page = rpage
+    _mount(page, _strategy(conditions=[
+        {"kind": "spread_width", "enabled": True, "params": {"min": 5, "max": 20}}]))
+    page.click("#reTestHost button:has-text('Add wave')")
+    assert "no budget → 1 spread at 20 wide" in page.inner_text("#reTestHost #wv_hint_0")
+    page.fill("#reTestHost #wv_max_0", "3")
+    assert "no budget → 3 spreads at 20 wide" in page.inner_text("#reTestHost #wv_hint_0")
