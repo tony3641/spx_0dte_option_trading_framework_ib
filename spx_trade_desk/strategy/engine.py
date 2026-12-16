@@ -731,7 +731,8 @@ def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> Non
         "stop_order_id": pending.get("stop_order_id"),
         "entry_order_id": pending.get("order_id"),
         "leg_baseline": dict(pending.get("leg_baseline") or {}),
-        "stop_qty": int(filled),             # the size the engine keeps the stop at
+        "stop_qty": int(filled),             # the spreads the engine keeps the stop working for
+        "stop_basis_qty": int(filled),       # the trade qty stop_qty was last raised with
         "open_ts": now_mono,
         "close_ts": None,
         "close_reason": None,
@@ -1089,60 +1090,92 @@ def _sync_entry_fill(state, trade: dict) -> bool:
 
 async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=None,
                               done: bool = False) -> None:
-    """Each cadence, keep a strategy trade's stop sized to the spreads the strategy itself
-    still holds (``_strategy_held``), never to lots held by hand at the same strikes.
+    """Each cadence, keep a strategy trade's stop working for the spreads the strategy
+    itself still holds (``_strategy_held``), never for lots held by hand at the same strikes.
 
-    * Strategy flat on two cadences in a row (a manual close, a take profit, a stop fill):
-      a stop still working is cancelled and the stop is retired; it is never replaced.
-    * Open trade (not done): the target is the stop size, lowered to what the strategy holds
-      after a partial manual close and raised only by a late fill of the entry. A stop that
-      IB ended (Cancelled/ApiCancelled/Inactive) is replaced and one whose IB-reported size
-      differs is modified (``resize_entry_stop``); a filled stop, or one whose handle is
-      unknown, is left alone. At most ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade, then
-      an ERROR and a strategy_error. A modify IB hasn't confirmed is checked again next
-      cadence and counts toward that cap.
+    * Strategy flat on two distinct position refreshes made after IB's account download
+      completed (``state.positions_seq`` / ``positions_complete``): a stop still working is
+      cancelled (WARNING) and the stop is retired; it is never replaced. The same snapshot
+      read twice counts once, a snapshot from before the download ends never counts, and
+      the stop is never retired while its order handle is unknown.
+    * Open trade (not done): the target is ``stop_qty``, the spreads the stop should still
+      work for. It drops by what the stop itself fills, drops to what the strategy holds
+      after a partial manual close and rises only by a late fill of the entry. A stop that
+      IB ended (Cancelled/ApiCancelled/Inactive) is replaced; one whose IB-reported
+      ``remaining`` differs from the target is modified to filled + target
+      (``resize_entry_stop``); a filled stop, or one whose handle is unknown, is left alone.
+      At most ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade, then an ERROR and a
+      strategy_error. A modify IB hasn't confirmed is checked again next cadence and counts
+      toward that cap.
     """
     stop_id = trade.get("stop_order_id")
     if ib is None or stop_id is None or trade.get("stop_retired"):
         return
-    if not done and _sync_entry_fill(state, trade):
-        trade["stop_qty"] = int(trade["qty"])          # a late fill raises the stop with it
+    from spx_trade_desk.ib.orders import reported_order_filled, reported_order_remaining
+    if not done:
+        _sync_entry_fill(state, trade)
+    qty = int(trade.get("qty") or 0)
+    basis = int(trade.get("stop_basis_qty") or qty)
+    stop_qty = int(trade["stop_qty"]) if trade.get("stop_qty") is not None else qty
+    if qty > basis:
+        stop_qty += qty - basis                        # a late entry fill raises the stop with it
+    trade["stop_basis_qty"] = qty
     handle = _entry_handle(state, stop_id)
     status = _handle_status(handle)
+    if handle is not None:
+        # The stop's own fills close strategy spreads before positions show it (they refresh
+        # every few seconds): take them off the target at once, so a lagging position read
+        # never makes the target exceed what the stop still has to cover.
+        seen = trade.get("stop_fill_seen") or {}
+        prev = int(seen.get("filled") or 0) if seen.get("id") == stop_id else 0
+        stop_filled = reported_order_filled(handle)
+        if stop_filled > prev:
+            stop_qty -= stop_filled - prev
+        trade["stop_fill_seen"] = {"id": stop_id, "filled": max(prev, stop_filled)}
+    trade["stop_qty"] = max(0, stop_qty)
     held = _strategy_held(state, trade)
     if held <= 0:
-        trade["flat_checks"] = int(trade.get("flat_checks") or 0) + 1
-        if trade["flat_checks"] < 2:
-            return                                     # one empty read may be a refresh gap
-        if handle is not None and status not in _ENDED_STATUSES:
+        seq = getattr(state, "positions_seq", None)
+        if getattr(state, "positions_complete", False) and seq != trade.get("flat_seq"):
+            trade["flat_seq"] = seq                    # one count per distinct complete refresh
+            trade["flat_checks"] = int(trade.get("flat_checks") or 0) + 1
+        if int(trade.get("flat_checks") or 0) < 2:
+            return                                     # not yet two independent flat reads
+        if handle is None:
+            return                                     # wait for the stop's handle; never retire blind
+        if status not in _ENDED_STATUSES:
             try:
                 ib.cancel_order(stop_id)
-                logger.info(f"{name}: strategy flat, cancelling its stop {stop_id}")
+                logger.warning(f"{name}: strategy flat on two position refreshes, "
+                               f"cancelling its stop {stop_id}")
             except Exception as e:
                 logger.error(f"{name}: cancelling stop {stop_id} failed: {e}")
         trade["stop_retired"] = True
         return
     trade["flat_checks"] = 0
+    trade.pop("flat_seq", None)
     if done or handle is None or status == "Filled":
         return
-    target = min(int(trade.get("stop_qty") or trade.get("qty") or 1), held)
+    target = min(trade["stop_qty"], held)
+    if target <= 0:
+        return
     trade["stop_qty"] = target                         # never raised by a lower holding later
-    from spx_trade_desk.ib.orders import reported_order_size
-    if status not in ("Cancelled", "ApiCancelled", "Inactive") and reported_order_size(handle) == target:
+    remaining = reported_order_remaining(handle)
+    if status not in ("Cancelled", "ApiCancelled", "Inactive") and remaining == target:
         return
     attempts = int(trade.get("stop_repairs") or 0)
     if attempts >= STOP_REPAIR_MAX_ATTEMPTS:
         if not trade.get("stop_alerted"):
             trade["stop_alerted"] = True
             trade["stop_unprotected"] = True
-            logger.error(f"{name}: stop {stop_id} is {status or 'unconfirmed'} at size "
-                         f"{reported_order_size(handle)} (want {target}) after {attempts} repairs")
+            logger.error(f"{name}: stop {stop_id} is {status or 'unconfirmed'} with {remaining} "
+                         f"working (want {target}) after {attempts} repairs")
             if broadcast_fn is not None:
                 await _alert_if_unprotected(name, trade, broadcast_fn)
         return
     trade["stop_repairs"] = attempts + 1
     logger.warning(f"{name}: repairing stop {stop_id} ({status or 'no status'}, "
-                   f"size {reported_order_size(handle)}, want {target})")
+                   f"{remaining} working, want {target})")
     _protect_filled_lots(ib, state, trade, target)
 
 

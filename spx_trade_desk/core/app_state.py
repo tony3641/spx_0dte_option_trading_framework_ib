@@ -106,6 +106,8 @@ class AppState:
         # Account / portfolio / orders (Tab 3)
         self.account_summary: dict = {}
         self.positions: List[dict] = []
+        self.positions_seq: int = 0              # bumped by every refresh_account_state read of positions
+        self.positions_complete: bool = False    # that read came after IB's accountDownloadEnd
         self.open_orders: List[dict] = []
         self.executions: List[dict] = []
         self.position_rows: List[dict] = []      # positions grouped into spreads (ib/account.position_rows)

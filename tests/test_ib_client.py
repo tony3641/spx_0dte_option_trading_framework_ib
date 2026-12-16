@@ -419,6 +419,28 @@ async def test_req_account_updates_clears_on_subscribe(monkeypatch):
     assert len(client.account_values) == 1
 
 
+@pytest.mark.asyncio
+async def test_account_download_flag_and_position_refresh_stamp(monkeypatch, app_state):
+    """A (re)subscribe clears the download flag until accountDownloadEnd; each position
+    refresh is stamped, and marked complete only when read after the download ended."""
+    from spx_trade_desk.ib.account import refresh_account_state
+    client = IBClient()
+    client._loop = asyncio.get_running_loop()
+    monkeypatch.setattr(EClient, "reqAccountUpdates", lambda self, *a, **k: None)
+    client.req_account_updates(True)
+    assert client.account_download_complete is False
+    seq = app_state.positions_seq
+    refresh_account_state(client, app_state)
+    assert app_state.positions_seq == seq + 1 and app_state.positions_complete is False
+    client.accountDownloadEnd("U***12345")
+    assert client.account_download_complete is True
+    refresh_account_state(client, app_state)
+    assert app_state.positions_seq == seq + 2 and app_state.positions_complete is True
+    client.req_account_updates(True)                   # a reconnect's re-subscribe
+    refresh_account_state(client, app_state)
+    assert app_state.positions_complete is False
+
+
 # ---------------------------------------------------------------------------
 # place_order modify (same orderId) — CRITICAL fix
 # ---------------------------------------------------------------------------

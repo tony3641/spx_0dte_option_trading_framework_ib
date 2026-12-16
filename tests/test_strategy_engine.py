@@ -1580,9 +1580,14 @@ class _WorkingRig:
         from spx_trade_desk.strategy.engine import get_runtime
         return get_runtime(self.state, "WaveTest")
 
-    async def tick(self, at, now=None):
+    async def tick(self, at, now=None, refresh=True):
+        """One evaluation cadence. ``refresh`` models a complete position refresh (after IB's
+        account download) since the last tick; False re-reads the same snapshot."""
         import datetime as dt
         from spx_trade_desk.strategy.engine import evaluate_strategy_tick
+        if refresh:
+            self.state.positions_seq += 1
+            self.state.positions_complete = True
         now = now or dt.datetime(2030, 1, 2, 10, 30)
         await evaluate_strategy_tick(self.ib, self.state, "WaveTest", self.strat, self.bcast,
                                      now_mono=self.T0 + at, now=now)
@@ -2022,6 +2027,114 @@ async def test_preexisting_manual_lots_do_not_count_toward_strategy_held(monkeyp
     await rig.tick(12)
     calls = [c for c in rig.ib.call_log[n:] if c["method"] in ("place_order", "cancel_order")]
     assert [(c["method"], c["orderId"]) for c in calls] == [("cancel_order", sid)]
+    assert rig.rt.trade["stop_retired"] is True
+
+
+def _stop_calls(rig, since=0):
+    return [(c["method"], c["orderId"], c.get("totalQuantity"))
+            for c in rig.ib.call_log[since:] if c["method"] in ("place_order", "cancel_order")]
+
+
+@pytest.mark.asyncio
+async def test_partly_filled_stop_still_covering_the_held_spread_is_left_alone(monkeypatch, app_state):
+    """2 held, the stop fills 1 (1 remaining): its remaining covers the last spread, so no
+    modify, before or after positions catch up (setting it to 1 would end the stop)."""
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    assert rig.stop.remaining == 2.0
+    rig.ib._apply_status(rig.stop, "Submitted", filled=1, remaining=1)
+    n = len(rig.ib.call_log)
+    await rig.tick(127)                                 # positions still show 2
+    rig.state.positions = _legs(rig.best, 1)
+    await rig.tick(130)
+    await rig.tick(133)
+    assert _stop_calls(rig, n) == []
+    assert rig.rt.trade["stop_qty"] == 1 and not rig.rt.trade.get("stop_retired")
+
+
+@pytest.mark.asyncio
+async def test_partly_filled_stop_is_cancelled_when_the_strategy_goes_flat(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.ib._apply_status(rig.stop, "Submitted", filled=1, remaining=1)
+    rig.state.positions = []                            # the last spread closed by hand
+    n = len(rig.ib.call_log)
+    await rig.tick(127)
+    await rig.tick(130)
+    assert _stop_calls(rig, n) == [("cancel_order", sid, None)]
+    assert rig.rt.trade["stop_retired"] is True
+
+
+@pytest.mark.asyncio
+async def test_partly_filled_stop_is_resized_to_filled_plus_held(monkeypatch, app_state):
+    """3 held, the stop fills 1 (2 remaining), then the owner closes 1 by hand: 1 held, so the
+    stop's total becomes filled + 1 = 2, leaving 1 working."""
+    rig = await _full_bracket(monkeypatch, app_state)
+    sid = rig.stop.order_id
+    rig.ib._apply_status(rig.stop, "Submitted", filled=1, remaining=2)
+    rig.state.positions = _legs(rig.best, 2)
+    n = len(rig.ib.call_log)
+    await rig.tick(6)
+    assert _stop_calls(rig, n) == []                    # 2 remaining for 2 held
+    rig.state.positions = _legs(rig.best, 1)
+    await rig.tick(9)
+    assert _stop_calls(rig, n) == [("place_order", sid, 2.0)]
+    assert rig.stop.remaining == 1.0
+    await rig.tick(12)
+    assert _stop_calls(rig, n) == [("place_order", sid, 2.0)]
+
+
+@pytest.mark.asyncio
+async def test_empty_positions_after_a_reconnect_do_not_cancel_the_stop(monkeypatch, app_state):
+    """A re-subscribe clears the portfolio; until IB's accountDownloadEnd the empty position
+    list is not a flat read, however many refreshes and ticks pass."""
+    from spx_trade_desk.ib.account import refresh_account_state
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.ib.req_account_updates(True, "")               # the reconnect's re-subscribe
+    rig.ib.portfolio = []
+    n = len(rig.ib.call_log)
+    for at in (127, 130, 133, 136):
+        refresh_account_state(rig.ib, rig.state)
+        assert rig.state.positions == [] and rig.state.positions_complete is False
+        await rig.tick(at, refresh=False)
+    assert _stop_calls(rig, n) == []
+    assert not rig.rt.trade.get("stop_retired")
+    rig.ib.accountDownloadEnd("U***12345")             # the snapshot really is empty
+    for at in (139, 142):
+        refresh_account_state(rig.ib, rig.state)
+        await rig.tick(at, refresh=False)
+    assert _stop_calls(rig, n) == [("cancel_order", sid, None)]
+
+
+@pytest.mark.asyncio
+async def test_the_same_flat_snapshot_read_twice_counts_once(monkeypatch, app_state, caplog):
+    import logging
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.state.positions = []
+    n = len(rig.ib.call_log)
+    await rig.tick(127)                                 # one refresh ...
+    await rig.tick(130, refresh=False)                  # ... read again on later cadences
+    await rig.tick(133, refresh=False)
+    assert _stop_calls(rig, n) == []
+    with caplog.at_level(logging.WARNING, logger="spx_trade_desk.strategy.engine"):
+        await rig.tick(136)                             # a second, distinct flat refresh
+    assert _stop_calls(rig, n) == [("cancel_order", sid, None)]
+    assert any(r.levelno == logging.WARNING and "cancelling its stop" in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_flat_stop_is_not_retired_while_its_handle_is_unknown(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    stop = rig.state.active_trades.pop(sid)
+    rig.ib.orders.pop(sid)                              # open orders not back yet
+    rig.state.positions = []
+    n = len(rig.ib.call_log)
+    for at in (127, 130, 133):
+        await rig.tick(at)
+    assert _stop_calls(rig, n) == [] and not rig.rt.trade.get("stop_retired")
+    rig.state.active_trades[sid] = stop                 # the handle arrives
+    rig.ib.orders[sid] = stop
+    await rig.tick(136)
+    assert _stop_calls(rig, n) == [("cancel_order", sid, None)]
     assert rig.rt.trade["stop_retired"] is True
 
 
