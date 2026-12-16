@@ -1865,6 +1865,104 @@ async def test_partial_fill_without_a_stop_to_copy_alerts(monkeypatch, app_state
     assert any(m["type"] == "strategy_error" for m in rig.events)
 
 
+def _place_calls(rig, since=0):
+    return [c for c in rig.ib.call_log[since:] if c["method"] == "place_order"]
+
+
+@pytest.mark.asyncio
+async def test_stop_cancelled_after_promotion_is_replaced_next_tick(monkeypatch, app_state):
+    """IB's cascaded cancel of the child stop lands after the resize: the next tick
+    replaces it, cancelling the old id first so a revived stop can't sit beside the new."""
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    assert rig.stop.order.totalQuantity == 2 and rig.rt.trade["stop_order_id"] == sid
+    rig.stop.status = "Cancelled"
+    n = len(rig.ib.call_log)
+    await rig.tick(127)
+    calls = [c for c in rig.ib.call_log[n:] if c["method"] in ("cancel_order", "place_order")]
+    assert [c["method"] for c in calls] == ["cancel_order", "place_order"]
+    assert calls[0]["orderId"] == sid
+    new = rig.ib.get_placed_orders()[-1]
+    assert calls[1]["orderId"] == new.order_id != sid
+    assert new.order.totalQuantity == 2 and getattr(new.order, "parentId", 0) == 0
+    assert rig.rt.trade["stop_order_id"] == new.order_id
+    n = len(rig.ib.call_log)
+    await rig.tick(130)                      # the replacement is healthy: nothing more
+    assert _place_calls(rig, n) == []
+
+
+@pytest.mark.asyncio
+async def test_inactive_stop_is_cancelled_before_it_is_replaced(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status="Inactive")
+    methods = [(c["method"], c["orderId"]) for c in rig.ib.call_log
+               if c["method"] in ("cancel_order", "place_order") and c["orderId"] != pid]
+    new_id = rig.rt.trade["stop_order_id"]
+    assert new_id != sid
+    assert methods.index(("cancel_order", sid)) < methods.index(("place_order", new_id))
+
+
+@pytest.mark.asyncio
+async def test_stop_alive_with_wrong_qty_is_modified(monkeypatch, app_state):
+    """IB rejected the size modify: the stop is still working at 3 for a 2-spread trade."""
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.stop.order.totalQuantity = 3
+    n = len(rig.ib.call_log)
+    await rig.tick(127)
+    mods = _place_calls(rig, n)
+    assert [(c["orderId"], c["totalQuantity"]) for c in mods] == [(sid, 2.0)]
+    assert rig.stop.order.totalQuantity == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["Filled", "Submitted", "PreSubmitted"])
+async def test_healthy_or_filled_stop_needs_no_action(monkeypatch, app_state, status):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.stop.status = status
+    n = len(rig.ib.call_log)
+    await rig.tick(127)
+    await rig.tick(130)
+    assert [c for c in rig.ib.call_log[n:] if c["method"] in ("place_order", "cancel_order")] == []
+
+
+@pytest.mark.asyncio
+async def test_stop_repairs_are_capped_then_alerted(monkeypatch, app_state):
+    from spx_trade_desk.strategy.engine import STOP_REPAIR_MAX_ATTEMPTS
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.events.clear()
+    placed_before = len(rig.ib.get_placed_orders())
+    at = 127
+    for _ in range(STOP_REPAIR_MAX_ATTEMPTS + 3):
+        rig.state.active_trades[rig.rt.trade["stop_order_id"]].status = "Inactive"   # IB rejects it
+        await rig.tick(at)
+        at += 3
+    assert len(rig.ib.get_placed_orders()) - placed_before == STOP_REPAIR_MAX_ATTEMPTS
+    errors = [m for m in rig.events if m["type"] == "strategy_error"]
+    assert len(errors) == 1 and rig.rt.trade["stop_unprotected"] is True
+
+
+@pytest.mark.asyncio
+async def test_stop_is_not_repaired_once_the_spreads_are_gone(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    rig.stop.status = "Cancelled"
+    rig.state.positions = []
+    n = len(rig.ib.call_log)
+    await rig.tick(127)
+    assert _place_calls(rig, n) == []
+
+
+@pytest.mark.asyncio
+async def test_open_orders_sync_is_throttled(monkeypatch, app_state):
+    from spx_trade_desk.strategy.engine import OPEN_ORDERS_SYNC_INTERVAL_S
+    assert OPEN_ORDERS_SYNC_INTERVAL_S == 30
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    rig.state.active_trades = {}
+    for at in range(121, 151, 3):            # 121 .. 148
+        await rig.tick(at)
+    assert rig.ib.count_calls("req_open_orders") == 1
+    await rig.tick(151)
+    assert rig.ib.count_calls("req_open_orders") == 2
+
+
 @pytest.mark.asyncio
 async def test_take_profit_skips_a_pending_entry(monkeypatch, app_state):
     """A working entry is not a position: the TP loop must not close lots at its strikes."""

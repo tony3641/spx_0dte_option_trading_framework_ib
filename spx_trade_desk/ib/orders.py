@@ -827,7 +827,7 @@ def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
     A stop that is still working (the bracket child or an earlier replacement) is modified
     in place to ``qty``. A stop that is gone (cancelled with its parent, inactive) is
     replaced by a standalone STP LMT on the same close combo at the same trigger and limit,
-    with no parent. Returns the working stop's order id, or None when there is no stop to
+    with no parent, after a cancel is sent for the old one. Returns the working stop's order id, or None when there is no stop to
     copy or it already filled."""
     handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
     if handle is None:
@@ -846,6 +846,10 @@ def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
             ib.place_order(handle.contract, order, order_id=stop_order_id)
             logger.info(f"Entry stop {stop_order_id} resized to {qty}")
         return stop_order_id
+    try:
+        ib.cancel_order(stop_order_id)    # an Inactive stop can revive: never leave two stops
+    except Exception as e:
+        logger.debug(f"cancel of ended stop {stop_order_id} failed: {e}")
     old = handle.order
     new = Order()
     new.orderType = old.orderType

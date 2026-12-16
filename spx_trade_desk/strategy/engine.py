@@ -634,6 +634,10 @@ def _strategy_should_run_today(strat: Strategy, state, today=None) -> bool:
 # An entry is a limit order at the mid credit and may rest unfilled. After this long without
 # a fill it is cancelled and the strategy rescans; a rejected entry waits as long to retry.
 ENTRY_FILL_TIMEOUT_S = 120
+# While an entry's handle is missing, ask IB for its open orders at most this often.
+OPEN_ORDERS_SYNC_INTERVAL_S = 30
+# A trade's stop is repaired (resized or replaced) at most this many times, then alerted.
+STOP_REPAIR_MAX_ATTEMPTS = 3
 # Statuses after which an entry order can no longer fill.
 _ENDED_STATUSES = ("Filled", "Cancelled", "ApiCancelled", "Inactive")
 
@@ -808,7 +812,10 @@ async def check_pending_entry(ib, state, holder, now_mono, window_open: bool) ->
     if not due:
         return "working"
     if handle is None:
-        _request_open_orders(ib)
+        last = pending.get("sync_requested_mono")
+        if last is None or now_mono - float(last) >= OPEN_ORDERS_SYNC_INTERVAL_S:
+            pending["sync_requested_mono"] = now_mono
+            _request_open_orders(ib)
         return "working"
     if not pending["cancel_sent"]:
         pending["cancel_sent"] = True
@@ -860,6 +867,8 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
             state.strategy_open_positions.pop(name, None)
             await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "entry_cancelled"}})
         return
+    if rt.trade is not None and rt.entered and not rt.done:
+        await _maintain_trade_stop(ib, state, name, rt.trade, broadcast_fn)   # armed or not
     if not strat.armed:
         return
     if not _strategy_should_run_today(strat, state):
@@ -868,7 +877,7 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
     if rt.entered or rt.done or name in state.strategy_open_positions:
         # this cycle's one trade is used (or a position is awaiting
         # close); keep the parent role live and do not re-enter
-        await _update_parent_role(name, state, broadcast_fn, ib=ib)
+        await _update_parent_role(name, state, broadcast_fn)
         state.strategy_candidates[name] = []
         return
     if strat.parent_name:
@@ -1063,7 +1072,51 @@ def _sync_entry_fill(state, trade: dict) -> bool:
     return False
 
 
-async def _update_parent_role(name: str, state, broadcast_fn=None, ib=None) -> None:
+def _stop_needs_repair(handle, qty: int) -> bool:
+    """A stop needs repair when IB ended it (Cancelled/ApiCancelled/Inactive) or when it is
+    working at a size other than the trade's. A filled stop never does."""
+    status = _handle_status(handle)
+    if status in ("Cancelled", "ApiCancelled", "Inactive"):
+        return True
+    if status == "Filled":
+        return False
+    try:
+        return int(round(float(handle.order.totalQuantity or 0))) != int(qty)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=None) -> None:
+    """Each tick while a strategy trade still holds its spreads, keep a working stop sized
+    to it: an ended stop is replaced and a wrong-size one is modified (``resize_entry_stop``).
+    A stop whose handle is unknown (e.g. right after a reconnect) is left alone. At most
+    ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade; then an ERROR and a strategy_error."""
+    if ib is None or trade.get("stop_order_id") is None:
+        return
+    if len(find_strategy_positions(Candidate(**trade["candidate"]), state)) < 2:
+        return
+    _sync_entry_fill(state, trade)
+    handle = _entry_handle(state, trade["stop_order_id"])
+    if handle is None or not _stop_needs_repair(handle, int(trade.get("qty") or 1)):
+        return
+    attempts = int(trade.get("stop_repairs") or 0)
+    if attempts >= STOP_REPAIR_MAX_ATTEMPTS:
+        if not trade.get("stop_alerted"):
+            trade["stop_alerted"] = True
+            trade["stop_unprotected"] = True
+            logger.error(f"{name}: stop {trade['stop_order_id']} is "
+                         f"{_handle_status(handle) or 'wrong-sized'} after {attempts} repairs; "
+                         f"the strategy's spreads may have no working stop")
+            if broadcast_fn is not None:
+                await _alert_if_unprotected(name, trade, broadcast_fn)
+        return
+    trade["stop_repairs"] = attempts + 1
+    logger.warning(f"{name}: repairing stop {trade['stop_order_id']} "
+                   f"({_handle_status(handle) or 'no status'}, qty {trade.get('qty')})")
+    _protect_filled_lots(ib, state, trade, int(trade.get("qty") or 1))
+
+
+async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
     """Maintain a strategy's parent role while positioned; on close, classify the
     reason and fire children. Idempotent via done."""
     strat = state.strategies.get(name)
@@ -1075,10 +1128,7 @@ async def _update_parent_role(name: str, state, broadcast_fn=None, ib=None) -> N
     positions = find_strategy_positions(cand, state)
     if len(positions) >= 2:
         # still open: refresh actual credit + water marks + time latches
-        if _sync_entry_fill(state, trade) and ib is not None:
-            _protect_filled_lots(ib, state, trade, int(trade["qty"]))   # the stop follows the size
-            if broadcast_fn is not None:
-                await _alert_if_unprotected(name, trade, broadcast_fn)
+        _sync_entry_fill(state, trade)
         _refresh_trade_credit(state, trade)
         net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
         credit = float(trade.get("credit") or 0.0)
