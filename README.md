@@ -207,7 +207,7 @@ hold-out guard.
 
 ### Waves and distance rules
 
-How the simulator treats the piece-2 rules (the live engine does not use waves yet):
+How the simulator and the live engine treat the piece-2 rules:
 
 - **Waves** (`sim/waves.py`): a strategy with waves runs each wave as a slot with its own
   window, size and re-entries, in one bar loop per path; a strategy without waves runs exactly
@@ -223,6 +223,22 @@ How the simulator treats the piece-2 rules (the live engine does not use waves y
   long, qty, fill_credit, net`). The Monte Carlo result has the table per sweep cell and, at
   its root, the first cell's (`risk.wave_table`); counts and net are totals over the paths.
   Without waves every `waves` is null and nothing else changes.
+- **Waves live** (`strategy/engine.py` `run_strategy_tick`): each wave is a slot
+  (`RuntimeState.slots`, a `SlotState` per wave) with its own window, working entry, trade,
+  stop and take profit, tracked in `strategy_open_positions` under `"<name>#w<wave>"`. Every
+  3 s the global conditions and candidates are evaluated once; the slots are then visited in
+  wave order (lower waves choose first). A slot enters when it is released (a waiting wave at
+  the earlier of the previous wave's first fill and the end of its window), inside its window,
+  idle, out of its retry back-off and under the daily stop cap. It takes the best candidate
+  with no strike held by another slot (working entry or open spread) or by any open account
+  position (spreads placed by hand), sized from its own budget plus a carried surplus and
+  capped by ExcessLiquidity. Unfilled entries are cancelled after 120 s and rescanned, as for
+  every strategy. A close is read once the slot's spreads are gone on two complete position
+  refreshes: a stop counts toward the daily cap and frees the slot for a re-entry while
+  re-entries are left inside the window; a take profit, expiry or manual close ends the slot
+  for the day. The day roll clears every slot without an open spread and zeroes the stop
+  count; a wave removed by an edit keeps its open spread tracked until it closes. Strategies
+  without waves keep the strategy-level path unchanged.
 
 ### Data & costs drawer
 

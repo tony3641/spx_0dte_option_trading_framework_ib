@@ -11,7 +11,9 @@ from spx_trade_desk.strategy.conditions import (
     spread_width, spread_margin, combo_credit, nearest_row,
     wilder_rsi, percent_change, atm_iv,
 )
-from spx_trade_desk.strategy.models import Strategy, Condition, TriggerSpec, RuntimeState, ExitRules, StopLoss
+from spx_trade_desk.strategy.models import (Strategy, Condition, TriggerSpec, RuntimeState, ExitRules,
+                                            StopLoss, SlotState)
+from spx_trade_desk.strategy.sizing import available_budget, surplus, wave_qty
 from spx_trade_desk.strategy.distance import distance_sd, passes_distance, live_vix1d
 from spx_trade_desk.sim.clock import minutes_to_close
 from spx_trade_desk.market.hours import (
@@ -377,6 +379,7 @@ def reset_strategy_runtime(state, name: str) -> None:
     rt.time_met = False
     rt.parent_cycle = 0
     state.strategy_open_positions.pop(name, None)   # stale map entry (non-TP close) must not re-block
+    _drop_idle_slots(state, name, rt)               # waves start over; open slots are kept
     parent = state.strategies.get(name)
     if parent is not None:
         for child in state.strategies.values():
@@ -582,7 +585,9 @@ def _build_entry_payload(strategy: Strategy, candidate: Candidate, state, qty=1)
     }
 
 
-async def place_strategy_entry(ib, state, strategy, candidate, qty=1) -> dict:
+async def place_strategy_entry(ib, state, strategy, candidate, qty=1, key=None) -> dict:
+    """Place one strategy entry. ``key`` is the ``strategy_open_positions`` key (a wave's
+    ``slot_key``); the strategy name when None."""
     from spx_trade_desk.ib.orders import handle_place_order
     from spx_trade_desk.ib.account import refresh_account_state
     # PM-settle guard: never place a trade on an AM-settled (open) contract.
@@ -600,7 +605,7 @@ async def place_strategy_entry(ib, state, strategy, candidate, qty=1) -> dict:
     resp = await handle_place_order(ib, state, payload, ws=None, refresh_fn=refresh_account_state)
     status = (resp.get("data") or {}).get("status", "")
     if status not in ("Error", ""):
-        state.strategy_open_positions[strategy.name] = candidate.to_dict()
+        state.strategy_open_positions[key or strategy.name] = candidate.to_dict()
     state.strategy_log.append({
         "ts": time.monotonic(), "slug": "entry",
         "strategy": strategy.name, "candidate": candidate.to_dict(), "resp": resp,
@@ -739,7 +744,8 @@ def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> Non
         "high_water_mult": 0.0,
         "low_water_mult": 0.0,
     }
-    holder.entered = True
+    if hasattr(holder, "entered"):           # RuntimeState; a wave's SlotState counts entries itself
+        holder.entered = True
     holder.pending = None
 
 
@@ -887,17 +893,17 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
         await _maintain_trade_stop(ib, state, name, rt.trade, broadcast_fn, done=rt.done)   # armed or not
     if not strat.armed:
         return
-    if not _strategy_should_run_today(strat, state):
+    if not _strategy_should_run_today(strat, state, today=now.date()):
         state.strategy_candidates[name] = []
         return
     if rt.entered or rt.done or name in state.strategy_open_positions:
         # this cycle's one trade is used (or a position is awaiting
         # close); keep the parent role live and do not re-enter
-        await _update_parent_role(name, state, broadcast_fn)
+        await _update_parent_role(name, state, broadcast_fn, now=now)
         state.strategy_candidates[name] = []
         return
     if strat.parent_name:
-        if not _child_is_eligible(strat, state):
+        if not _child_is_eligible(strat, state, now):
             state.strategy_candidates[name] = []
             return
     ev = evaluate_conditions(strat, state, now=now)
@@ -940,21 +946,347 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
         logger.error(f"Auto entry failed for {name}: {e}")
 
 
+# ---------------------------------------------------------------------------
+# Waves (spec 5.3, 5.6): each wave of a strategy is a slot with its own window, sizing,
+# re-entries and trade. A slot's trade gets the legacy trade's treatment (working entry,
+# fill, stop watch, take profit), keyed by ``slot_key`` instead of the strategy name.
+# ---------------------------------------------------------------------------
+
+# Half days close at 13:00: a wave window past it is cut there.
+HALF_DAY_CLOSE_HHMM = "13:00"
+
+
+def slot_key(name: str, wave: int) -> str:
+    """The ``strategy_open_positions`` key of a wave's slot ("name#w{wave}")."""
+    return f"{name}#w{int(wave)}"
+
+
+def _parse_slot_key(key: str) -> Optional[tuple]:
+    """(strategy name, wave) for a slot key, else None."""
+    name, sep, wave = str(key).rpartition("#w")
+    if not sep or not name or not wave.isdigit():
+        return None
+    return name, int(wave)
+
+
+def _wave_end(spec, now) -> str:
+    """The wave's last entry minute, cut at the close on a half day."""
+    end = spec.end
+    if is_short_trading_day(ref=now.date()) and end > HALF_DAY_CLOSE_HHMM:
+        end = HALF_DAY_CLOSE_HHMM
+    return end
+
+
+def _slot_spec(strat: Strategy, wave: int):
+    """The wave's spec, or None once the wave no longer exists (edited away)."""
+    return strat.waves[wave - 1] if 1 <= wave <= len(strat.waves) else None
+
+
+def _slot_window_open(strat: Strategy, slot: SlotState, now) -> bool:
+    """True until the slot's window has ended (its end minute is open); a slot without a
+    wave is over."""
+    spec = _slot_spec(strat, slot.wave)
+    return spec is not None and now.strftime("%H:%M") <= _wave_end(spec, now)
+
+
+def _slot_trade_open(state, trade: Optional[dict]) -> bool:
+    """The slot's spread is still open: not classified as closed, or its lots are still
+    held (a take profit's close order not filled yet)."""
+    if trade is None:
+        return False
+    return trade.get("close_reason") is None or _strategy_held(state, trade) > 0
+
+
+def _slot_busy(state, slot: SlotState) -> bool:
+    return slot.pending is not None or _slot_trade_open(state, slot.trade)
+
+
+def _drop_idle_slots(state, name: str, rt: RuntimeState) -> None:
+    """Drop the strategy's slots that hold neither a working entry nor an open spread."""
+    for w in [w for w, s in rt.slots.items() if not _slot_busy(state, s)]:
+        del rt.slots[w]
+        state.strategy_open_positions.pop(slot_key(name, w), None)
+
+
+def _slot_strikes(slot: SlotState) -> set:
+    """(strike, right) of the slot's working entry, else of its trade."""
+    rec = slot.pending or slot.trade
+    if rec is None:
+        return set()
+    cand = rec["candidate"]
+    right = short_right_for(cand.get("direction", "bull_put"))
+    return {(float(cand["short_strike"]), right), (float(cand["long_strike"]), right)}
+
+
+def _excess_liquidity(state) -> Optional[float]:
+    v = (getattr(state, "account_summary", {}) or {}).get("ExcessLiquidity")
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _wave_budget(strat: Strategy, rt: RuntimeState, index: int) -> Optional[float]:
+    """Wave ``index``'s (0-based) available budget: its budget (or the strategy's) plus, with
+    ``carry_surplus``, wave N-1's surplus, fixed at N-1's first fill (its whole budget while it
+    never filled). Chains carry through, as ``sim.waves`` does."""
+    spec = strat.waves[index]
+    carry = 0.0
+    if index > 0 and spec.carry_surplus:
+        prev_budget = _wave_budget(strat, rt, index - 1)
+        prev = rt.slots.get(index)                       # wave N-1's slot (1-based key)
+        fq = prev.first_fill_qty if prev is not None else None
+        carry = surplus(prev_budget, fq, prev.first_fill_margin if fq is not None else None)
+    return available_budget(spec.budget, strat.budget, carry)
+
+
+def _on_slot_fill(slot: SlotState) -> None:
+    """Count a promoted entry: an entry (a re-entry after the first), the first fill's size
+    and margin (which fix the surplus handed on), and the wave on the trade record."""
+    slot.trade["wave"] = slot.wave
+    slot.entries += 1
+    if slot.entries > 1:
+        slot.reentries_used += 1
+    if slot.first_fill_qty is None:
+        slot.first_fill_qty = int(slot.trade["qty"])
+        slot.first_fill_margin = float(slot.trade["candidate"].get("width_points") or 0.0) * 100.0
+
+
+async def _announce_slot(broadcast_fn, name: str, wave: int, event: str) -> None:
+    await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "wave": wave,
+                                                          "event": event}})
+
+
+def _retire_working_stop(ib, state, key: str, trade: dict) -> None:
+    """Cancel a closed trade's stop if IB still shows it working, before the trade is let go
+    (the stop watcher only follows trades a slot still holds)."""
+    stop_id = trade.get("stop_order_id")
+    if ib is None or stop_id is None or trade.get("stop_retired"):
+        return
+    handle = _entry_handle(state, stop_id)
+    if handle is not None and _handle_status(handle) not in _ENDED_STATUSES:
+        try:
+            ib.cancel_order(stop_id)
+            logger.warning(f"{key}: spread closed, cancelling its stop {stop_id}")
+        except Exception as e:
+            logger.error(f"{key}: cancelling stop {stop_id} failed: {e}")
+    trade["stop_retired"] = True
+
+
+def _slot_flat_confirmed(state, trade: dict) -> bool:
+    """The strategy's lots of the trade are gone on two distinct complete position refreshes
+    (the stop watcher's rule): a lagging or partial read never closes a slot."""
+    if _strategy_held(state, trade) > 0:
+        trade["close_flat_checks"] = 0
+        trade.pop("close_flat_seq", None)
+        return False
+    seq = getattr(state, "positions_seq", None)
+    if getattr(state, "positions_complete", False) and seq != trade.get("close_flat_seq"):
+        trade["close_flat_seq"] = seq
+        trade["close_flat_checks"] = int(trade.get("close_flat_checks") or 0) + 1
+    return int(trade.get("close_flat_checks") or 0) >= 2
+
+
+async def _track_slot_close(ib, state, name: str, strat: Strategy, rt: RuntimeState,
+                            slot: SlotState, broadcast_fn, now) -> None:
+    """Close tracking of the slot's spread (``classify_parent_close``). A ``stop_loss`` counts
+    toward the daily cap and may free the slot for a re-entry (re-entries left, inside the
+    window, cap not reached): the stopped legs are gone by then. Any other close ends it."""
+    trade = slot.trade
+    key = slot_key(name, slot.wave)
+    if not _slot_flat_confirmed(state, trade):
+        return
+    reason = classify_parent_close(strat, Candidate(**trade["candidate"]), state, trade, now=now)
+    trade["close_ts"] = time.monotonic()
+    trade["close_reason"] = reason
+    state.strategy_open_positions.pop(key, None)
+    spec = _slot_spec(strat, slot.wave)
+    slot.done, slot.done_reason = True, reason
+    if reason == "stop_loss":
+        rt.stops_today += 1
+        cap = strat.daily_stop_cap
+        may_reenter = (spec is not None and slot.entries <= int(spec.reentries or 0)
+                       and _slot_window_open(strat, slot, now))
+        if may_reenter and (cap is None or rt.stops_today < cap):
+            _retire_working_stop(ib, state, key, trade)
+            slot.done, slot.done_reason = False, ""
+            slot.trade = None                            # idle: may re-enter
+        elif may_reenter:
+            slot.done_reason = "daily_cap"
+    await _announce_slot(broadcast_fn, name, slot.wave, reason)
+
+
+async def _follow_slot(ib, state, name: str, strat: Strategy, rt: RuntimeState,
+                       slot: SlotState, broadcast_fn, now, now_mono) -> None:
+    """A slot's working entry, stop watch and close tracking, armed or not."""
+    key = slot_key(name, slot.wave)
+    if slot.pending is not None:
+        window_open = _slot_window_open(strat, slot, now)
+        result = await check_pending_entry(ib, state, slot, now_mono, window_open)
+        if result == "filled":
+            _on_slot_fill(slot)
+            state.strategy_open_positions[key] = slot.trade["candidate"]   # take profit follows it
+            await _announce_slot(broadcast_fn, name, slot.wave, "auto_entry")
+            await _alert_if_unprotected(key, slot.trade, broadcast_fn)
+        elif result == "cancelled":
+            state.strategy_open_positions.pop(key, None)
+            await _announce_slot(broadcast_fn, name, slot.wave, "entry_cancelled")
+            if not window_open:
+                slot.done, slot.done_reason = True, "window_end"
+        return
+    trade = slot.trade
+    if trade is None:
+        return
+    closed = trade.get("close_reason") is not None
+    await _maintain_trade_stop(ib, state, key, trade, broadcast_fn, done=closed)
+    if not closed:
+        await _track_slot_close(ib, state, name, strat, rt, slot, broadcast_fn, now)
+
+
+def _slot_released(strat: Strategy, rt: RuntimeState, index: int, hm: str, now) -> bool:
+    """Wave ``index`` (0-based) is released: at its own start, or with ``wait_for_previous``
+    at the earlier of wave N-1's first fill and the end of wave N-1's window, never before
+    its own start."""
+    spec = strat.waves[index]
+    if hm < spec.start:
+        return False
+    if index == 0 or not (spec.wait_for_previous or spec.carry_surplus):
+        return True
+    prev = rt.slots.get(index)
+    if prev is not None and prev.first_fill_qty is not None:
+        return True
+    return hm > _wave_end(strat.waves[index - 1], now)
+
+
+async def _wave_strategy_tick(ib, state, name: str, strat: Strategy, broadcast_fn,
+                              now, now_mono) -> None:
+    """One cadence of a strategy with waves (spec 5.3).
+
+    Every slot's working entry, stop and close are followed first (slots of waves edited
+    away included, until they close; then they are dropped). Then, armed and on a run day,
+    the slots are visited in wave order: release, window, idle, back-off, daily stop cap,
+    re-entries left. The global conditions and candidates are evaluated once per tick; an
+    eligible slot takes the best candidate whose strikes no other slot holds (working entry
+    or open spread) and no open account position holds (spreads placed by hand), and sizes
+    it from its own budget (``sizing.wave_qty``, capped by ExcessLiquidity). Lower waves
+    choose first."""
+    rt = get_runtime(state, name)
+    for w in sorted(rt.slots):
+        await _follow_slot(ib, state, name, strat, rt, rt.slots[w], broadcast_fn, now, now_mono)
+    for w in [w for w in rt.slots if _slot_spec(strat, w) is None]:
+        if not _slot_busy(state, rt.slots[w]):           # an edited-away wave, now closed
+            del rt.slots[w]
+            state.strategy_open_positions.pop(slot_key(name, w), None)
+    if not strat.waves or not strat.armed:
+        return
+    if not _strategy_should_run_today(strat, state, today=now.date()):
+        state.strategy_candidates[name] = []
+        return
+    hm = now.strftime("%H:%M")
+    cap = strat.daily_stop_cap
+    eligible = []
+    for i, spec in enumerate(strat.waves):
+        slot = rt.slots.setdefault(i + 1, SlotState(wave=i + 1))
+        if slot.done:
+            continue
+        if slot.released_at is None and _slot_released(strat, rt, i, hm, now):
+            slot.released_at = hm
+        if _slot_busy(state, slot):
+            continue
+        if hm > _wave_end(spec, now):
+            slot.done, slot.done_reason = True, "window_end"
+            continue
+        if slot.released_at is None or hm < spec.start:
+            continue
+        if slot.entries > int(spec.reentries or 0):
+            slot.done, slot.done_reason = True, "stop_loss"   # re-entries cut by an edit
+            continue
+        if cap is not None and rt.stops_today >= cap:
+            continue
+        if now_mono < slot.retry_after_mono:
+            continue
+        eligible.append(i)
+    if not eligible:
+        state.strategy_candidates[name] = []
+        return
+    ev = evaluate_conditions(strat, state, now=now)
+    views = _sort_candidate_views([_candidate_view(c, strat, state) for c in ev.candidates])
+    state.strategy_candidates[name] = views
+    if ev.status != "ready" or getattr(state, "auto_trade_kill_switch", False):
+        return
+    await broadcast_fn({"type": "strategy_candidate",
+                        "data": {"name": name, "candidates": views,
+                                 "eligible_waves": [i + 1 for i in eligible]}})
+    if not (strat.auto_execute and ev.candidates):
+        return
+    excess = _excess_liquidity(state)
+    for i in eligible:
+        slot = rt.slots[i + 1]
+        spec = strat.waves[i]
+        held = set()
+        for w, other in rt.slots.items():
+            if w != slot.wave and _slot_busy(state, other):
+                held |= _slot_strikes(other)
+        best = None
+        for c in ev.candidates:
+            sig = signature_for_candidate(c, state)
+            if sig & held or _has_open_position(state, sig):
+                continue
+            best = c
+            break
+        if best is None:
+            continue
+        budget = _wave_budget(strat, rt, i)
+        slot.budget_avail = budget
+        qty = wave_qty(budget, float(best.width_points) * 100.0, spec.min_lots, spec.max_lots,
+                       excess=excess)
+        if qty <= 0:
+            continue                                     # too small: keep scanning
+        key = slot_key(name, slot.wave)
+        try:
+            baseline = _leg_positions(state, best.to_dict())
+            resp = await place_strategy_entry(ib, state, strat, best, qty=qty, key=key)
+            status = (resp.get("data") or {}).get("status", "")
+            if status in ("Error", ""):
+                slot.retry_after_mono = now_mono + ENTRY_FILL_TIMEOUT_S
+                continue
+            slot.pending = new_pending_entry(resp, best.to_dict(), qty, now_mono, baseline)
+            state.strategy_open_positions[key] = best.to_dict()
+            if status == "Filled":
+                _promote_pending(slot, slot.pending, qty, now_mono)
+                _on_slot_fill(slot)
+                await _announce_slot(broadcast_fn, name, slot.wave, "auto_entry")
+        except Exception as e:
+            logger.error(f"Auto entry failed for {key}: {e}")
+
+
+async def run_strategy_tick(ib, state, broadcast_fn, now, now_mono) -> None:
+    """One full pass over every strategy, what the loop runs every 3 s: a strategy with waves
+    (or with slots still open after its waves were edited away) runs its slots
+    (``_wave_strategy_tick``); one without waves runs the strategy-level path
+    (``evaluate_strategy_tick``), unchanged."""
+    for name, strat in list(state.strategies.items()):
+        rt = getattr(state, "runtime", {}).get(name)
+        if strat.waves or (rt is not None and rt.slots):
+            await _wave_strategy_tick(ib, state, name, strat, broadcast_fn, now, now_mono)
+        if not strat.waves:
+            await evaluate_strategy_tick(ib, state, name, strat, broadcast_fn, now_mono, now=now)
+
+
 async def strategy_evaluation_loop(ib, state, broadcast_fn):
-    """On a cadence, evaluate every strategy (``evaluate_strategy_tick``) and act."""
+    """On a cadence, reset at the day roll and run ``run_strategy_tick``."""
     interval = 3.0
     while True:
         try:
             await asyncio.sleep(interval)
             if not getattr(state, "connected", False):
                 continue
-            today = now_et().date()
-            day_key = today.isoformat()
+            now = now_et()
+            day_key = now.date().isoformat()
             if getattr(state, "day_key", None) != day_key:
                 _daily_reset(state)
                 state.day_key = day_key
-            for name, strat in list(state.strategies.items()):
-                await evaluate_strategy_tick(ib, state, name, strat, broadcast_fn, time.monotonic())
+            await run_strategy_tick(ib, state, broadcast_fn, now, time.monotonic())
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -990,7 +1322,8 @@ def _stop_order_filled(state, stop_order_id) -> bool:
     return str(getattr(handle, "status", "") or "") == "Filled"
 
 
-def classify_parent_close(strat: Strategy, cand: Candidate, state, trade: Optional[dict] = None) -> str:
+def classify_parent_close(strat: Strategy, cand: Candidate, state, trade: Optional[dict] = None,
+                          now=None) -> str:
     """Why did the parent's trade close? TP is set by take_profit_loop; for every
     other close the position just disappears, so the reason is inferred from evidence:
 
@@ -1004,7 +1337,7 @@ def classify_parent_close(strat: Strategy, cand: Candidate, state, trade: Option
         return "stop_loss"
     exp = getattr(state, "expiration", "")
     if exp:
-        now = now_et()
+        now = now or now_et()
         today = now.strftime("%Y%m%d")
         if exp < today or (exp == today and now.strftime("%H:%M") >= EXPIRY_CLOSE_HHMM):
             return "expire"
@@ -1179,7 +1512,7 @@ async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=N
     _protect_filled_lots(ib, state, trade, target)
 
 
-async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
+async def _update_parent_role(name: str, state, broadcast_fn=None, now=None) -> None:
     """Maintain a strategy's parent role while positioned; on close, classify the
     reason and fire children. Idempotent via done."""
     strat = state.strategies.get(name)
@@ -1205,13 +1538,14 @@ async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
         return
     # closed
     trade["close_ts"] = time.monotonic()
-    trade["close_reason"] = classify_parent_close(strat, cand, state, trade)
+    trade["close_reason"] = classify_parent_close(strat, cand, state, trade, now=now)
     rt.done = True
     await fire_children(strat, state, broadcast_fn)
 
 
 def _daily_reset(state) -> None:
-    """Start a fresh cycle each day, preserving any still-open position."""
+    """Start a fresh cycle each day, preserving any still-open position. Wave slots without
+    a working entry or an open spread are cleared and the daily stop count is zeroed."""
     for name, strat in state.strategies.items():
         rt = get_runtime(state, name)
         if rt.trade is None:
@@ -1226,6 +1560,9 @@ def _daily_reset(state) -> None:
         rt.time_met = False
         rt.parent_cycle = 0
         state.strategy_open_positions.pop(name, None)   # stale map entry (non-TP close) must not re-block
+    for name, rt in list(getattr(state, "runtime", {}).items()):
+        rt.stops_today = 0
+        _drop_idle_slots(state, name, rt)               # a slot with an open spread keeps it
 
 
 def tp_should_close(tp, fill_credit: float, mark: Optional[float], net_pnl_dollars: float) -> bool:
@@ -1348,6 +1685,64 @@ async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=
     return status not in ("Error",)
 
 
+def _tp_holder(state, key: str):
+    """(strategy, holder, wave) behind a ``strategy_open_positions`` key: the strategy's
+    RuntimeState for a strategy name, the wave's SlotState for a slot key (wave None for a
+    strategy). (None, None, None) when nothing holds it any more."""
+    strat = state.strategies.get(key)
+    if strat is not None:
+        return strat, get_runtime(state, key), None
+    parsed = _parse_slot_key(key)
+    if parsed is None:
+        return None, None, None
+    name, wave = parsed
+    strat = state.strategies.get(name)
+    rt = getattr(state, "runtime", {}).get(name)
+    slot = rt.slots.get(wave) if rt is not None else None
+    if strat is None or slot is None:
+        return None, None, None
+    return strat, slot, wave
+
+
+async def take_profit_tick(ib, state, broadcast_fn) -> None:
+    """One take-profit pass over ``strategy_open_positions``: a strategy's trade, or a wave
+    slot's spread (``slot_key``), each independently. A slot's take profit ends the slot for
+    the day (no re-entry); a strategy's fires its children."""
+    for key, cand_dict in list(state.strategy_open_positions.items()):
+        strat, holder, wave = _tp_holder(state, key)
+        if strat is None:
+            continue
+        tp = strat.exit_rules.take_profit
+        if tp is None:
+            continue
+        if holder.pending is not None:
+            continue      # a working entry holds nothing yet: lots there aren't its own
+        cand = Candidate(**cand_dict)
+        positions = find_strategy_positions(cand, state)
+        if len(positions) < 2:
+            continue
+        trade = holder.trade or {}
+        if trade:
+            _refresh_trade_credit(state, trade)
+        closed = await maybe_flatten_at_take_profit(
+            ib, state, cand, positions, tp, gth=getattr(strat, "gth", False),
+            qty=_tp_close_qty(positions, trade),
+            fill_credit=_usable_credit(trade.get("credit"), cand))
+        if not closed:
+            continue
+        if holder.trade is not None:
+            holder.trade["close_ts"] = time.monotonic()
+            holder.trade["close_reason"] = "take_profit"
+        state.strategy_open_positions.pop(key, None)
+        if wave is not None:
+            holder.done, holder.done_reason = True, "take_profit"
+            await _announce_slot(broadcast_fn, strat.name, wave, "take_profit")
+            continue
+        holder.done = True
+        await broadcast_fn({"type": "strategy_exit", "data": {"name": key, "event": "take_profit"}})
+        await fire_children(strat, state, broadcast_fn)
+
+
 async def take_profit_loop(ib, state, broadcast_fn):
     """Watch strategy-tagged positions and flatten at take-profit target."""
     while True:
@@ -1355,35 +1750,7 @@ async def take_profit_loop(ib, state, broadcast_fn):
             await asyncio.sleep(3.0)
             if not getattr(state, "connected", False):
                 continue
-            for name, cand_dict in list(state.strategy_open_positions.items()):
-                strat = state.strategies.get(name)
-                if strat is None:
-                    continue
-                tp = strat.exit_rules.take_profit
-                if tp is None:
-                    continue
-                rt = get_runtime(state, name)
-                if rt.pending is not None:
-                    continue      # a working entry holds nothing yet: lots there aren't its own
-                cand = Candidate(**cand_dict)
-                positions = find_strategy_positions(cand, state)
-                if len(positions) < 2:
-                    continue
-                trade = rt.trade or {}
-                if trade:
-                    _refresh_trade_credit(state, trade)
-                closed = await maybe_flatten_at_take_profit(
-                    ib, state, cand, positions, tp, gth=getattr(strat, "gth", False),
-                    qty=_tp_close_qty(positions, trade),
-                    fill_credit=_usable_credit(trade.get("credit"), cand))
-                if closed:
-                    rt.done = True
-                    if rt.trade is not None:
-                        rt.trade["close_ts"] = time.monotonic()
-                        rt.trade["close_reason"] = "take_profit"
-                    state.strategy_open_positions.pop(name, None)
-                    await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "take_profit"}})
-                    await fire_children(strat, state, broadcast_fn)
+            await take_profit_tick(ib, state, broadcast_fn)
         except asyncio.CancelledError:
             break
         except Exception as e:

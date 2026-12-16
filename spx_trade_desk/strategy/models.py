@@ -168,6 +168,23 @@ class WaveSpec:
 
 
 @dataclass
+class SlotState:
+    """One wave's per-day state in the live engine (spec 5.3, 5.6)."""
+    wave: int                         # 1-based
+    released_at: Optional[str] = None # "HH:MM" when released
+    entries: int = 0                  # entries that filled (an unfilled order uses none)
+    reentries_used: int = 0
+    done: bool = False
+    done_reason: str = ""
+    trade: Optional[dict] = None      # same shape as RuntimeState.trade, plus "wave"
+    pending: Optional[dict] = None    # a working entry order not yet filled
+    retry_after_mono: float = 0.0     # no new entry before this monotonic time
+    first_fill_qty: Optional[int] = None      # the first entry's filled spreads (fixes the surplus)
+    first_fill_margin: Optional[float] = None # margin per spread of that entry (width x 100)
+    budget_avail: Optional[float] = None      # the wave's available budget, last sized
+
+
+@dataclass
 class RuntimeState:
     cycle: int = 0                 # current arming cycle (increments on re-arm / day roll)
     entered: bool = False          # opened the cycle's one position
@@ -177,6 +194,8 @@ class RuntimeState:
     parent_cycle: int = 0          # the parent cycle time_met was latched against
     pending: Optional[dict] = None # a working entry order not yet filled (engine.check_pending_entry)
     retry_after_mono: float = 0.0  # no new entry before this monotonic time (after a rejected entry)
+    slots: Dict[int, SlotState] = field(default_factory=dict)  # wave strategies: wave -> slot
+    stops_today: int = 0           # stop_loss closes across the strategy's slots today
 
 
 @dataclass
