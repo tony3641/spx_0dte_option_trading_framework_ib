@@ -61,7 +61,9 @@ REGIMES = (("<12", 12.0), ("12-18", 18.0), ("18-25", 25.0), (">=25", math.inf))
 WORST_DAYS = 10
 DAY_COLUMNS = ("date", "traded", "skip_reason", "entry_time", "short", "long", "width", "qty",
                "fill_credit", "exit_reason", "exit_time", "exit_debit", "gross", "commission",
-               "net", "source", "vix1d_entry")
+               "net", "source", "vix1d_entry", "waves_traded")
+WAVE_COLUMNS = ("date", "wave", "entry_time", "exit_time", "exit_reason", "short", "long", "qty",
+                "fill_credit", "net")
 MODEL_CAVEAT = ("model-priced days: entry credits are fill-calibrated, but stops are "
                 "under-detected and late and stop debits are underpriced after selloffs, so "
                 "stop losses are understated")
@@ -81,6 +83,8 @@ class ReplayResult:
     summary: dict
     meta: dict
     days_by_strategy: pd.DataFrame = field(default_factory=pd.DataFrame)   # + "strategy"
+    by_wave: Optional[pd.DataFrame] = None   # WAVE_COLUMNS, one row per spread; None: no waves
+    n_waves: int = 0                         # the strategy's number of waves
 
 
 class ReplayModel:
@@ -136,7 +140,7 @@ def _hhmm(ts: np.ndarray, t: int) -> Optional[str]:
 def _empty_row(d: date, reason: Optional[str]) -> dict:
     row = {c: None for c in DAY_COLUMNS}
     row.update(date=d.isoformat(), traded=False, skip_reason=reason, qty=0, gross=0.0,
-               commission=0.0, net=0.0, vix1d_entry=math.nan)
+               commission=0.0, net=0.0, vix1d_entry=math.nan, waves_traded="")
     return row
 
 
@@ -151,8 +155,19 @@ def _trial_row(day: DayBars, r, source: str) -> dict:
                exit_debit=float(r.exit_debit),
                gross=float((r.fill_credit - r.exit_debit) * r.qty * 100.0),
                commission=float(r.commission), net=float(r.pnl),
-               vix1d_entry=float(day.vix1d[r.entry_minute]))
+               vix1d_entry=float(day.vix1d[r.entry_minute]),
+               waves_traded=",".join(str(w) for w in sorted({t.wave for t in r.trades or []})))
     return row
+
+
+def _wave_rows(day: DayBars, r) -> List[dict]:
+    """WAVE_COLUMNS rows of a wave trial's spreads, in entry order."""
+    return [{"date": day.day.isoformat(), "wave": int(t.wave),
+             "entry_time": _hhmm(day.ts, t.entry_minute),
+             "exit_time": _hhmm(day.ts, t.exit_minute), "exit_reason": t.exit_reason,
+             "short": float(t.short_strike), "long": float(t.long_strike), "qty": int(t.qty),
+             "fill_credit": float(t.fill_credit), "net": float(t.pnl)}
+            for t in (r.trades or [])]
 
 
 def _day_source(day: DayBars, tables, cfg: SimRunConfig,
@@ -173,8 +188,9 @@ def _day_source(day: DayBars, tables, cfg: SimRunConfig,
 def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
             cfg: SimRunConfig, costs: tuple, cal: Optional[fillcal.FillCalibration],
             library_root) -> dict:
-    """Run one non-skipped day: {"rows": [(strategy name, row)], "source", "bars": {...},
-    "vix_unavailable": bool}."""
+    """Run one non-skipped day: {"rows": [(strategy name, row)], "waves": [WAVE_COLUMNS
+    row], "source", "bars": {...}, "vix_unavailable": bool}. ``waves`` lists the root's spreads
+    when it has waves (families have none), else it is empty."""
     n = len(day.ts)
     paths = DayPaths(spots=np.asarray(day.close, dtype=float)[None, :], sigmas=np.zeros((1, n)),
                      lows=np.asarray(day.low, dtype=float)[None, :])
@@ -208,7 +224,8 @@ def run_day(day: DayBars, tables, strategy: Strategy, children: List[Strategy],
     # (fallback bars and bars the engine never priced) count as model
     recorded = int(source.bars_recorded) if label == "recorded" else 0
     bars = {"recorded": recorded, "model": n - recorded}
-    return {"rows": rows, "source": label, "bars": bars, "vix_unavailable": vix_unavailable}
+    return {"rows": rows, "waves": _wave_rows(day, results[strategy.name][0]),
+            "source": label, "bars": bars, "vix_unavailable": vix_unavailable}
 
 
 def compute_days(payload: tuple) -> dict:
@@ -243,10 +260,34 @@ def _member_reasons(by_strategy: Optional[pd.DataFrame]) -> Dict[str, str]:
     return {d: "+".join(str(x) for x in g["exit_reason"]) for d, g in t.groupby("date", sort=False)}
 
 
-def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None) -> dict:
+def wave_summary(by_wave: Optional[pd.DataFrame], n_waves: int = 0) -> Optional[List[dict]]:
+    """Per-wave totals of a WAVE_COLUMNS frame: ``{"wave", "entries", "stops", "reentries",
+    "net", "avg_credit"}`` for waves 1..max(``n_waves``, the highest wave traded), or None
+    without waves (``by_wave`` None). ``reentries`` counts a wave's entries after its first
+    on the same day; ``avg_credit`` is the plain mean fill credit of its entries (NaN without
+    any)."""
+    if by_wave is None:
+        return None
+    top = max([int(n_waves)] + [int(w) for w in by_wave["wave"]]) if len(by_wave) else n_waves
+    out = []
+    for w in range(1, int(top) + 1):
+        g = by_wave[by_wave["wave"] == w]
+        per_day = g.groupby("date").size() if len(g) else pd.Series(dtype=int)
+        out.append({"wave": w, "entries": int(len(g)),
+                    "stops": int((g["exit_reason"] == "stop").sum()),
+                    "reentries": int((per_day - 1).clip(lower=0).sum()),
+                    "net": float(g["net"].astype(float).sum()),
+                    "avg_credit": (float(g["fill_credit"].astype(float).mean()) if len(g)
+                                   else math.nan)})
+    return out
+
+
+def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None,
+              by_wave: Optional[pd.DataFrame] = None, n_waves: int = 0) -> dict:
     """Aggregates over the traded days of a DAY_COLUMNS frame (one row per day, in order).
     With ``by_strategy`` (one row per family member per day), stops count every member's
-    stop and a worst day's ``exit_reason`` joins its traded members' reasons."""
+    stop and a worst day's ``exit_reason`` joins its traded members' reasons. ``waves`` is
+    ``wave_summary`` of the ``by_wave`` rows on the frame's days (None without waves)."""
     traded = days[days["traded"].astype(bool)]
     reasons = _member_reasons(by_strategy)
     net = traded["net"].astype(float)
@@ -273,6 +314,8 @@ def summarize(days: pd.DataFrame, by_strategy: Optional[pd.DataFrame] = None) ->
                   else int((traded["exit_reason"] == "stop").sum())),
         "cvar5": float(np.mean(tail)) if len(net) else math.nan,
         "by_regime": {name: _group(net[regimes == name]) for name, _ in REGIMES},
+        "waves": (None if by_wave is None else
+                  wave_summary(by_wave[by_wave["date"].isin(set(days["date"]))], n_waves)),
     }
 
 
@@ -345,6 +388,7 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
                         f"spx_trade_desk.sim.history refresh --since {missing[0].isoformat()}'")
     members = [strategy] + children
     rows: List[Optional[List[tuple]]] = [None] * len(all_days)
+    wave_rows: List[List[dict]] = [[] for _ in all_days]
     excluded: Dict[str, str] = {}
     items = []
     for i, d in enumerate(all_days):
@@ -394,6 +438,7 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
     vix_unavailable = 0
     for i, res in out.items():
         rows[i] = res["rows"]
+        wave_rows[i] = res["waves"]
         source_days[res["source"]] += 1
         for k in source_bars:
             source_bars[k] += int(res["bars"][k])
@@ -406,6 +451,9 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
         [dict(r, strategy=name) for day_rows in rows for name, r in day_rows],
         columns=list(DAY_COLUMNS) + ["strategy"])
     days = pd.DataFrame([_family_row(day_rows) for day_rows in rows], columns=list(DAY_COLUMNS))
+    n_waves = len(strategy.waves)
+    by_wave = (pd.DataFrame([r for day in wave_rows for r in day], columns=list(WAVE_COLUMNS))
+               if n_waves else None)
     skipped: Dict[str, int] = {}
     for r in days["skip_reason"]:
         if isinstance(r, str):                    # an all-None column reads back as NaN
@@ -431,8 +479,9 @@ def run_replay(strategy: Strategy, cfg: SimRunConfig, start: date, end: date,
         "cfg": cfg.to_dict(), "workers": workers,
     }
     progress_cb(1.0, "done")
-    return ReplayResult(days=days, summary=summarize(days, by_strategy), meta=meta,
-                        days_by_strategy=by_strategy)
+    return ReplayResult(days=days, summary=summarize(days, by_strategy, by_wave, n_waves),
+                        meta=meta, days_by_strategy=by_strategy, by_wave=by_wave,
+                        n_waves=n_waves)
 
 
 def _family_row(day_rows: List[tuple]) -> dict:
@@ -472,6 +521,8 @@ def write_outputs(res: ReplayResult, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     res.days.to_csv(out / "days.csv", index=False, lineterminator="\n")
     res.days_by_strategy.to_csv(out / "days_by_strategy.csv", index=False, lineterminator="\n")
+    if res.by_wave is not None:
+        res.by_wave.to_csv(out / "by_wave.csv", index=False, lineterminator="\n")
     for name, obj in (("summary.json", res.summary), ("meta.json", res.meta)):
         (out / name).write_text(json.dumps(_clean(obj), indent=1, default=_json_default) + "\n",
                                 encoding="utf-8")

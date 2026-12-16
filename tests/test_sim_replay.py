@@ -508,3 +508,56 @@ def test_replay_distance_uses_raw_vix1d(tmp_path, monkeypatch):
     tau = 390.0 - (entry + 1)                             # minutes after the 10:00 bar
     assert distance_sd(SPOT, row["short"], 10.0, tau) >= 1.0
     assert distance_sd(SPOT, row["short"], ema, tau) < 1.0
+
+
+# ---------------------------------------------------------------- waves
+
+def _wave_strategy():
+    from spx_trade_desk.strategy.models import WaveSpec
+    s = _strategy(name="WaveTest")
+    s.conditions = [c for c in s.conditions if c.kind != "entry_window"]
+    s.waves = [WaveSpec("10:00", "11:30", reentries=1), WaveSpec("13:00", "13:30")]
+    return s
+
+
+def test_replay_wave_rows_and_summary(tmp_path):
+    root = tmp_path / "history"
+    _write_store(root, [_day_spec(MON), _crash(TUE, at="11:00")])
+    res = replay.run_replay(_wave_strategy(), _cfg(strategy_name="WaveTest"), MON, TUE,
+                            history_root=root, library_root=tmp_path / "no_library")
+    assert list(res.days["waves_traded"]) == ["1,2", "1,2"]
+    bw = res.by_wave
+    assert tuple(bw.columns) == replay.WAVE_COLUMNS
+    assert [(r.date, r.wave, r.entry_time, r.exit_time, r.exit_reason)
+            for r in bw.itertuples(index=False)] == [
+        (MON.isoformat(), 1, "10:00", "16:00", "expired"),
+        (MON.isoformat(), 2, "13:00", "16:00", "expired"),
+        (TUE.isoformat(), 1, "10:00", "11:00", "stop"),
+        (TUE.isoformat(), 1, "11:01", "16:00", "expired"),      # the re-entry, the bar after
+        (TUE.isoformat(), 2, "13:00", "16:00", "expired")]
+    assert (bw["short"] > bw["long"]).all() and (bw["qty"] == 1).all()
+    # the day's net is its spreads' net
+    for day in (MON, TUE):
+        assert _row(res, day)["net"] == pytest.approx(bw[bw["date"] == day.isoformat()]["net"].sum())
+    w1, w2 = res.summary["waves"]
+    assert (w1["wave"], w1["entries"], w1["stops"], w1["reentries"]) == (1, 3, 1, 1)
+    assert (w2["wave"], w2["entries"], w2["stops"], w2["reentries"]) == (2, 2, 0, 0)
+    assert w1["net"] == pytest.approx(bw[bw["wave"] == 1]["net"].sum())
+    assert w2["avg_credit"] == pytest.approx(bw[bw["wave"] == 2]["fill_credit"].mean())
+    # a span's table counts only its days
+    tue = replay.summarize(res.days.iloc[1:], None, res.by_wave, res.n_waves)["waves"]
+    assert [(w["entries"], w["reentries"]) for w in tue] == [(2, 1), (1, 0)]
+    out = tmp_path / "out"
+    replay.write_outputs(res, out)
+    assert len(pd.read_csv(out / "by_wave.csv")) == 5
+
+
+def test_no_waves_no_wave_keys(store, tmp_path):
+    res = _run(store, tmp_path)
+    assert res.by_wave is None and res.n_waves == 0
+    assert res.summary["waves"] is None
+    assert set(res.summary) == {"days", "traded", "total", "by_year", "win_rate", "max_dd",
+                                "worst_days", "stops", "cvar5", "by_regime", "waves"}
+    assert set(res.days["waves_traded"]) == {""}
+    replay.write_outputs(res, tmp_path / "out")
+    assert not (tmp_path / "out" / "by_wave.csv").exists()

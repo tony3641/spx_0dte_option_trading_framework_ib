@@ -363,3 +363,79 @@ def test_waves_serial_equals_parallel():
         assert _scalars(x) == _scalars(y)
         assert np.array_equal(x.mtm, y.mtm, equal_nan=True) if x.mtm is not None else y.mtm is None
         assert [vars(t) for t in x.trades] == [vars(t) for t in y.trades]
+
+
+# ---------------------------------------------------------------- per-wave tables
+
+WAVE_KEYS = {"wave", "entries", "stops", "reentries", "net", "avg_credit"}
+
+
+def _wt(wave, reason="expired", pnl=100.0, credit=1.0, entry=0):
+    return WaveTrade(wave=wave, entry_minute=entry, exit_minute=entry + 5, exit_reason=reason,
+                     short_strike=4990.0, long_strike=4985.0, width=5.0, qty=1,
+                     fill_credit=credit, exit_debit=0.0, pnl=pnl, commission=1.3)
+
+
+def _trial(trades):
+    return TrialResult(entered=bool(trades), entry_minute=0, exit_minute=5, exit_reason="never",
+                       short_strike=0.0, long_strike=0.0, width=0.0, qty=len(trades),
+                       fill_credit=0.0, exit_debit=0.0, pnl=0.0, trades=trades)
+
+
+def test_mc_wave_table_counts():
+    from spx_trade_desk.sim.risk import wave_table
+    trials = [
+        _trial([_wt(1, "stop", -400.0, 1.0), _wt(1, "expired", 120.0, 2.0, entry=6),
+                _wt(2, "take_profit", 50.0, 0.5)]),
+        _trial([_wt(1, "stop", -300.0, 1.5), _wt(1, "stop", -200.0, 1.5, entry=6),
+                _wt(1, "expired", 80.0, 1.0, entry=12)]),
+        _trial([]),
+    ]
+    table = wave_table(trials, n_waves=3)
+    assert [set(r) for r in table] == [WAVE_KEYS] * 3
+    w1, w2, w3 = table
+    assert (w1["wave"], w1["entries"], w1["stops"], w1["reentries"]) == (1, 5, 3, 1 + 2)
+    assert w1["net"] == pytest.approx(-400.0 + 120.0 - 300.0 - 200.0 + 80.0)
+    assert w1["avg_credit"] == pytest.approx((1.0 + 2.0 + 1.5 + 1.5 + 1.0) / 5)
+    assert (w2["entries"], w2["stops"], w2["reentries"], w2["net"]) == (1, 0, 0, 50.0)
+    assert w2["avg_credit"] == pytest.approx(0.5)
+    # a wave that never entered on any path still has its row
+    assert w3 == {"wave": 3, "entries": 0, "stops": 0, "reentries": 0, "net": 0.0,
+                  "avg_credit": None}
+    # without a count, the highest wave traded sets the rows
+    assert [r["wave"] for r in wave_table(trials)] == [1, 2]
+    # trials without wave trades (a strategy without waves): no table
+    assert wave_table([TrialResult(entered=False, entry_minute=-1, exit_minute=-1,
+                                   exit_reason="never", short_strike=0.0, long_strike=0.0,
+                                   width=0.0, qty=0, fill_credit=0.0, exit_debit=0.0,
+                                   pnl=0.0)]) is None
+
+
+def test_mc_pipeline_reports_waves_per_cell_and_at_the_root():
+    from spx_trade_desk.sim import jobs
+    from spx_trade_desk.sim.data import load_bars
+    from tests.test_sim_jobs import SPOT0, _cfg as _jobs_cfg
+    jobs._CALIB_CACHE.clear()
+    try:
+        cfg = _jobs_cfg(strategy_name="WaveTest", sl_multipliers=[2.0, 4.0])
+        bars = load_bars(cfg)
+        s = _legacy_strategy()
+        s.name = "WaveTest"
+        s.conditions = [c for c in s.conditions if c.kind != "entry_window"]
+        s.waves = [WaveSpec("09:45", "10:30", reentries=1), WaveSpec("10:00", "11:30")]
+        out = jobs.execute_pipeline(cfg, bars, lambda p, m: None, spot0=SPOT0,
+                                    strategy_override=(s, []))
+        assert len(out["cells"]) == 2
+        for cell in out["cells"]:
+            assert [r["wave"] for r in cell["waves"]] == [1, 2]
+            assert set(cell["waves"][0]) == WAVE_KEYS
+        assert out["waves"] == out["cells"][0]["waves"]
+        assert sum(r["entries"] for r in out["waves"]) >= 1
+        legacy = _legacy_strategy()
+        legacy.name = "WaveTest"
+        plain = jobs.execute_pipeline(cfg, bars, lambda p, m: None, spot0=SPOT0,
+                                      strategy_override=(legacy, []))
+        assert plain["waves"] is None and all(c["waves"] is None for c in plain["cells"])
+        assert set(plain) == {"meta", "cells", "spx_fan", "waves"}
+    finally:
+        jobs._CALIB_CACHE.clear()

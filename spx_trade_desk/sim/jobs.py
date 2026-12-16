@@ -21,7 +21,7 @@ from spx_trade_desk.sim.parallel import chunk_payloads, compute_chunk, resolve_w
 from spx_trade_desk.sim.price_source import ZModelSource
 from spx_trade_desk.sim.pricing import build_ladder
 from spx_trade_desk.sim.pricing_model import build_pricing_model
-from spx_trade_desk.sim.risk import build_cell_payload, spot_fan_quantiles
+from spx_trade_desk.sim.risk import build_cell_payload, spot_fan_quantiles, wave_table
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +297,7 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
             results[ci] = build_cell_payload(
                 trials, cfg,
                 sl_multiplier=cells[ci]["sl_multiplier"], k=cells[ci]["k"])
+            results[ci]["waves"] = wave_table(trials, len(strat.waves))
         progress_cb(done / len(payloads),
                     f"cell {ci + 1}/{len(cells)} chunk {ch + 1}/{n_chunks}")
 
@@ -348,8 +349,11 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
     have = [c for c in spx_chunks if c is not None]
     spx_mat = np.vstack(have) if have else np.zeros((0, 0))
     progress_cb(1.0, "done" if not cancelled else "cancelled")
-    return dict(meta=meta, cells=[r for r in results if r is not None],
-                spx_fan=spot_fan_quantiles(spx_mat))
+    cells_out = [r for r in results if r is not None]
+    # Per-wave table (risk.wave_table) of each cell under "waves"; the result's own "waves" is
+    # the first cell's (the strategy's own stop unless the run sweeps it), None without waves.
+    return dict(meta=meta, cells=cells_out, spx_fan=spot_fan_quantiles(spx_mat),
+                waves=cells_out[0]["waves"] if cells_out else None)
 
 
 def _execute(job_id: str, state, ib=None) -> None:

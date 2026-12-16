@@ -1,5 +1,5 @@
 """Risk analytics for simulation results: distribution stats, DD, ruin probability."""
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -27,6 +27,36 @@ def breakdown(results: List[TrialResult]) -> dict:
     for r in results:
         counts[r.exit_reason] = counts.get(r.exit_reason, 0) + 1
     return counts
+
+
+def wave_table(trials: List[TrialResult], n_waves: int = 0) -> Optional[List[dict]]:
+    """Per-wave totals over Monte Carlo paths, the keys of ``replay.wave_summary``:
+    ``{"wave", "entries", "stops", "reentries", "net", "avg_credit"}`` for waves
+    1..max(``n_waves``, the highest wave traded). Counts and ``net`` are totals over the
+    paths; ``reentries`` counts a wave's entries after its first on the same path;
+    ``avg_credit`` is the plain mean fill credit of its entries (None without any: the API
+    serializes without NaN). None when no trial carries wave trades (``trades`` None: a
+    strategy without waves)."""
+    if not any(r.trades is not None for r in trials):
+        return None
+    top = max([int(n_waves)] + [t.wave for r in trials for t in (r.trades or [])])
+    rows = [{"wave": w, "entries": 0, "stops": 0, "reentries": 0, "net": 0.0, "credits": []}
+            for w in range(1, top + 1)]
+    for r in trials:
+        per_path = [0] * top
+        for t in r.trades or []:
+            row = rows[t.wave - 1]
+            row["entries"] += 1
+            row["stops"] += int(t.exit_reason == "stop")
+            row["net"] += float(t.pnl)
+            row["credits"].append(float(t.fill_credit))
+            per_path[t.wave - 1] += 1
+        for w, c in enumerate(per_path):
+            rows[w]["reentries"] += max(c - 1, 0)
+    for row in rows:
+        credits = row.pop("credits")
+        row["avg_credit"] = float(np.mean(credits)) if credits else None
+    return rows
 
 
 def cost_breakdown(pnls: np.ndarray, commissions: np.ndarray) -> dict:

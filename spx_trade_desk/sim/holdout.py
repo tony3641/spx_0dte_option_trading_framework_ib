@@ -63,11 +63,13 @@ def replayed_dates(days: pd.DataFrame) -> List[date]:
 
 
 def summarize_span(days: pd.DataFrame, dates: Sequence[date],
-                   by_strategy: Optional[pd.DataFrame] = None) -> dict:
+                   by_strategy: Optional[pd.DataFrame] = None,
+                   by_wave: Optional[pd.DataFrame] = None, n_waves: int = 0) -> dict:
     """``replay.summarize`` over the rows of ``days`` (and of ``by_strategy``, the family
-    detail frame) whose ``date`` is in ``dates``. No matching rows give the summary of an empty
-    frame: zero counts and totals, NaN rates, empty breakdowns."""
+    detail frame, and ``by_wave``, the per-spread wave frame) whose ``date`` is in ``dates``.
+    No matching rows give the summary of an empty frame: zero counts and totals, NaN rates,
+    empty breakdowns (and every wave at zero)."""
     wanted = {str(d) for d in dates}                     # the frames hold ISO date strings
     rows = days[days["date"].isin(wanted)]
     members = None if by_strategy is None else by_strategy[by_strategy["date"].isin(wanted)]
-    return replay.summarize(rows, members)
+    return replay.summarize(rows, members, by_wave, n_waves)

@@ -205,6 +205,25 @@ hold-out guard.
   held-out seeds (seed+1, seed+2). The guard reduces over-fitting and does not remove it; replay
   stop results are optimistic in both spans.
 
+### Waves and distance rules
+
+How the simulator treats the piece-2 rules (the live engine does not use waves yet):
+
+- **Waves** (`sim/waves.py`): a strategy with waves runs each wave as a slot with its own
+  window, size and re-entries, in one bar loop per path; a strategy without waves runs exactly
+  as before. Families have no waves, and waves refuse `dynamic_k`.
+- **Distance** (`short_distance`): short strikes that fail the distance rule are masked before
+  ranking, as in the live engine. Under `dynamic_k` it is not applied (a run warning says so).
+- **Per-wave results.** Replay, Monte Carlo and the Lab's replay job report a per-wave table
+  for a strategy with waves: one row per wave with `entries`, `stops`, `reentries` (entries
+  after the wave's first on the same day or path), `net` and `avg_credit` (the plain mean fill
+  credit of its entries). Replay puts it in `summary["waves"]` (and each hold-out span's
+  summary in the Lab), adds `waves_traded` to every day row (`"1,2"`, empty when none) and
+  keeps the spreads in `by_wave` (`date, wave, entry_time, exit_time, exit_reason, short,
+  long, qty, fill_credit, net`). The Monte Carlo result has the table per sweep cell and, at
+  its root, the first cell's (`risk.wave_table`); counts and net are totals over the paths.
+  Without waves every `waves` is null and nothing else changes.
+
 ### Data & costs drawer
 
 The **Data** chip (green with the usable-day count, amber when there are no usable days) and the
@@ -568,9 +587,11 @@ It is read-only: nothing here touches IB orders.
   - A parent runs with its children as a family, and each member passes its own schedule
     gate. A child named on its own is refused: replay its parent.
   - Output, in `reports/output/replay/<strategy>/` (gitignored): `days.csv` (one row per
-    day: the trade, its exit, gross, commission, net, price source and VIX1D at entry),
-    `days_by_strategy.csv`, `summary.json` (total and by year, win rate, max drawdown, the
-    10 worst days, stops, CVaR 5%, results by VIX1D regime) and `meta.json`.
+    day: the trade, its exit, gross, commission, net, price source, VIX1D at entry and the
+    waves that traded), `days_by_strategy.csv`, `summary.json` (total and by year, win rate,
+    max drawdown, the 10 worst days, stops, CVaR 5%, results by VIX1D regime, and the
+    per-wave table for a strategy with waves) and `meta.json`; a strategy with waves also
+    writes `by_wave.csv` (one row per spread).
   - A skipped day carries its reason (`run_days`, `half_day`, `fomc`, `nfp`, `excluded`).
     `meta.excluded` lists only the days that passed the strategy's schedule and were then
     excluded for their data.

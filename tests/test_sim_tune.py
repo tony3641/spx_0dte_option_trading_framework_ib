@@ -478,7 +478,9 @@ _NO_HOLDOUT_META_KEYS = ["slug", "strategy", "source", "dataset", "stress", "req
                          "days", "same_days", "smoke", "cfg", "knob_whitelist",
                          "generated_at", "total_elapsed_s"]
 _NO_HOLDOUT_VARIANT_KEYS = ["name", "knobs", "days", "summary", "replay_meta"]
-_NO_HOLDOUT_JSON_SHA256 = "d8b6360bca73c3fba11024f41ce395d4ce0b3111203d540b3e8b72e04b11c93e"
+# re-pinned when replay summaries gained "waves" (null for a strategy without waves); nothing
+# else in the output changed
+_NO_HOLDOUT_JSON_SHA256 = "4826de40ed4743399ac180b78c6e176be48f24a5deebb745ec1de5deab2ebe6c"
 
 
 def test_spec_without_holdout_output_unchanged(tmp_path):
