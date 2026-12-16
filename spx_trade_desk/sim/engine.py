@@ -120,17 +120,18 @@ def window_minutes(strategy: Strategy, steps: int, bar_seconds: int) -> Tuple[in
     if "entry_window" not in cond:
         return DEFAULT_WINDOW[0], max(DEFAULT_WINDOW[0], min(DEFAULT_WINDOW[1], steps - 1))
     p = cond["entry_window"].params
-
-    def to_idx(hm: str) -> int:
-        h, m = hm.split(":")
-        minutes = int(h) * 60 + int(m)
-        # seconds-offset // bar_seconds gives the bar closing at/after hm at ANY granularity
-        # (the old minutes-based formula divided by bar_seconds//60, which is 0 on sub-minute bars).
-        return int((minutes - RTH_START_MIN) * 60 // bar_seconds) - 1
-
-    w0 = max(to_idx(p.get("start", "09:30")), 0)
-    w1 = min(to_idx(p.get("end", "15:30")), steps - 1)
+    w0 = max(hhmm_to_bar(p.get("start", "09:30"), bar_seconds), 0)
+    w1 = min(hhmm_to_bar(p.get("end", "15:30"), bar_seconds), steps - 1)
     return w0, max(w0, w1)
+
+
+def hhmm_to_bar(hm: str, bar_seconds: int) -> int:
+    """Index of the bar closing at ``hm`` (ET), unclamped. Seconds-offset // bar_seconds gives
+    the bar closing at/after hm at ANY granularity (the old minutes-based formula divided by
+    bar_seconds//60, which is 0 on sub-minute bars)."""
+    h, m = hm.split(":")
+    minutes = int(h) * 60 + int(m)
+    return int((minutes - RTH_START_MIN) * 60 // bar_seconds) - 1
 
 
 def vix_map(model: CalibratedModel, sigma_col: np.ndarray) -> np.ndarray:
@@ -224,6 +225,89 @@ def _ensure_source(model: CalibratedModel, cfg: SimRunConfig, source: Optional[P
                         atm_vix1d_ratio=model.pricing.atm_vix1d_ratio)
 
 
+def candidate_widths(cond: dict, step: float) -> np.ndarray:
+    """Spread widths the scan tries, ascending (``extract_conditions`` bounds on the grid)."""
+    return np.arange(int(np.ceil(cond["wmin"] / step)) * step, cond["wmax"] + step / 2, step)
+
+
+@dataclass
+class BarQuote:
+    """One bar's entry-scan inputs for every path: put mids, bid/ask, the per-strike short
+    mask (delta band and ``short_distance``) and the per-path VIX gate."""
+    put: np.ndarray
+    bid: np.ndarray
+    ask: np.ndarray
+    short_ok: np.ndarray
+    vok: np.ndarray
+
+
+def bar_quote(model, source: PriceSource, cond: dict, paths, ladder: np.ndarray, t: int,
+              tau_bar: Optional[np.ndarray], vix_series: Optional[np.ndarray]) -> BarQuote:
+    """Quote bar ``t`` for all paths, as ``generate_candidates`` filters before ranking.
+    ``tau_bar`` is ``bar_tau_minutes`` (needed only with ``short_distance``)."""
+    n = paths.spots.shape[0]
+    q_t = source.quote(t, paths.spots[:, t:t + 1], ladder, paths.sigmas[:, t:t + 1])
+    put, hs = q_t.mid, q_t.half_spread
+    bid, ask = put - hs, put + hs
+    adelta = np.abs(q_t.delta)
+    short_ok = (adelta >= cond["dmin"]) & (adelta <= cond["dmax"])
+    dist = cond["distance"]
+    if dist is not None:                                   # live: filtered before ranking
+        spot_t = paths.spots[:, t:t + 1]
+        v1d = np.asarray(source.vix1d(t, paths.sigmas[:, t]), dtype=float).reshape(n, 1)
+        d = distance_sd(spot_t, ladder[None, :], v1d, tau_bar[t])
+        short_ok = short_ok & passes_distance(d, spot_t - ladder[None, :], dist)
+    if cond["vix"] is not None:
+        from spx_trade_desk.strategy.engine import _passes_bucket, _bucket_params   # same bucket semantics
+        op, lo, hi = _bucket_params(cond["vix"], "vix")
+        if vix_series is not None:                         # one real VIX for every path
+            vok = np.full(n, bool(_passes_bucket(float(vix_series[t]), op, lo, hi)))
+        else:
+            v = vix_map(model, paths.sigmas[:, t])
+            vok = _passes_bucket(v, op, lo, hi)
+    else:
+        vok = np.ones(n, dtype=bool)
+    return BarQuote(put=put, bid=bid, ask=ask, short_ok=short_ok, vok=vok)
+
+
+def pick_best(bq: BarQuote, cand: np.ndarray, widths_all: np.ndarray, step: float, cond: dict,
+              held: Optional[np.ndarray] = None):
+    """Richest passing ``credit_mid`` per path among ``cand`` paths (ties: the first width,
+    then the sort order, as ``generate_candidates``). ``held`` (n, M) drops spreads with a
+    leg on a held strike. Returns ``(best_cm, best_cc, best_long_idx, best_width)``;
+    ``best_cm`` is -inf where a path has no candidate."""
+    put, bid, ask, short_ok = bq.put, bq.bid, bq.ask, bq.short_ok
+    n = put.shape[0]
+    best_cm = np.full(n, -np.inf)
+    best_cc = np.zeros(n)
+    best_s = np.full(n, -1, dtype=np.int32)
+    best_w = np.zeros(n)
+    n_strikes = put.shape[1]
+    for w in widths_all:
+        off = int(round(w / step))
+        if off <= 0 or off >= n_strikes:
+            continue
+        # bull put: SHORT at the higher strike (i+off), LONG at the lower (i)
+        cm = put[:, off:] - put[:, :-off]                  # credit mid = put[short]-put[long] >= 0
+        cc = bid[:, off:] - ask[:, :-off]                  # nat: sell short at bid, buy long at ask
+        ok = (cand[:, None] & short_ok[:, off:]
+              & (cm >= cond["cmin"]) & (cm <= cond["cmax"]))
+        if held is not None:                               # no leg on another open spread's strike
+            ok &= ~held[:, off:] & ~held[:, :-off]
+        if not ok.any():
+            continue
+        rows, cols = np.nonzero(ok)
+        vals = cm[rows, cols]
+        order = np.argsort(vals)                           # ascending; later wins ties? use >:
+        for r, c, v in zip(rows[order], cols[order], vals[order]):
+            if v > best_cm[r]:
+                best_cm[r] = v
+                best_cc[r] = cc[r, c]
+                best_s[r] = c                     # best_s = LONG index (low strike)
+                best_w[r] = w
+    return best_cm, best_cc, best_s, best_w
+
+
 def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               paths, ladder: np.ndarray, per_path_start=None, k: Optional[float] = None,
               source: Optional[PriceSource] = None,
@@ -288,60 +372,17 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
     # ---- engine mode: per-minute scan over the window, same semantics as generate_candidates ----
     # Enabled trend/pmove/RSI gates are rejected up front in _reject_unsupported_strategy,
     # so no trend series is computed here (nothing is silently skipped).
-    widths_all = np.arange(int(np.ceil(cond["wmin"] / step)) * step, cond["wmax"] + step / 2, step)
-    dist = cond["distance"]
-    tau_bar = bar_tau_minutes(steps, bar_secs) if dist is not None else None
-    best_cm = np.full(n, -np.inf)
-    best_cc = np.zeros(n)
-    best_s = np.full(n, -1, dtype=np.int32)
-    best_w = np.zeros(n)
+    widths_all = candidate_widths(cond, step)
+    tau_bar = bar_tau_minutes(steps, bar_secs) if cond["distance"] is not None else None
     for t in range(int(max(w0, int(starts.min()))), w1 + 1):
         todo = (~entered) & (starts <= t)
         if not todo.any():
             continue
-        q_t = source.quote(t, paths.spots[:, t:t + 1], ladder, paths.sigmas[:, t:t + 1])
-        put, hs = q_t.mid, q_t.half_spread
-        bid, ask = put - hs, put + hs
-        adelta = np.abs(q_t.delta)
-        short_ok = (adelta >= cond["dmin"]) & (adelta <= cond["dmax"])
-        if dist is not None:                                   # live: filtered before ranking
-            spot_t = paths.spots[:, t:t + 1]
-            v1d = np.asarray(source.vix1d(t, paths.sigmas[:, t]), dtype=float).reshape(n, 1)
-            d = distance_sd(spot_t, ladder[None, :], v1d, tau_bar[t])
-            short_ok = short_ok & passes_distance(d, spot_t - ladder[None, :], dist)
-        if cond["vix"] is not None:
-            from spx_trade_desk.strategy.engine import _passes_bucket, _bucket_params   # same bucket semantics
-            op, lo, hi = _bucket_params(cond["vix"], "vix")
-            if vix_series is not None:                         # one real VIX for every path
-                vok = np.full(n, bool(_passes_bucket(float(vix_series[t]), op, lo, hi)))
-            else:
-                v = vix_map(model, paths.sigmas[:, t])
-                vok = _passes_bucket(v, op, lo, hi)
-        else:
-            vok = np.ones(n, dtype=bool)
-        cand = todo & vok
+        bq = bar_quote(model, source, cond, paths, ladder, t, tau_bar, vix_series)
+        cand = todo & bq.vok
         if not cand.any():
             continue
-        for w in widths_all:
-            off = int(round(w / step))
-            if off <= 0 or off >= len(ladder):
-                continue
-            # bull put: SHORT at the higher strike (i+off), LONG at the lower (i)
-            cm = put[:, off:] - put[:, :-off]                  # credit mid = put[short]-put[long] >= 0
-            cc = bid[:, off:] - ask[:, :-off]                  # nat: sell short at bid, buy long at ask
-            ok = (cand[:, None] & short_ok[:, off:]
-                  & (cm >= cond["cmin"]) & (cm <= cond["cmax"]))
-            if not ok.any():
-                continue
-            rows, cols = np.nonzero(ok)
-            vals = cm[rows, cols]
-            order = np.argsort(vals)                           # ascending; later wins ties? use >:
-            for r, c, v in zip(rows[order], cols[order], vals[order]):
-                if v > best_cm[r]:
-                    best_cm[r] = v
-                    best_cc[r] = cc[r, c]
-                    best_s[r] = c                     # best_s = LONG index (low strike)
-                    best_w[r] = w
+        best_cm, best_cc, best_s, best_w = pick_best(bq, cand, widths_all, step, cond)
         # commit the per-minute winners (best_s is the LONG index):
         newly = todo & np.isfinite(best_cm) & (best_cm > -np.inf)
         newly &= ~entered
@@ -360,8 +401,6 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
                 for j in r_ok:
                     fill[j] = entry_fill_credit(cfg, float(best_cm[j]), float(best_cc[j]))
                 theo[r_ok] = best_cm[r_ok]
-            best_cm[r] = -np.inf   # clear per-minute best (entered + unaffordable alike)
-        # (best_* state is reused next minute only for still-unentered paths)
     return EntryState(entered, entry_minute, short_idx, long_idx, width, qty, fill, theo)
 
 
@@ -385,6 +424,24 @@ class TrialResult:
     pnl: float                          # net of commission
     mtm: Optional[np.ndarray] = None
     commission: float = 0.0             # entry legs + stop/take-profit exit legs, $
+    trades: Optional[List["WaveTrade"]] = None   # wave strategies: every spread, entry order
+
+
+@dataclass
+class WaveTrade:
+    """One spread opened by a wave (``wave`` is 1-based); prices per spread, P&L in $."""
+    wave: int
+    entry_minute: int
+    exit_minute: int
+    exit_reason: str
+    short_strike: float
+    long_strike: float
+    width: float
+    qty: int
+    fill_credit: float
+    exit_debit: float
+    pnl: float                          # net of commission
+    commission: float
 
 
 def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
@@ -396,9 +453,39 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
     processes must not read the calibration themselves); None resolves it here."""
     n, steps = paths.spots.shape
     source = _ensure_source(model, cfg, source, steps)
+    rules = exit_inputs(cfg, strategy, paths, sl_multiplier, costs)
+    out: List[TrialResult] = []
+    for p in range(n):
+        if not entry.entered[p]:
+            out.append(TrialResult(entered=False, entry_minute=-1, exit_minute=-1,
+                                   exit_reason="never", short_strike=0.0, long_strike=0.0,
+                                   width=0.0, qty=0, fill_credit=0.0, exit_debit=0.0, pnl=0.0))
+            continue
+        out.append(trade_exit(source, paths, ladder, rules, p, int(entry.short_idx[p]),
+                              int(entry.long_idx[p]), float(entry.fill_credit[p]),
+                              int(entry.qty[p]), int(entry.entry_minute[p]),
+                              float(entry.width[p])))
+    return out
+
+
+@dataclass(frozen=True)
+class ExitInputs:
+    """A run's exit inputs, resolved once: stop multiple, take-profit fraction, bar lows for
+    the extreme stop check, the stop fill mode and the costs."""
+    mult: float
+    tp_pct: Optional[float]
+    lows: Optional[np.ndarray]
+    fill_at_mark: bool
+    c_open: float
+    c_close: float
+    slip: float
+
+
+def exit_inputs(cfg: SimRunConfig, strategy: Strategy, paths,
+               sl_multiplier: Optional[float] = None,
+               costs: Optional[Costs] = None) -> ExitInputs:
     c_open, c_close, slip, _ = costs if costs is not None else resolve_costs(cfg)
     lows = getattr(paths, "lows", None) if cfg.stop_check == "extreme" else None
-    fill_at_mark = cfg.stop_fill == "mark"
     if sl_multiplier is None:
         sl = strategy.exit_rules.stop_loss
         mult = float(sl.multiplier) if sl is not None else float("inf")
@@ -406,64 +493,59 @@ def run_exits(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         mult = float(sl_multiplier)
     tp = strategy.exit_rules.take_profit
     tp_pct = float(tp.value) if (tp is not None and tp.mode == "pct_credit") else None
+    return ExitInputs(mult=mult, tp_pct=tp_pct, lows=lows, fill_at_mark=cfg.stop_fill == "mark",
+                     c_open=c_open, c_close=c_close, slip=slip)
 
-    out: List[TrialResult] = []
-    rows = np.arange(n)
-    for p in range(n):
-        if not entry.entered[p]:
-            out.append(TrialResult(entered=False, entry_minute=-1, exit_minute=-1,
-                                   exit_reason="never", short_strike=0.0, long_strike=0.0,
-                                   width=0.0, qty=0, fill_credit=0.0, exit_debit=0.0, pnl=0.0))
-            continue
-        si, li = int(entry.short_idx[p]), int(entry.long_idx[p])
-        spread_width = float(ladder[si] - ladder[li])          # a vertical never costs more to close
-        fc = float(entry.fill_credit[p])
-        qty = int(entry.qty[p])
-        stop_level = fc * mult
-        tp_price = fc * tp_pct if tp_pct is not None else None
-        t0 = int(entry.entry_minute[p])
-        mtm = np.full(steps, np.nan)
-        exit_t, exit_reason, exit_debit = -1, "expired", 0.0
-        active = True
-        for t in range(t0, steps):
-            put = source.mark(t, paths.spots[p, t], ladder, paths.sigmas[p, t])
-            mark = float(put[si] - put[li])                    # mid mark of the spread
-            mtm[t] = (fc - mark) * qty * 100.0
-            if t == t0:
-                continue                                       # no exit on the entry bar
-            if stop_level < float("inf"):
-                check = mark
-                if lows is not None and lows[p, t] < paths.spots[p, t]:
-                    put_lo = source.mark(t, lows[p, t], ladder, paths.sigmas[p, t])
-                    check = max(mark, float(put_lo[si] - put_lo[li]))   # the bar's worst mark
-                if check >= stop_level:
-                    exit_t, exit_reason = t, "stop"
-                    # legacy: trigger + stop_extra, exactly; "mark": a gap fills at the gap;
-                    # either way capped at the spread width (expiry caps at intrinsic)
-                    exit_debit = min(spread_width,
-                                     (max(stop_level, check) if fill_at_mark else stop_level) + slip)
-                    break
-            if tp_price is not None and mark <= tp_price:
-                exit_t, exit_reason = t, "take_profit"
-                exit_debit = tp_price
+
+def trade_exit(source: PriceSource, paths, ladder: np.ndarray, rules: ExitInputs, p: int,
+               si: int, li: int, fc: float, qty: int, t0: int, width: float) -> TrialResult:
+    """One spread on path ``p`` entered at bar ``t0`` (short/long ladder indices ``si``/``li``,
+    fill credit ``fc``): marks it bar by bar to its stop, take profit or expiry."""
+    steps = paths.spots.shape[1]
+    lows, fill_at_mark, slip = rules.lows, rules.fill_at_mark, rules.slip
+    spread_width = float(ladder[si] - ladder[li])          # a vertical never costs more to close
+    stop_level = fc * rules.mult
+    tp_price = fc * rules.tp_pct if rules.tp_pct is not None else None
+    mtm = np.full(steps, np.nan)
+    exit_t, exit_reason, exit_debit = -1, "expired", 0.0
+    for t in range(t0, steps):
+        put = source.mark(t, paths.spots[p, t], ladder, paths.sigmas[p, t])
+        mark = float(put[si] - put[li])                    # mid mark of the spread
+        mtm[t] = (fc - mark) * qty * 100.0
+        if t == t0:
+            continue                                       # no exit on the entry bar
+        if stop_level < float("inf"):
+            check = mark
+            if lows is not None and lows[p, t] < paths.spots[p, t]:
+                put_lo = source.mark(t, lows[p, t], ladder, paths.sigmas[p, t])
+                check = max(mark, float(put_lo[si] - put_lo[li]))   # the bar's worst mark
+            if check >= stop_level:
+                exit_t, exit_reason = t, "stop"
+                # legacy: trigger + stop_extra, exactly; "mark": a gap fills at the gap;
+                # either way capped at the spread width (expiry caps at intrinsic)
+                exit_debit = min(spread_width,
+                                 (max(stop_level, check) if fill_at_mark else stop_level) + slip)
                 break
-            if t == steps - 1:
-                Ks, Kl = float(ladder[si]), float(ladder[li])
-                exit_debit = max(Ks - paths.spots[p, t], 0.0) - max(Kl - paths.spots[p, t], 0.0)
-                exit_t = t
-                break
-        commission = c_open * 2 * qty                          # 2 legs at entry
-        if exit_reason in ("stop", "take_profit"):
-            commission += c_close * 2 * qty                    # expiry cash-settles: no exit legs
-        pnl = (fc - exit_debit) * qty * 100.0 - commission
-        if exit_reason == "expired" and exit_t == -1:
-            exit_t, exit_debit = steps - 1, 0.0                # single-bar edge: expiry, OTM
-        out.append(TrialResult(entered=True, entry_minute=t0, exit_minute=exit_t,
-                               exit_reason=exit_reason, short_strike=float(ladder[si]),
-                               long_strike=float(ladder[li]), width=float(entry.width[p]),
-                               qty=qty, fill_credit=fc, exit_debit=exit_debit, pnl=pnl, mtm=mtm,
-                               commission=commission))
-    return out
+        if tp_price is not None and mark <= tp_price:
+            exit_t, exit_reason = t, "take_profit"
+            exit_debit = tp_price
+            break
+        if t == steps - 1:
+            Ks, Kl = float(ladder[si]), float(ladder[li])
+            exit_debit = max(Ks - paths.spots[p, t], 0.0) - max(Kl - paths.spots[p, t], 0.0)
+            exit_t = t
+            break
+    commission = rules.c_open * 2 * qty                    # 2 legs at entry
+    if exit_reason in ("stop", "take_profit"):
+        commission += rules.c_close * 2 * qty              # expiry cash-settles: no exit legs
+    pnl = (fc - exit_debit) * qty * 100.0 - commission
+    if exit_reason == "expired" and exit_t == -1:
+        exit_t, exit_debit = steps - 1, 0.0                # single-bar edge: expiry, OTM
+    return TrialResult(entered=True, entry_minute=t0, exit_minute=exit_t,
+                       exit_reason=exit_reason, short_strike=float(ladder[si]),
+                       long_strike=float(ladder[li]), width=width,
+                       qty=qty, fill_credit=fc, exit_debit=exit_debit, pnl=pnl, mtm=mtm,
+                       commission=commission)
 
 
 def run_cell(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
@@ -473,6 +555,12 @@ def run_cell(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
              costs: Optional[Costs] = None,
              vix_series: Optional[np.ndarray] = None) -> List[TrialResult]:
     source = _ensure_source(model, cfg, source, paths.spots.shape[1])
+    if strategy.waves:
+        if k is not None:
+            raise ValueError("dynamic k is not supported with waves")
+        from spx_trade_desk.sim.waves import run_waves   # waves builds on this module
+        return run_waves(model, cfg, strategy, paths, ladder, source=source, costs=costs,
+                         vix_series=vix_series, sl_multiplier=sl_multiplier)
     entry = run_entry(model, cfg, strategy, paths, ladder, k=k, source=source,
                       vix_series=vix_series)
     return run_exits(model, cfg, strategy, paths, ladder, entry,
