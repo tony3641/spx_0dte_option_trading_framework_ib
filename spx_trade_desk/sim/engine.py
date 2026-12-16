@@ -22,10 +22,12 @@ import numpy as np
 
 from spx_trade_desk.sim import fillcal
 from spx_trade_desk.sim.calibrate import CalibratedModel
+from spx_trade_desk.sim.clock import bar_tau_minutes
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.sim.price_source import PriceSource, ZModelSource
 from spx_trade_desk.sim.pricing import combo_fill_credit, tick_floor
 from spx_trade_desk.sim.pricing_model import build_pricing_model
+from spx_trade_desk.strategy.distance import distance_sd, passes_distance
 from spx_trade_desk.strategy.models import Condition, Strategy
 
 RTH_START_MIN = 570          # 09:30
@@ -92,7 +94,7 @@ def extract_conditions(strategy: Strategy) -> dict:
     _reject_unsupported_strategy(strategy)
     cond = {c.kind: c for c in strategy.conditions if c.enabled}
     out = dict(dmin=0.05, dmax=0.35, wmin=5.0, wmax=50.0, cmin=0.0, cmax=float("inf"),
-               vix=None, trend=None)
+               vix=None, trend=None, distance=None)
     if "short_delta" in cond:
         p = cond["short_delta"].params
         out["dmin"] = _num(p, "min") if _num(p, "min") is not None else 0.05
@@ -107,6 +109,8 @@ def extract_conditions(strategy: Strategy) -> dict:
         out["cmax"] = _num(p, "max") if _num(p, "max") is not None else float("inf")
     if "volatility" in cond and cond["volatility"].params.get("vix_enabled"):
         out["vix"] = cond["volatility"].params
+    if "short_distance" in cond:                       # min_sd / max_sd / min_points
+        out["distance"] = dict(cond["short_distance"].params)
     return out
 
 
@@ -216,7 +220,8 @@ def _ensure_source(model: CalibratedModel, cfg: SimRunConfig, source: Optional[P
         if src_steps is not None and int(src_steps) != int(steps):
             raise ValueError(f"price source has {src_steps} steps but the paths have {steps}")
         return source
-    return ZModelSource(build_pricing_model(model, cfg), steps, BAR_SECONDS_GET(cfg))
+    return ZModelSource(build_pricing_model(model, cfg), steps, BAR_SECONDS_GET(cfg),
+                        atm_vix1d_ratio=model.pricing.atm_vix1d_ratio)
 
 
 def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
@@ -224,7 +229,12 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
               source: Optional[PriceSource] = None,
               vix_series: Optional[np.ndarray] = None) -> EntryState:
     """``vix_series`` (steps,) is a real per-bar VIX (replay): the VIX gate reads it at the
-    bar instead of mapping each path's sigma through ``vix_map`` (Monte Carlo, the default)."""
+    bar instead of mapping each path's sigma through ``vix_map`` (Monte Carlo, the default).
+
+    An enabled ``short_distance`` masks short strikes before the ranking, like the live
+    ``generate_candidates``: d = ``distance_sd(spot, K, source.vix1d(t, sigma), tau)`` with
+    tau = ``bar_tau_minutes``[t]; a NaN VIX1D (or tau <= 0) fails every strike that bar.
+    Without it ``source.vix1d`` is never called."""
     n, steps = paths.spots.shape
     source = _ensure_source(model, cfg, source, steps)
     bar_secs = BAR_SECONDS_GET(cfg)
@@ -279,6 +289,8 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
     # Enabled trend/pmove/RSI gates are rejected up front in _reject_unsupported_strategy,
     # so no trend series is computed here (nothing is silently skipped).
     widths_all = np.arange(int(np.ceil(cond["wmin"] / step)) * step, cond["wmax"] + step / 2, step)
+    dist = cond["distance"]
+    tau_bar = bar_tau_minutes(steps, bar_secs) if dist is not None else None
     best_cm = np.full(n, -np.inf)
     best_cc = np.zeros(n)
     best_s = np.full(n, -1, dtype=np.int32)
@@ -292,6 +304,11 @@ def run_entry(model: CalibratedModel, cfg: SimRunConfig, strategy: Strategy,
         bid, ask = put - hs, put + hs
         adelta = np.abs(q_t.delta)
         short_ok = (adelta >= cond["dmin"]) & (adelta <= cond["dmax"])
+        if dist is not None:                                   # live: filtered before ranking
+            spot_t = paths.spots[:, t:t + 1]
+            v1d = np.asarray(source.vix1d(t, paths.sigmas[:, t]), dtype=float).reshape(n, 1)
+            d = distance_sd(spot_t, ladder[None, :], v1d, tau_bar[t])
+            short_ok = short_ok & passes_distance(d, spot_t - ladder[None, :], dist)
         if cond["vix"] is not None:
             from spx_trade_desk.strategy.engine import _passes_bucket, _bucket_params   # same bucket semantics
             op, lo, hi = _bucket_params(cond["vix"], "vix")

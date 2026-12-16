@@ -463,3 +463,48 @@ def test_a_fully_missing_session_is_excluded_and_warned(tmp_path):
     assert res.meta["excluded"][TUE.isoformat()] == "spx bars 0/390"
     assert res.meta["days_total"] == len(WEEK)
     assert any("no SPX bars" in w and TUE.isoformat() in w for w in res.meta["warnings"])
+
+
+def test_replay_distance_uses_raw_vix1d(tmp_path, monkeypatch):
+    """The source anchors ATM on a 30-minute VIX1D EMA, but the distance condition reads the
+    raw print: VIX1D drops from 30 to 10 at 10:00, so the short entered at 10:00 passes the
+    floor under the raw 10 and would fail under the still-high EMA."""
+    from spx_trade_desk.sim import fillcal
+    from spx_trade_desk.sim.historical_source import HistoricalModelSource
+    from spx_trade_desk.strategy.distance import distance_sd
+
+    root = tmp_path / "history"
+    n = len(_stamps(MON, time(16, 0)))
+    entry = _bar_index(MON, "10:00")
+    vix1d = np.full(n, 30.0)
+    vix1d[entry:] = 10.0
+    _write_store(root, [_day_spec(MON, close=np.full(n, SPOT), vix1d=vix1d)])
+    real = fillcal.model_source
+    seen = []
+
+    def smoothed(bars, tables, cal=None, ema_min=0, bar_seconds=60):
+        src = real(bars, tables, cal, ema_min=30, bar_seconds=bar_seconds)
+        seen.append(src)
+        return src
+
+    monkeypatch.setattr(fillcal, "model_source", smoothed)
+    strat = Strategy(
+        name="MyStrategy", direction="bull_put",
+        conditions=[Condition(kind="short_delta", params={"min": 0.01, "max": 0.60}),
+                    Condition(kind="spread_width", params={"min": 10, "max": 20}),
+                    Condition(kind="credit", params={"min": 0.05}),
+                    Condition(kind="entry_window", params={"start": "10:00", "end": "10:00"}),
+                    Condition(kind="short_distance", params={"min_sd": 1.0})],
+        exit_rules=ExitRules(stop_loss=StopLoss(multiplier=2.0)), budget=None)
+    res = replay.run_replay(strat, _cfg(), MON, MON, history_root=root,
+                            library_root=tmp_path / "no_library")
+    row = _row(res, MON)
+    assert row["traded"] and row["entry_time"] == "10:00"
+    (src,) = seen
+    assert isinstance(src, HistoricalModelSource) and src.vix1d_ema_min == 30
+    ema = float(src.vix1d_atm[entry])
+    assert ema > 20.0                                     # the EMA still remembers 30
+    assert src.vix1d(entry, np.zeros(1))[0] == 10.0       # the raw print
+    tau = 390.0 - (entry + 1)                             # minutes after the 10:00 bar
+    assert distance_sd(SPOT, row["short"], 10.0, tau) >= 1.0
+    assert distance_sd(SPOT, row["short"], ema, tau) < 1.0

@@ -342,7 +342,7 @@ def test_ema_zero_identical():
     day = _day(vix)
     plain = HistoricalModelSource(day, _tables(), None)
     zero = HistoricalModelSource(day, _tables(), None, vix1d_ema_min=0)
-    assert np.array_equal(plain.vix1d, zero.vix1d)
+    assert np.array_equal(plain.vix1d_atm, zero.vix1d_atm)
     ladder = np.arange(4200.0, 4400.0, 5.0)
     for t in range(0, 390, 7):
         s = float(day.close[t])
@@ -359,8 +359,8 @@ def test_ema_is_causal_and_seeded_with_the_first_print():
     bumped = vix.copy()
     bumped[200:] += 10.0                                       # the future moves ...
     later = HistoricalModelSource(_day(bumped), _tables(), None, vix1d_ema_min=15)
-    assert np.array_equal(src.vix1d[:200], later.vix1d[:200])  # ... the past does not
-    assert later.vix1d[200] > src.vix1d[200]
+    assert np.array_equal(src.vix1d_atm[:200], later.vix1d_atm[:200])  # ... the past does not
+    assert later.vix1d_atm[200] > src.vix1d_atm[200]
 
 
 # ------------------------------------------------------------------------------ report / CLI

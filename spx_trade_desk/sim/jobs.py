@@ -255,7 +255,12 @@ def execute_pipeline(cfg: SimRunConfig, bars: BarSeries, progress_cb: Callable,
     run_warnings.extend(costs[3])
     cells = sweep_cells(cfg)
     n_chunks = (cfg.n_paths + cfg.chunk_size - 1) // cfg.chunk_size
-    source = ZModelSource(pricer, cfg.steps_per_day(), BAR_SECONDS[cfg.bar_size])
+    source = ZModelSource(pricer, cfg.steps_per_day(), BAR_SECONDS[cfg.bar_size],
+                          atm_vix1d_ratio=model.pricing.atm_vix1d_ratio)
+    if source.vix1d_warning and any(
+            c.kind == "short_distance" and c.enabled
+            for st in [strat] + children for c in st.conditions):
+        run_warnings.append(source.vix1d_warning)
     payloads = chunk_payloads(cfg, model, strat, children, ladder, source, cells,
                               n_chunks, spot0, costs)
     workers = resolve_workers(cfg, len(payloads))
