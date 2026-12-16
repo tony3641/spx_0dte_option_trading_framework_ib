@@ -233,6 +233,42 @@ def test_aggregate_mtm_is_nan_before_the_first_entry():
     assert not np.isnan(r.mtm[_bar("09:35"):]).any()
 
 
+def test_aggregate_mtm_carries_realized_losses_into_the_drawdown():
+    from spx_trade_desk.sim.risk import intraday_max_dd
+    # wave 1 stops at bar 3; wave 2 enters at 09:40 and marks lower as spot drifts down
+    waves = [WaveSpec("09:31", "09:35", max_lots=5), WaveSpec("09:40", "09:50", max_lots=5)]
+    r = _run(_strategy(waves), {0: 5000.0, 3: 4980.0, 12: 4975.0})
+    w1, w2 = r.trades
+    assert w1.exit_reason == "stop" and w1.pnl < 0 and w2.exit_reason == "expired"
+    # between the spreads the curve holds wave 1's realized loss (not 0)
+    assert (r.mtm[w1.exit_minute + 1:w2.entry_minute] == w1.pnl).all()
+    # while wave 2 is open, its own mark adds to that loss
+    w2_mtm = r.mtm[w2.entry_minute:w2.exit_minute + 1] - w1.pnl
+    w2_low = float(w2_mtm.min())
+    assert w2_low < 0
+    after = r.mtm[w1.exit_minute + 1:]
+    assert float(np.nanmin(after)) == pytest.approx(w1.pnl + w2_low)
+    # the drawdown sees the combined loss, more than wave 1's alone
+    assert intraday_max_dd(r.mtm) >= float(r.mtm[0]) - (w1.pnl + w2_low) - 1e-9
+    assert intraday_max_dd(r.mtm[w1.exit_minute + 1:]) == pytest.approx(-w2_low)
+    assert np.isnan(r.mtm[w2.exit_minute + 1:]).all()
+
+
+def test_aggregate_mtm_matches_the_single_trade_convention():
+    one = _run(_strategy([WaveSpec("09:31", "09:40")]), {0: 5000.0, 3: 4980.0})
+    tr = one.trades[0]
+    assert tr.exit_reason == "stop"
+    assert np.isnan(one.mtm[tr.exit_minute + 1:]).all()            # NaN tail after the last exit
+    assert not np.isnan(one.mtm[tr.entry_minute:tr.exit_minute + 1]).any()
+    # identical to the legacy run_exits curve for the same spread
+    legacy = _strategy([])
+    legacy.conditions.append(Condition(kind="entry_window", params={"start": "09:31", "end": "09:40"}))
+    cfg = _cfg()
+    ref = run_cell(None, cfg, legacy, _paths({0: 5000.0, 3: 4980.0}), LADDER,
+                   source=StubSource(), costs=resolve_costs(cfg))[0]
+    assert np.array_equal(one.mtm, ref.mtm, equal_nan=True)
+
+
 def test_run_cell_dispatches_waves_and_refuses_dynamic_k():
     s = _strategy([WaveSpec("09:31", "09:40")])
     cfg = _cfg()

@@ -156,7 +156,10 @@ def run_waves(model, cfg: SimRunConfig, strategy: Strategy, paths, ladder: np.nd
 def _aggregate(trades: List[WaveTrade], mtms: List[np.ndarray], steps: int) -> TrialResult:
     """The path's day: first entry, last exit, "stop" if any spread stopped, summed qty, P&L
     and commission, the qty-weighted fill credit and exit debit, the first spread's strikes,
-    and the summed mark-to-market (NaN before the first entry)."""
+    and the day's mark-to-market: at bar t the realized P&L of the spreads that exited before
+    t plus the mark of the spreads open at t (a spread's own curve through its exit bar, as
+    ``trade_exit`` records it); NaN before the first entry and after the last exit, the
+    single-trade convention."""
     if not trades:
         return TrialResult(entered=False, entry_minute=-1, exit_minute=-1, exit_reason="never",
                            short_strike=0.0, long_strike=0.0, width=0.0, qty=0,
@@ -167,8 +170,13 @@ def _aggregate(trades: List[WaveTrade], mtms: List[np.ndarray], steps: int) -> T
     first = trades[0]
     last = max(trades, key=lambda tr: (tr.exit_minute, tr.entry_minute, tr.wave))
     qty = sum(tr.qty for tr in trades)
-    mtm = np.nansum(np.vstack(mtms), axis=0)
+    mtm = np.zeros(steps)
+    for tr, m in zip(trades, mtms):
+        e = tr.exit_minute
+        mtm[tr.entry_minute:e + 1] += m[tr.entry_minute:e + 1]
+        mtm[e + 1:] += tr.pnl                                  # realized once it has closed
     mtm[:first.entry_minute] = np.nan
+    mtm[last.exit_minute + 1:] = np.nan
     return TrialResult(
         entered=True, entry_minute=first.entry_minute, exit_minute=last.exit_minute,
         exit_reason="stop" if any(tr.exit_reason == "stop" for tr in trades) else last.exit_reason,
