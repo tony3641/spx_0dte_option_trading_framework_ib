@@ -366,11 +366,50 @@ def _vix_variant_spec():
 def test_replay_refuses_vix_knob_variants_without_minute_vix(tmp_path, capsys):
     root = tmp_path / "history"
     _write_history(root)                                         # SPX and VIX1D, no VIX
-    with pytest.raises(ValueError, match="1-minute VIX"):
+    with pytest.raises(ValueError) as exc:
         tune.run_experiment(_vix_variant_spec(), str(tmp_path / "out"),
                             strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
                             history_root=root, library_root=tmp_path / "no_library")
+    msg = str(exc.value)
+    assert "1-minute VIX" in msg
+    assert "variant(s) calm_only enable the VIX gate" in msg     # the variant that turns it on
     assert not os.path.exists(tmp_path / "out")                  # refused before any compute
+
+
+def test_replay_allows_vix_knobs_that_leave_the_gate_off_without_minute_vix(tmp_path):
+    """A volatility.* knob that leaves the gate off needs no 1-minute VIX: turning the gate
+    off on an ungated strategy (or setting op while it stays off) is a real variant, not a
+    silently-off gate."""
+    root = tmp_path / "history"
+    _write_history(root)                                         # SPX and VIX1D, no VIX
+    spec = _replay_spec()
+    spec["variants"] = [{"name": "gate_off", "knobs": {"volatility.vix_enabled": False}},
+                        {"name": "op_only", "knobs": {"volatility.vix_op": "below"}}]
+    res = tune.run_experiment(spec, str(tmp_path / "out"),
+                              strategies={"MyStrategy": _replay_strategy()}, log=_QUIET,
+                              history_root=root, library_root=tmp_path / "no_library")
+    assert [p["name"] for p in res["variants"]] == ["baseline", "gate_off", "op_only"]
+    assert all(p["replay_meta"]["vix_gate_unavailable_days"] == 0 for p in res["variants"])
+
+
+def test_replay_vix_refusal_names_the_gated_baseline_not_a_disabling_variant(tmp_path):
+    """With the baseline gated, a variant that turns the gate off does not change the reason
+    for the refusal: the baseline's own gate would run ungated on days without VIX."""
+    root = tmp_path / "history"
+    _write_history(root)
+    gated = _replay_strategy()
+    gated.conditions.append(type(gated.conditions[0])(
+        kind="volatility", enabled=True,
+        params={"vix_enabled": True, "vix_op": "below", "vix_value": 20.0}))
+    spec = _replay_spec()
+    spec["variants"] = [{"name": "gate_off", "knobs": {"volatility.vix_enabled": False}}]
+    with pytest.raises(ValueError) as exc:
+        tune.run_experiment(spec, str(tmp_path / "out"),
+                            strategies={"MyStrategy": gated}, log=_QUIET,
+                            history_root=root, library_root=tmp_path / "no_library")
+    msg = str(exc.value)
+    assert "strategy 'MyStrategy' has an enabled VIX gate" in msg
+    assert "gate_off" not in msg and "set a volatility.* knob" not in msg
 
 
 def test_replay_refuses_a_vix_gated_strategy_without_minute_vix(tmp_path):

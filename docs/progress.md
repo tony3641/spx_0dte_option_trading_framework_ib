@@ -2,6 +2,14 @@
 
 All significant feature additions and bug fixes made to the SPX 0DTE GEX Dashboard.
 
+## Session: December 15, 2026 - Tune VIX refusal and stale Try values
+
+- **What changed:** two Tune-page fixes found while trying the Tune page on a history store without 1-minute VIX.
+  - **Replay tune refuses only variants that really gate on VIX** (`sim/tune.py` `_check_replay_vix`): it used to refuse any variant with a `volatility.*` knob when a day lacked 1-minute VIX, even a variant that sets `volatility.vix_enabled=False` (or an op/value while the gate stays off) on an ungated strategy. It now applies the knobs to each variant and checks `replay.has_vix_gate` on the baseline and every variant: the refusal fires only when the baseline or a variant ends with an enabled VIX gate, and the message names the gated baseline (`strategy 'MyStrategy' has an enabled VIX gate`) or the gated variants (`variant(s) X enable the VIX gate`). A `volatility.*` knob that leaves the gate off needs no VIX and tunes normally.
+  - **Removing a rule from the draft drops its tried values** (`static/js/lab-tune.js`): Try values for a rule no longer on the selected draft (for example the volatility condition deleted in the rule editor) were kept in the page state, so the Run count did not change and the job kept sending the orphaned knob. `onDraftChanged` now prunes Try values whose condition kind (or exit/budget rule) is not on the draft and updates the rules column, the Trying summary and the Run count; Budget, Take profit, Stop loss and the knobs of conditions the draft still has stay. A child draft's rules are unchanged (no Try controls).
+  - **Docs:** README's Tune and replay-tune paragraphs describe the rule-bound Try values and the narrower VIX refusal.
+- **Tests:** `tests/test_sim_tune.py` (a gate-off knob and an op-only knob on an ungated strategy run without 1-minute VIX; a gated baseline with a disabling variant names the baseline's gate; the existing variant refusal names the gating variant) and `tests/e2e/test_lab_tune_playwright.py` (removing the volatility rule through the rule editor drops its Try value, updates `Run 2 variants` to `Run 1 variant` and keeps the stop-loss try). Scoped run: `tests/test_sim_tune.py tests/test_lab_tune_job.py tests/test_tune_spec.py tests/test_ui_tokens.py tests/e2e/test_lab_tune_playwright.py -q` — 75 passed, 1 known environment failure (`test_sim_tune.py::test_runner_injects_overridden_strategy_without_touching_config_file`, needs a local `config/strategies.json`). The full suite was not run.
+
 ## Session: December 14, 2026 - Tune, costs, recent runs and the Strategy Lab guide
 
 - **What changed:** the Strategy Lab is complete: the Tune page and its job, the Costs and Check prices boxes of the Data & costs drawer, the Recent runs menu, and the help and documentation pass.

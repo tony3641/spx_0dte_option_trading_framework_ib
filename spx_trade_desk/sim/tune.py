@@ -454,22 +454,26 @@ def _replay_window(dataset: dict, history_root) -> tuple:
     return start, end
 
 
-def _check_replay_vix(spec: dict, strategy: Strategy, start: date, end: date,
-                      history_root) -> None:
+def _check_replay_vix(runs, start: date, end: date, history_root) -> None:
     """Refuse, before any compute, a replay whose VIX gate would be silently off: replay
-    skips the gate on a day without 1-minute VIX, so a ``volatility.*`` variant would run
-    as a copy of the baseline and a gated strategy would run ungated."""
+    skips the gate on a day without 1-minute VIX, so the baseline or any variant that ends
+    with an enabled VIX gate would run ungated on those days. ``runs`` is [(name, knobs,
+    strategy)] with the baseline first. A ``volatility.*`` knob that leaves the gate off
+    (for example ``volatility.vix_enabled=False`` on a strategy without the gate, or
+    turning it off) needs no VIX and is allowed."""
     from spx_trade_desk.sim import history, replay
-    knobbed = [v["name"] for v in spec["variants"]
-               if any(k.startswith("volatility.") for k in (v.get("knobs") or {}))]
-    gated = replay.has_vix_gate(strategy)
-    if not knobbed and not gated:
+    baseline = runs[0][2]
+    gated_baseline = replay.has_vix_gate(baseline)
+    gated_variants = [name for name, _knobs, strat in runs[1:] if replay.has_vix_gate(strat)]
+    if not gated_baseline and not gated_variants:
         return
     missing = history.days_without("VIX", start, end, history_root)
     if not missing:
         return
-    why = (f"variant(s) {', '.join(knobbed)} set a volatility.* knob" if knobbed
-           else f"strategy {strategy.name!r} has an enabled VIX gate")
+    if gated_baseline:
+        why = f"strategy {baseline.name!r} has an enabled VIX gate"
+    else:
+        why = f"variant(s) {', '.join(gated_variants)} enable the VIX gate"
     raise ValueError(
         f"{why}, but {len(missing)} day(s) in {start.isoformat()} .. {end.isoformat()} have "
         f"no 1-minute VIX in the history store (first: {missing[0].isoformat()}), and replay "
@@ -541,7 +545,7 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
         runs.append((v["name"], v.get("knobs") or {}, s))
     cfg = _replay_cfg(spec, name)
     start, end = _replay_window(spec.get("dataset") or {}, history_root)
-    _check_replay_vix(spec, baseline, start, end, history_root)
+    _check_replay_vix(runs, start, end, history_root)
     if smoke:
         log("note: --smoke has no effect on replay (it always runs every day in the window)")
 

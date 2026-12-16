@@ -186,7 +186,8 @@ hold-out guard.
   **One at a time** (each value against the baseline: the sum of the value counts — three values
   on one rule give three variants) or **Combine** (every combination: the product). A tune may
   run at most **60 variants** (`MAX_RUNS` in `sim/tune_spec.py`; above that Run is off with the
-  exact server wording). **Evaluate on**
+  exact server wording). A tried value belongs to a rule on the draft: removing that rule from
+  the draft drops its tried values, so the run count follows the draft. **Evaluate on**
   Replay (From/To real days) or Monte Carlo (data source, CSV path, paths — default 10,000 — and
   a ranking seed, default 42). The results table pins the baseline first, sorts by the tuned
   span, shows the change versus baseline and **tuned and held-out columns side by side**, marks
@@ -454,9 +455,11 @@ optional: the store's first and last day) the runner replays the baseline and th
 variant through the same real days instead (next section). A replay has no seed and no
 paths, so `--seed`, `--seeds` and `--n-paths` are refused, and so are the path and pricer
 stress dials (only `stop_extra`, `stop_slippage`, `tick_size` and `ladder_range_pct` apply),
-`--bar-size` and `--spot0`. A spec whose variant sets a `volatility.*` knob, or whose
-strategy has an enabled VIX gate, is refused when a day in the window has no 1-minute VIX
-(replay would run it with the gate off, so the variant would copy the baseline). The
+`--bar-size` and `--spot0`. A replay spec is refused when a day in the window has no
+1-minute VIX and the strategy or any variant would end with an enabled VIX gate (replay
+would skip that gate on those days); the message names the gated baseline strategy or the
+gated variants. A `volatility.*` knob that leaves the gate off (for example
+`volatility.vix_enabled=False` on a strategy without the gate) needs no VIX and is allowed. The
 runner prints each distinct replay warning and caveat once. A replay tune runs the parent
 strategy without its children (`replay run` replays the family). `results.csv`
 then has one row per run: `variant, total, y<YYYY>..., win_rate, max_dd, worst_day, stops,

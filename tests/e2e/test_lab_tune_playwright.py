@@ -778,8 +778,44 @@ def test_refused_tune_shows_the_servers_plain_message(env):
             "() => /1-minute VIX/.test(document.getElementById('labTnStatus').innerText)", timeout=30000)
         assert page.get_attribute("#labTnStatus", "data-tone") == "err"
         assert "Import 1-minute VIX" in _text(page, "#labTnStatus")
+        # The refusal names the baseline's own enabled VIX gate (the try is not a VIX knob).
+        assert "strategy 'MyStrategy' has an enabled VIX gate" in _text(page, "#labTnStatus")
         assert not page.is_visible("#labTnResults")
         assert not page.is_visible("#labTnJob")
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_removing_a_rule_drops_its_tried_values_and_updates_the_run_count(env):
+    """A Try value belongs to a rule on the draft: removing the rule (here the VIX gate)
+    drops its orphaned values so the Run button's count follows the draft and the job never
+    sends a knob whose rule is gone; other rules' tries stay."""
+    vix_gated = _strategy(extra=(("volatility", {"vix_enabled": True, "vix_op": "below",
+                                                  "vix_value": 25}),))
+    browser, page, errors = _open_tune(env, drafts=(vix_gated,))
+    try:
+        _add_try(page, "exit.stop_multiplier", [4])
+        _add_try(page, "volatility.vix_enabled", [False])
+        assert _text(page, "#labTnRun") == "Run 2 variants"
+        assert "VIX gate" in _text(page, "#labTnTries")
+
+        page.click("#labEditRules")
+        page.wait_for_selector("#labRulePanel #stratCondList li", state="visible")
+        cond = page.locator("#labRulePanel #stratCondList li", has_text="volatility")
+        assert cond.count() == 1
+        cond.locator("button:has-text('x')").click()
+        page.click("#labRuleDone")
+
+        page.wait_for_function(
+            "() => document.getElementById('labTnRun').textContent.trim() === 'Run 1 variant'",
+            timeout=10000)
+        tries = page.evaluate("() => LabTune.getTries()")
+        assert tries == [{"knob": "exit.stop_multiplier", "values": [4]}]
+        assert not page.locator('#labSummary button[data-try-toggle="volatility.vix_enabled"]').count()
+        assert page.locator('#labSummary [data-try-chip="exit.stop_multiplier"]').count() == 1
+        assert "VIX gate" not in _text(page, "#labTnTries")
+        assert not page.is_disabled("#labTnRun")
         assert not errors
     finally:
         browser.close()

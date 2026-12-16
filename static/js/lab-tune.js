@@ -268,6 +268,34 @@
         return a.length === b.length && a.every((k, i) => k === b[i]);
     }
 
+    // The rules column draws Try... only on rules the draft has (Budget, Take profit and Stop
+    // loss always exist; a condition's knobs exist while the draft has that condition). A tried
+    // value for a rule that was removed from the draft is orphaned: drop it so the Run count
+    // and the job's tries follow the draft instead of sending a knob whose rule is gone.
+    const CONDITION_KNOBS = {
+        short_delta: ['short_delta.min', 'short_delta.max'],
+        spread_width: ['spread_width.min', 'spread_width.max'],
+        credit: ['credit.min', 'credit.max'],
+        entry_window: ['entry_window.start', 'entry_window.end'],
+        volatility: ['volatility.vix_enabled', 'volatility.vix_op', 'volatility.vix_value'],
+    };
+    function applicableKnobs(strategy) {
+        const live = { budget: true, 'take_profit.pct': true, 'exit.stop_multiplier': true };
+        ((strategy && strategy.conditions) || []).forEach(c => {
+            (CONDITION_KNOBS[c && c.kind] || []).forEach(k => { live[k] = true; });
+        });
+        return live;
+    }
+    function pruneOrphanedTries() {
+        if (!draft || !draft.strategy || draft.strategy.parent_name) return;   // child: no Try controls
+        const live = applicableKnobs(draft.strategy);
+        let dropped = false;
+        Object.keys(knobValues).forEach(k => {
+            if (!live[k]) { delete knobValues[k]; dropped = true; }
+        });
+        if (dropped) emitTries();
+    }
+
     function numInput(id, fallback) {
         const raw = $(id).value.trim();
         if (raw === '') return fallback;
@@ -423,6 +451,7 @@
 
     function onDraftChanged(d) {
         draft = d;
+        pruneOrphanedTries();
         renderFamilyNotice();
         renderControls();
         renderStale();
