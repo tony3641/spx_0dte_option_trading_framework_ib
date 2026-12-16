@@ -588,8 +588,10 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
                          "held_out_dates": [d.isoformat() for d in held_out],
                          "notice": notice}
     span_summaries = ([None] * len(results) if span is None
-                      else [(holdout.summarize_span(r.days, span[0]),
-                             holdout.summarize_span(r.days, span[1]))
+                      else [(holdout.summarize_span(r.days, span[0], None, r.by_wave,
+                                                    r.n_waves),
+                             holdout.summarize_span(r.days, span[1], None, r.by_wave,
+                                                    r.n_waves))
                             for _, _, r in results])
     years = sorted({y for _, _, r in results for y in r.summary["by_year"]})
     rows = [_replay_row(v, r.summary, k, years, sums)

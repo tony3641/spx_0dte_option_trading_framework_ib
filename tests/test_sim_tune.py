@@ -536,6 +536,10 @@ def test_holdout_adds_spans_and_columns(tmp_path, monkeypatch):
             == base["summary"]["traded"])
     assert (base["summary_tuned"]["total"] + base["summary_held_out"]["total"]
             == pytest.approx(base["summary"]["total"]))
+    for payload in results["variants"]:                  # no waves: no per-wave tables
+        assert payload["summary"]["waves"] is None
+        assert payload["summary_tuned"]["waves"] is None
+        assert payload["summary_held_out"]["waves"] is None
 
     with open(tmp_path / "out" / "results.csv", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
@@ -547,6 +551,32 @@ def test_holdout_adds_spans_and_columns(tmp_path, monkeypatch):
         assert float(row["tuned_total"]) == pytest.approx(payload["summary_tuned"]["total"])
         assert float(row["held_out_total"]) == pytest.approx(
             payload["summary_held_out"]["total"])
+
+
+def test_holdout_spans_carry_per_wave_tables(tmp_path, monkeypatch):
+    """A wave strategy's held-out replay tune reports the per-wave table on both spans, each
+    counting only its own days."""
+    monkeypatch.setattr(holdout, "MIN_DAYS", 2)
+    root = tmp_path / "history"
+    _write_history(root)
+    d = _replay_strategy().to_dict()
+    d["conditions"] = [c for c in d["conditions"] if c["kind"] != "entry_window"]
+    d["waves"] = [{"start": "10:00", "end": "10:30"}, {"start": "13:00", "end": "13:30"}]
+    strategy = Strategy.from_dict(d)
+    results = tune.run_experiment(_replay_spec(holdout=0.25), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": strategy}, log=_QUIET,
+                                  history_root=root, library_root=tmp_path / "no_library")
+    base = {p["name"]: p for p in results["variants"]}["baseline"]
+    whole, tuned, held = (base["summary"]["waves"], base["summary_tuned"]["waves"],
+                          base["summary_held_out"]["waves"])
+    assert [w["wave"] for w in tuned] == [w["wave"] for w in held] == [1, 2]
+    assert [w["entries"] for w in tuned] == [3, 3]          # three tuned days
+    assert [w["entries"] for w in held] == [1, 1]           # one held-out day
+    for i in range(2):
+        assert whole[i]["entries"] == tuned[i]["entries"] + held[i]["entries"]
+        assert whole[i]["net"] == pytest.approx(tuned[i]["net"] + held[i]["net"])
+    assert all(r["waves_traded"] == "1,2" for r in base["days_rows"])
+    json.dumps(base, allow_nan=False)
 
 
 def test_holdout_refused_for_mc_dataset():
