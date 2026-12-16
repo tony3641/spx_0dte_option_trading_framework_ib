@@ -1482,8 +1482,10 @@ class _WorkingRig:
     T0 = 1000.0
 
     def __init__(self, monkeypatch, app_state, *, budget=None, conditions=None,
-                 place_status="Submitted", order_id=501, register_handle=True):
+                 place_status="Submitted", order_id=501, register_handle=True, bracket=False):
         import spx_trade_desk.strategy.engine as eng
+        from tests.conftest import MockIBClient
+        self.ib = MockIBClient(connected=True, fill_immediately=False)
         self.state = app_state
         self.state.connected = True
         self.state.account_summary = {"ExcessLiquidity": 100000.0}
@@ -1506,6 +1508,8 @@ class _WorkingRig:
             oid = self.next_order_id
             self.next_order_id += 1
             state.strategy_open_positions[strategy.name] = candidate.to_dict()
+            if bracket:                         # a real parent + STP LMT child on the mock
+                return self._place_bracket(qty)
             if self.register_handle:
                 h = _FakeHandle(self.place_status, float(qty) if self.place_status == "Filled" else 0.0)
                 self.handles[oid] = h
@@ -1530,6 +1534,27 @@ class _WorkingRig:
         monkeypatch.setattr("spx_trade_desk.strategy.engine._strategy_should_run_today",
                             lambda strat, s, today=None: True)
 
+    def _place_bracket(self, qty):
+        from ibapi.contract import Contract
+        from ibapi.order import Order
+        bag, close_bag = Contract(), Contract()
+        bag.symbol = close_bag.symbol = "SPX"
+        bag.secType = close_bag.secType = "BAG"
+        parent = Order()
+        parent.orderType, parent.action, parent.totalQuantity = "LMT", "BUY", qty
+        parent.lmtPrice, parent.transmit = -0.40, False
+        ph = self.ib.place_order(bag, parent)
+        stop = Order()
+        stop.orderType, stop.action, stop.totalQuantity = "STP LMT", "SELL", qty
+        stop.auxPrice, stop.lmtPrice = 1.60, 2.10
+        stop.parentId, stop.transmit, stop.tif = parent.orderId, True, "DAY"
+        sh = self.ib.place_order(close_bag, stop)
+        self.state.active_trades[parent.orderId] = ph
+        self.state.active_trades[stop.orderId] = sh
+        self.parent, self.stop = ph, sh
+        return {"type": "order_status",
+                "data": {"status": "Submitted", "orderId": parent.orderId, "stopOrderId": stop.orderId}}
+
     @property
     def rt(self):
         from spx_trade_desk.strategy.engine import get_runtime
@@ -1539,7 +1564,7 @@ class _WorkingRig:
         import datetime as dt
         from spx_trade_desk.strategy.engine import evaluate_strategy_tick
         now = now or dt.datetime(2030, 1, 2, 10, 30)
-        await evaluate_strategy_tick(None, self.state, "WaveTest", self.strat, self.bcast,
+        await evaluate_strategy_tick(self.ib, self.state, "WaveTest", self.strat, self.bcast,
                                      now_mono=self.T0 + at, now=now)
 
 
@@ -1603,20 +1628,25 @@ async def test_fill_promotes_pending_to_trade(monkeypatch, app_state):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source", ["positions", "handle"])
-async def test_partial_fill_cancels_rest(monkeypatch, app_state, source):
-    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0,
-                      register_handle=(source == "handle"))
+async def test_partial_fill_cancels_rest(monkeypatch, app_state):
+    """A partial fill keeps working until the timeout; then the rest is cancelled and the
+    trade is the filled spreads."""
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0)
     await rig.tick(0)
     assert rig.placed == [(5100.0, 3)]
     rig.state.positions = _legs(rig.best, 2)
-    if source == "handle":
-        rig.handles[501].filled = 2.0
-    await rig.tick(3)
+    rig.handles[501].filled = 2.0
+    for at in (3, 60, 119):
+        await rig.tick(at)
+    assert rig.cancelled == [] and rig.rt.pending is not None and rig.rt.trade is None
+    await rig.tick(121)
+    assert rig.cancelled == [501] and rig.rt.pending is not None
+    rig.handles[501].status = "Cancelled"
+    await rig.tick(124)
     rt = rig.rt
     assert rt.entered is True and rt.pending is None
     assert rt.trade["qty"] == 2
-    assert rig.cancelled == [501]
+    assert rig.state.strategy_open_positions["WaveTest"]["short_strike"] == 5100.0
 
 
 @pytest.mark.asyncio
@@ -1662,11 +1692,13 @@ async def test_manual_position_at_same_strikes_does_not_look_filled(monkeypatch,
         await rig.tick(at)
     assert rig.rt.trade is None and rig.rt.entered is False and rig.rt.pending is not None
     await rig.tick(121)
-    assert rig.cancelled == [501]
-    if register_handle:                    # with no handle the order is already gone: confirmed
-        assert rig.rt.pending is not None
-        rig.handles[501].status = "Cancelled"
-        await rig.tick(124)
+    if not register_handle:
+        # No handle: the order's state is unknown, so it is never taken as cancelled.
+        assert rig.cancelled == [] and rig.rt.pending is not None and rig.rt.trade is None
+        return
+    assert rig.cancelled == [501] and rig.rt.pending is not None
+    rig.handles[501].status = "Cancelled"
+    await rig.tick(124)
     # The manual lots are not the strategy's: the cancel clears the pending entry.
     assert rig.rt.pending is None and rig.rt.trade is None and rig.rt.entered is False
 
@@ -1703,18 +1735,134 @@ async def test_fill_after_cancel_sent_is_promoted(monkeypatch, app_state):
 
 
 @pytest.mark.asyncio
-async def test_late_fill_after_partial_cancel_raises_trade_qty(monkeypatch, app_state):
-    """A lot that filled while the remainder's cancel was in flight still belongs to the trade."""
-    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0)
+async def test_missing_handle_is_never_a_confirmed_cancel(monkeypatch, app_state):
+    """Right after a reconnect active_trades is empty until IB resends its open orders: the
+    entry stays pending (no second order) and an open-orders sync is requested."""
+    rig = _WorkingRig(monkeypatch, app_state)
     await rig.tick(0)
-    rig.handles[501].filled = 2.0
-    rig.state.positions = _legs(rig.best, 2)
+    rig.state.active_trades = {}           # reconnect: the handle is not known yet
+    for at in (121, 124, 127, 200):
+        await rig.tick(at)
+    assert rig.rt.pending is not None and rig.rt.pending["order_id"] == 501
+    assert rig.placed == [(5100.0, 1)]
+    assert rig.cancelled == []             # nothing to cancel through yet
+    assert rig.ib.count_calls("req_open_orders") >= 1
+    rig.state.active_trades[501] = rig.handles[501]   # the open orders arrive
+    await rig.tick(203)
+    assert rig.cancelled == [501] and rig.rt.pending is not None
+    rig.handles[501].status = "Cancelled"
+    await rig.tick(206)
+    assert rig.rt.pending is None
+
+
+@pytest.mark.asyncio
+async def test_inactive_entry_is_cleared_and_backs_off(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    rig.handles[501].status = "Inactive"
     await rig.tick(3)
+    assert rig.rt.pending is None and rig.rt.entered is False
+    assert rig.rt.retry_after_mono == rig.T0 + 3 + 120
+    assert "WaveTest" not in rig.state.strategy_open_positions
+    await rig.tick(60)
+    assert rig.placed == [(5100.0, 1)]     # backing off
+    await rig.tick(124)
+    assert len(rig.placed) == 2
+
+
+@pytest.mark.asyncio
+async def test_inactive_after_cancel_is_cleared(monkeypatch, app_state):
+    """A cancel that leaves the order Inactive (not Cancelled) still ends it."""
+    rig = _WorkingRig(monkeypatch, app_state)
+    await rig.tick(0)
+    await rig.tick(121)
+    rig.handles[501].status = "Inactive"
+    await rig.tick(124)
+    assert rig.rt.pending is None and rig.rt.retry_after_mono == rig.T0 + 124 + 120
+
+
+async def _partial_bracket(monkeypatch, app_state, *, stop_status):
+    """3-lot bracket entry, 2 fill, the rest is cancelled at the timeout."""
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0, bracket=True)
+    await rig.tick(0)
+    pid, sid = rig.parent.order_id, rig.stop.order_id
+    rig.parent.filled = 2.0
+    rig.state.positions = _legs(rig.best, 2)
+    await rig.tick(121)
+    assert rig.cancelled == [pid]
+    rig.parent.status = "Cancelled"
+    if stop_status is not None:
+        rig.stop.status = stop_status
+    await rig.tick(124)
     assert rig.rt.trade["qty"] == 2
-    rig.handles[501].status, rig.handles[501].filled = "Filled", 3.0
+    return rig, pid, sid
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_resizes_a_live_stop(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    assert rig.stop.order.totalQuantity == 2           # modified in place
+    assert rig.rt.trade["stop_order_id"] == sid
+    assert len(rig.ib.get_placed_orders()) == 2        # no new order
+    mods = [c for c in rig.ib.call_log if c["method"] == "place_order" and c["orderId"] == sid]
+    assert mods[-1]["totalQuantity"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_replaces_a_cancelled_stop(monkeypatch, app_state):
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status="Cancelled")
+    placed = rig.ib.get_placed_orders()
+    assert len(placed) == 3
+    new = placed[-1]
+    assert new.order.orderType == "STP LMT" and new.order.action == "SELL"
+    assert new.order.totalQuantity == 2
+    assert (new.order.auxPrice, new.order.lmtPrice) == (1.60, 2.10)
+    assert getattr(new.order, "parentId", 0) == 0 and new.order.transmit is True
+    assert new.contract is rig.stop.contract
+    assert rig.rt.trade["stop_order_id"] == new.order_id
+    assert rig.state.active_trades[new.order_id] is new
+    assert not rig.rt.trade.get("stop_unprotected")
+
+
+@pytest.mark.asyncio
+async def test_late_fill_raises_trade_qty_and_stop(monkeypatch, app_state):
+    """A late fill report after the partial was promoted raises the size and the stop."""
+    rig, pid, sid = await _partial_bracket(monkeypatch, app_state, stop_status=None)
+    assert rig.stop.order.totalQuantity == 2
+    rig.parent.filled = 3.0
     rig.state.positions = _legs(rig.best, 3)
+    await rig.tick(127)
+    assert rig.rt.trade["qty"] == 3
+    assert rig.stop.order.totalQuantity == 3
+
+
+@pytest.mark.asyncio
+async def test_full_fill_leaves_the_stop_alone(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0, bracket=True)
+    await rig.tick(0)
+    rig.ib._apply_status(rig.parent, "Filled", filled=3, remaining=0)
+    rig.state.positions = _legs(rig.best, 3)
+    n_calls = len(rig.ib.call_log)
+    await rig.tick(3)
     await rig.tick(6)
     assert rig.rt.trade["qty"] == 3
+    assert rig.rt.trade["stop_order_id"] == rig.stop.order_id
+    assert rig.stop.order.totalQuantity == 3
+    assert [c for c in rig.ib.call_log[n_calls:] if c["method"] == "place_order"] == []
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_without_a_stop_to_copy_alerts(monkeypatch, app_state):
+    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0, bracket=True)
+    await rig.tick(0)
+    rig.parent.filled = 2.0
+    await rig.tick(121)
+    rig.parent.status = "Cancelled"
+    del rig.state.active_trades[rig.stop.order_id]
+    rig.ib.orders.pop(rig.stop.order_id)
+    await rig.tick(124)
+    assert rig.rt.trade["qty"] == 2 and rig.rt.trade["stop_unprotected"] is True
+    assert any(m["type"] == "strategy_error" for m in rig.events)
 
 
 @pytest.mark.asyncio

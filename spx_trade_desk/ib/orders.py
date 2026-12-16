@@ -821,6 +821,50 @@ async def _place_multi_leg(ib, state, payload, legs,
     return {"type": "order_status", "data": data}
 
 
+def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
+    """Make the stop that protects a strategy entry cover exactly ``qty`` spreads.
+
+    A stop that is still working (the bracket child or an earlier replacement) is modified
+    in place to ``qty``. A stop that is gone (cancelled with its parent, inactive) is
+    replaced by a standalone STP LMT on the same close combo at the same trigger and limit,
+    with no parent. Returns the working stop's order id, or None when there is no stop to
+    copy or it already filled."""
+    handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
+    if handle is None:
+        handle = (getattr(ib, "orders", None) or {}).get(stop_order_id)
+    if handle is None or getattr(handle, "order", None) is None or handle.contract is None:
+        return None
+    qty = max(1, int(qty))
+    status = handle.status or ""
+    if status == "Filled":
+        return None
+    if status not in _TERMINAL_STATUSES:
+        order = handle.order
+        if int(float(order.totalQuantity or 0)) != qty:
+            order.totalQuantity = qty
+            order.transmit = True
+            ib.place_order(handle.contract, order, order_id=stop_order_id)
+            logger.info(f"Entry stop {stop_order_id} resized to {qty}")
+        return stop_order_id
+    old = handle.order
+    new = Order()
+    new.orderType = old.orderType
+    new.action = old.action
+    new.totalQuantity = qty
+    new.auxPrice = old.auxPrice
+    new.lmtPrice = old.lmtPrice
+    new.tif = old.tif
+    new.outsideRth = old.outsideRth
+    new.transmit = True
+    if getattr(old, "smartComboRoutingParams", None):
+        new.smartComboRoutingParams = list(old.smartComboRoutingParams)
+    new_handle = ib.place_order(handle.contract, new)
+    state.active_trades[new.orderId] = new_handle
+    logger.info(f"Entry stop {stop_order_id} was {status}: standalone {new.orderType} "
+                f"orderId={new.orderId} qty={qty} stop={new.auxPrice} lmt={new.lmtPrice}")
+    return new.orderId
+
+
 async def handle_cancel_order(ib, state, order_id: int,
                               refresh_fn=None) -> dict:
     """Cancel an open order by orderId."""

@@ -634,7 +634,8 @@ def _strategy_should_run_today(strat: Strategy, state, today=None) -> bool:
 # An entry is a limit order at the mid credit and may rest unfilled. After this long without
 # a fill it is cancelled and the strategy rescans; a rejected entry waits as long to retry.
 ENTRY_FILL_TIMEOUT_S = 120
-_CANCELLED_STATUSES = ("Cancelled", "ApiCancelled")
+# Statuses after which an entry order can no longer fill.
+_ENDED_STATUSES = ("Filled", "Cancelled", "ApiCancelled", "Inactive")
 
 
 def _leg_key(strike, right: str) -> str:
@@ -722,51 +723,109 @@ def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> Non
     holder.pending = None
 
 
+def _request_open_orders(ib) -> None:
+    """Ask IB to resend its open orders (refills ``state.active_trades`` on the account refresh)."""
+    try:
+        if ib is not None and ib.isConnected():
+            ib.req_open_orders()
+    except Exception as e:
+        logger.debug(f"open-orders sync request failed: {e}")
+
+
+def _protect_filled_lots(ib, state, trade: dict, qty: int) -> bool:
+    """Size the trade's stop to ``qty`` spreads (``resize_entry_stop``) and record the
+    working stop's id. False, logged at ERROR and flagged on the trade, when a stop was
+    placed with the entry but none can be made to cover the filled spreads."""
+    stop_id = trade.get("stop_order_id")
+    if stop_id is None:
+        return True                          # the strategy has no stop
+    from spx_trade_desk.ib import orders as ib_orders
+    try:
+        new_id = ib_orders.resize_entry_stop(ib, state, stop_id, qty)
+    except Exception as e:
+        logger.error(f"resizing entry stop {stop_id} failed: {e}")
+        new_id = None
+    if new_id is None:
+        logger.error(f"entry filled {qty} spread(s) but stop {stop_id} could not be sized to it: "
+                     f"the filled spreads may have no working stop")
+        trade["stop_unprotected"] = True
+        return False
+    trade["stop_order_id"] = new_id
+    trade.pop("stop_unprotected", None)
+    return True
+
+
+def _settle_pending(ib, state, holder, now_mono) -> Optional[str]:
+    """"filled" or "cancelled" when the pending entry's outcome is known, else None.
+
+    Full fill: promote. An order that ended (Filled/Cancelled/ApiCancelled/Inactive) after a
+    partial fill: promote for the filled spreads and size the stop to them. Ended with
+    nothing filled: clear; an order IB ended on its own (Inactive, or cancelled without our
+    cancel) backs off like a rejection. A missing handle is never an outcome."""
+    pending = holder.pending
+    order_id = pending.get("order_id")
+    handle = _entry_handle(state, order_id)
+    qty = int(pending.get("qty") or 0)
+    filled = _entry_filled_qty(state, pending, handle)
+    status = _handle_status(handle)
+    if qty > 0 and filled >= qty:
+        _promote_pending(holder, pending, filled, now_mono)
+        return "filled"
+    if handle is None or status not in _ENDED_STATUSES:
+        return None
+    if filled > 0:
+        _promote_pending(holder, pending, filled, now_mono)
+        _protect_filled_lots(ib, state, holder.trade, filled)
+        return "filled"
+    holder.pending = None
+    if status == "Inactive" or not pending["cancel_sent"]:
+        holder.retry_after_mono = now_mono + ENTRY_FILL_TIMEOUT_S
+    return "cancelled"
+
+
 async def check_pending_entry(ib, state, holder, now_mono, window_open: bool) -> str:
     """Follow the holder's working entry order: ``"filled"``, ``"working"``, ``"cancelled"``
     or ``"none"`` (no pending entry).
 
-    A fill (order handle, else the leg increase over the placement baseline) promotes the
-    pending entry to the trade, sized to the filled quantity; a partial fill cancels the
-    rest. An order unfilled after ``ENTRY_FILL_TIMEOUT_S``, or still working when the window
-    is over, is cancelled once; when IB confirms (or the order is gone from
-    ``state.active_trades``) with nothing filled, the pending entry is cleared and no entry
-    is used up. Cancelling the parent also removes its bracket stop, as IB does."""
+    A full fill (order handle, else the leg increase over the placement baseline) promotes
+    the pending entry to the trade. A partial fill keeps working like any working entry. An
+    order not fully filled after ``ENTRY_FILL_TIMEOUT_S``, or still working when the window
+    is over, is cancelled once. Once IB reports it ended, a partial fill becomes the trade
+    for the filled spreads and its stop is sized to them (``_protect_filled_lots``: the
+    bracket stop is resized if still working, else replaced by a standalone stop); nothing
+    filled clears the pending entry and no entry is used up. An order whose handle is
+    missing (e.g. right after a reconnect) is never taken as cancelled: an open-orders sync
+    is requested and the entry stays pending."""
     pending = getattr(holder, "pending", None)
     if pending is None:
         return "none"
-    from spx_trade_desk.ib import orders as ib_orders
+    settled = _settle_pending(ib, state, holder, now_mono)
+    if settled:
+        return settled
     order_id = pending.get("order_id")
     handle = _entry_handle(state, order_id)
-    filled = _entry_filled_qty(state, pending, handle)
-    if filled > 0:
-        _promote_pending(holder, pending, filled, now_mono)
-        status = _handle_status(handle)
-        if (filled < int(pending["qty"]) and not pending["cancel_sent"] and order_id is not None
-                and status not in _CANCELLED_STATUSES + ("Filled",)):
-            pending["cancel_sent"] = True
-            await ib_orders.handle_cancel_order(ib, state, order_id)
-        return "filled"
+    due = (not window_open) or now_mono - float(pending["placed_mono"]) >= ENTRY_FILL_TIMEOUT_S
+    if not due:
+        return "working"
+    if handle is None:
+        _request_open_orders(ib)
+        return "working"
     if not pending["cancel_sent"]:
-        if _handle_status(handle) in _CANCELLED_STATUSES:
-            # IB cancelled it on its own (a late rejection): retry no sooner than a rejection.
-            holder.pending = None
-            holder.retry_after_mono = now_mono + ENTRY_FILL_TIMEOUT_S
-            return "cancelled"
-        if window_open and now_mono - float(pending["placed_mono"]) < ENTRY_FILL_TIMEOUT_S:
-            return "working"
         pending["cancel_sent"] = True
-        if order_id is not None:
-            await ib_orders.handle_cancel_order(ib, state, order_id)
-        handle = _entry_handle(state, order_id)
-        filled = _entry_filled_qty(state, pending, handle)
-        if filled > 0:                       # the fill won the race against the cancel
-            _promote_pending(holder, pending, filled, now_mono)
-            return "filled"
-    if handle is None or _handle_status(handle) in _CANCELLED_STATUSES:
-        holder.pending = None
-        return "cancelled"
+        from spx_trade_desk.ib import orders as ib_orders
+        await ib_orders.handle_cancel_order(ib, state, order_id)
+        settled = _settle_pending(ib, state, holder, now_mono)
+        if settled:
+            return settled
     return "working"
+
+
+async def _alert_if_unprotected(name: str, trade: Optional[dict], broadcast_fn) -> None:
+    if trade and trade.get("stop_unprotected"):
+        await broadcast_fn({"type": "strategy_error", "data": {
+            "name": name,
+            "message": f"strategy {name}: entry partly filled but its stop could not be sized "
+                       f"to the filled spreads; check the stop by hand"}})
 
 
 def _entry_window_open(strat: Strategy, now) -> bool:
@@ -794,7 +853,9 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
         state.strategy_candidates[name] = []
         result = await check_pending_entry(ib, state, rt, now_mono, _entry_window_open(strat, now))
         if result == "filled":
+            state.strategy_open_positions[name] = rt.trade["candidate"]   # take profit follows it
             await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "auto_entry"}})
+            await _alert_if_unprotected(name, rt.trade, broadcast_fn)
         elif result == "cancelled":
             state.strategy_open_positions.pop(name, None)
             await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "entry_cancelled"}})
@@ -807,7 +868,7 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
     if rt.entered or rt.done or name in state.strategy_open_positions:
         # this cycle's one trade is used (or a position is awaiting
         # close); keep the parent role live and do not re-enter
-        await _update_parent_role(name, state, broadcast_fn)
+        await _update_parent_role(name, state, broadcast_fn, ib=ib)
         state.strategy_candidates[name] = []
         return
     if strat.parent_name:
@@ -848,6 +909,7 @@ async def evaluate_strategy_tick(ib, state, name: str, strat: Strategy, broadcas
         rt.pending = new_pending_entry(resp, best.to_dict(), qty, now_mono, baseline)
         if status == "Filled":
             _promote_pending(rt, rt.pending, qty, now_mono)
+            state.strategy_open_positions[name] = rt.trade["candidate"]
             await broadcast_fn({"type": "strategy_exit", "data": {"name": name, "event": "auto_entry"}})
     except Exception as e:
         logger.error(f"Auto entry failed for {name}: {e}")
@@ -985,21 +1047,23 @@ async def fire_children(parent: Strategy, state, broadcast_fn=None) -> None:
                                     "data": {"name": child.name, "event": "eligible"}})
 
 
-def _sync_entry_fill(state, trade: dict) -> None:
-    """Raise the trade's size when more of its entry order filled after it was promoted
-    (a lot can fill while the cancel of a partial entry's remainder is in flight)."""
+def _sync_entry_fill(state, trade: dict) -> bool:
+    """Raise the trade's size when its entry order reports more filled than the trade holds
+    (a late fill report after the trade was promoted). True when the size was raised."""
     handle = _entry_handle(state, trade.get("entry_order_id"))
     if handle is None:
-        return
+        return False
     try:
         filled = int(round(float(getattr(handle, "filled", 0) or 0)))
     except (TypeError, ValueError):
-        return
+        return False
     if filled > int(trade.get("qty") or 0):
         trade["qty"] = filled
+        return True
+    return False
 
 
-async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
+async def _update_parent_role(name: str, state, broadcast_fn=None, ib=None) -> None:
     """Maintain a strategy's parent role while positioned; on close, classify the
     reason and fire children. Idempotent via done."""
     strat = state.strategies.get(name)
@@ -1011,7 +1075,10 @@ async def _update_parent_role(name: str, state, broadcast_fn=None) -> None:
     positions = find_strategy_positions(cand, state)
     if len(positions) >= 2:
         # still open: refresh actual credit + water marks + time latches
-        _sync_entry_fill(state, trade)
+        if _sync_entry_fill(state, trade) and ib is not None:
+            _protect_filled_lots(ib, state, trade, int(trade["qty"]))   # the stop follows the size
+            if broadcast_fn is not None:
+                await _alert_if_unprotected(name, trade, broadcast_fn)
         _refresh_trade_credit(state, trade)
         net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
         credit = float(trade.get("credit") or 0.0)
