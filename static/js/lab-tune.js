@@ -7,13 +7,16 @@
 // index.html (#labTunePage) and is moved into the Lab's page area the first time the page opens.
 //
 // The rules column (lab.js) reads the tried values through the small API below:
-//   LabTune.KNOB_ORDER, knobInfo(knob), getKnobValues(knob), getTries(), countRuns(tries, mode),
+//   LabTune.KNOB_ORDER, knobsFor(strategy), knobInfo(knob), getKnobValues(knob), getTries(),
+//   countRuns(tries, mode),
 //   parseValues(knob, raw), addKnobValues(knob, raw), removeKnobValue(knob, index),
 //   setKnobValues(knob, values), onTriesChange(cb), applyKnobs(strategy, knobs)
 //   LabTune.showRun(record) -> show a saved run ({run_id, params, strategy_hash, result},
 //                              GET /api/lab/runs/{id}) as if it had just finished. The page must
 //                              be open (mounted) first.
-// The knob list and value types match spx_trade_desk/sim/tune.py KNOB_WHITELIST and apply_knobs.
+// The knob list and value types match spx_trade_desk/sim/tune.py KNOB_WHITELIST and apply_knobs,
+// plus the per-wave knobs wave{N}.<field> offered for the draft's own waves (knobsFor); a draft
+// with waves has no entry_window condition, so it is offered no entry_window.* knob.
 (function () {
     'use strict';
     const $ = (id) => document.getElementById(id);
@@ -38,13 +41,56 @@
         'exit.stop_multiplier': { kind: 'number', label: 'Stop-loss multiplier', min: 0, positive: true },
         'take_profit.pct': { kind: 'number', label: 'Take-profit % of credit', min: 0, positive: true },
         'budget': { kind: 'number', label: 'Budget', min: 0 },
+        'short_distance.min_sd': { kind: 'number', label: 'Distance min moves (VIX1D)', min: 0 },
+        'short_distance.max_sd': { kind: 'number', label: 'Distance max moves (VIX1D)', min: 0 },
+        'short_distance.min_points': { kind: 'number', label: 'Distance min points below spot', min: 0 },
+        'daily_stop_cap': { kind: 'number', label: 'Daily stop cap', min: 1, integer: true },
     };
+    // Per-wave knobs wave{N}.<field> (N = 1..the draft's number of waves), as tune.apply_knobs.
+    const WAVE_FIELDS = ['start', 'end', 'budget', 'carry_surplus', 'min_lots', 'max_lots',
+        'reentries', 'wait_for_previous'];
+    const WAVE_KNOB_RE = /^wave([1-9][0-9]?)\.(start|end|budget|carry_surplus|min_lots|max_lots|reentries|wait_for_previous)$/;
+    const WAVE_FIELD_DEFS = {
+        start: { kind: 'time', label: 'start' },
+        end: { kind: 'time', label: 'end' },
+        budget: { kind: 'number', label: 'budget', min: 0, positive: true },
+        carry_surplus: { kind: 'bool', label: "+ previous wave's surplus" },
+        min_lots: { kind: 'number', label: 'min spreads', min: 1, integer: true },
+        max_lots: { kind: 'number', label: 'max spreads', min: 1, integer: true },
+        reentries: { kind: 'number', label: 're-entries', min: 0, max: 10, integer: true },
+        wait_for_previous: { kind: 'bool', label: 'waits for the previous wave' },
+    };
+    function knobDef(knob) {
+        if (KNOBS[knob]) return KNOBS[knob];
+        const m = WAVE_KNOB_RE.exec(String(knob));
+        if (!m) return null;
+        const def = WAVE_FIELD_DEFS[m[2]];
+        return Object.assign({}, def, { label: 'Wave ' + m[1] + ' ' + def.label, wave: Number(m[1]), field: m[2] });
+    }
     const KNOB_ORDER = [
         'short_delta.min', 'short_delta.max', 'spread_width.min', 'spread_width.max',
         'credit.min', 'credit.max', 'entry_window.start', 'entry_window.end',
         'volatility.vix_enabled', 'volatility.vix_op', 'volatility.vix_value',
         'exit.stop_multiplier', 'take_profit.pct', 'budget',
+        'short_distance.min_sd', 'short_distance.max_sd', 'short_distance.min_points', 'daily_stop_cap',
     ];
+    // The knobs a strategy can be offered, in order: the base knobs (no entry_window.* when it
+    // has waves) and then each wave's knobs (wave 1 has no previous wave to carry from or wait for).
+    function knobsFor(strategy) {
+        const waves = (strategy && Array.isArray(strategy.waves)) ? strategy.waves : [];
+        const out = KNOB_ORDER.filter(k => !(waves.length && k.indexOf('entry_window.') === 0));
+        waves.forEach((w, i) => {
+            WAVE_FIELDS.forEach(f => {
+                if (i === 0 && (f === 'carry_surplus' || f === 'wait_for_previous')) return;
+                out.push('wave' + (i + 1) + '.' + f);
+            });
+        });
+        return out;
+    }
+    function waveKnobRank(knob) {
+        const m = WAVE_KNOB_RE.exec(knob);
+        return m ? Number(m[1]) * 100 + WAVE_FIELDS.indexOf(m[2]) : -1;
+    }
 
     const OVERFIT_REPLAY = 'Tuning many values can over-fit: the hold-out reduces, but does not remove, ' +
         'over-fitting. Replay stop results are optimistic in both spans.';
@@ -83,7 +129,7 @@
     }
 
     function parseValues(knob, raw) {
-        const info = KNOBS[knob];
+        const info = knobDef(knob);
         if (!info) return { error: 'Unknown knob.' };
         const text = String(raw == null ? '' : raw).trim();
         if (!text) return { error: 'Enter a value first.' };
@@ -110,6 +156,7 @@
             }
             const n = Number(tok);
             if (!Number.isFinite(n)) return { error: 'Enter a number.' };
+            if (info.integer && !Number.isInteger(n)) return { error: info.label + ' must be a whole number.' };
             if (info.min != null && n < info.min) return { error: info.label + ' must be at least ' + info.min + '.' };
             if (info.positive && n <= 0) return { error: info.label + ' must be greater than 0.' };
             if (info.max != null && n > info.max) return { error: info.label + ' must be at most ' + info.max + '.' };
@@ -119,7 +166,7 @@
     }
 
     function sortKnobValues(knob, values) {
-        const info = KNOBS[knob];
+        const info = knobDef(knob);
         const copy = values.slice();
         if (info.kind === 'number') copy.sort((a, b) => a - b);
         else if (info.kind === 'time') copy.sort();
@@ -129,10 +176,10 @@
     function getKnobValues(knob) { return (knobValues[knob] || []).slice(); }
 
     function setKnobValues(knob, values) {
-        if (!KNOBS[knob]) return;
+        if (!knobDef(knob)) return;
         const clean = [];
         (values || []).forEach(raw => {
-            const info = KNOBS[knob];
+            const info = knobDef(knob);
             const parsed = parseValues(knob, info.kind === 'bool' ? String(raw) : String(raw));
             if (parsed.error) return;
             parsed.values.forEach(v => { if (!clean.some(x => sameValue(x, v))) clean.push(v); });
@@ -157,7 +204,9 @@
     }
 
     function getTries() {
-        return KNOB_ORDER.filter(k => (knobValues[k] || []).length)
+        const waveKnobs = Object.keys(knobValues).filter(k => WAVE_KNOB_RE.test(k))
+            .sort((a, b) => waveKnobRank(a) - waveKnobRank(b));
+        return KNOB_ORDER.concat(waveKnobs).filter(k => (knobValues[k] || []).length)
             .map(k => ({ knob: k, values: knobValues[k].slice() }));
     }
 
@@ -197,8 +246,8 @@
         const s = strategy;
         Object.keys(knobs || {}).forEach(name => {
             const value = knobs[name];
-            if (!KNOBS[name]) return;
-            const info = KNOBS[name];
+            if (!knobDef(name)) return;
+            const info = knobDef(name);
             if (name === 'short_delta.min') setConditionParam(s, 'short_delta', 'min', value);
             else if (name === 'short_delta.max') setConditionParam(s, 'short_delta', 'max', value);
             else if (name === 'spread_width.min') setConditionParam(s, 'spread_width', 'min', value);
@@ -219,6 +268,19 @@
                 exit.take_profit = value === null ? null : { mode: 'pct_credit', value: value };
             } else if (name === 'budget') {
                 s.budget = value;
+            } else if (name.indexOf('short_distance.') === 0) {
+                // a blank bound is kept as null (unbounded), as the Rule editor saves it
+                const key = name.split('.')[1];
+                setConditionParam(s, 'short_distance', key, 0);
+                s.conditions.find(c => c && c.kind === 'short_distance').params[key] =
+                    value === undefined ? null : value;
+            } else if (name === 'daily_stop_cap') {
+                s.daily_stop_cap = value === undefined ? null : value;
+            } else if (info.wave) {
+                const w = (s.waves || [])[info.wave - 1];
+                if (!w) return;                      // the server refuses a wave the draft lacks
+                w[info.field] = info.kind === 'bool' ? !!value : (info.kind === 'time' ? String(value) : value);
+                if (w.carry_surplus) w.wait_for_previous = true;   // as WaveSpec.from_dict
             }
         });
         return s;
@@ -278,12 +340,17 @@
         credit: ['credit.min', 'credit.max'],
         entry_window: ['entry_window.start', 'entry_window.end'],
         volatility: ['volatility.vix_enabled', 'volatility.vix_op', 'volatility.vix_value'],
+        short_distance: ['short_distance.min_sd', 'short_distance.max_sd', 'short_distance.min_points'],
     };
     function applicableKnobs(strategy) {
-        const live = { budget: true, 'take_profit.pct': true, 'exit.stop_multiplier': true };
+        const live = { budget: true, 'take_profit.pct': true, 'exit.stop_multiplier': true, daily_stop_cap: true };
         ((strategy && strategy.conditions) || []).forEach(c => {
             (CONDITION_KNOBS[c && c.kind] || []).forEach(k => { live[k] = true; });
         });
+        // Only the knobs the draft can be offered: its own waves, no entry_window.* with waves.
+        const offered = new Set(knobsFor(strategy));
+        Object.keys(live).forEach(k => { if (!offered.has(k)) delete live[k]; });
+        offered.forEach(k => { if (WAVE_KNOB_RE.test(k)) live[k] = true; });
         return live;
     }
     function pruneOrphanedTries() {
@@ -404,7 +471,7 @@
             return;
         }
         el.textContent = 'Trying: ' + tries.map(t => {
-            const info = KNOBS[t.knob];
+            const info = knobDef(t.knob);
             return (info ? info.label : t.knob) + ' [' + t.values.map(String).join(', ') + ']';
         }).join(' · ');
     }
@@ -996,14 +1063,14 @@
         } else {
             values = seenValues.slice();
         }
-        const info = KNOBS[knob];
+        const info = knobDef(knob);
         if (info && info.kind === 'number') values.sort((a, b) => Number(a) - Number(b));
         else if (info && info.kind === 'time') values.sort((a, b) => String(a).localeCompare(String(b)));
         return values;
     }
 
     function xAxis(knob, values) {
-        const info = KNOBS[knob];
+        const info = knobDef(knob);
         return info && info.kind === 'number' ? values.map(Number) : values.map(String);
     }
 
@@ -1014,7 +1081,7 @@
         const plan = curvePoints();
         if (!plan) { block.hidden = true; drawPending = false; return; }
         block.hidden = false;
-        const info = KNOBS[plan.knob];
+        const info = knobDef(plan.knob);
         $('labTnCurveTitle').textContent = info ? info.label : plan.knob;
         if (typeof Plotly === 'undefined') {
             gd.textContent = CHART_MISSING;
@@ -1270,8 +1337,9 @@
 
     window.LabTune = {
         KNOB_ORDER: KNOB_ORDER.slice(),
+        knobsFor: knobsFor,
         knobInfo: (knob) => {
-            const info = KNOBS[knob];
+            const info = knobDef(knob);
             if (!info) return null;
             return { kind: info.kind, label: info.label, options: info.options ? info.options.slice() : undefined };
         },

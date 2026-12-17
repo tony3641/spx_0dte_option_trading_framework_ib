@@ -93,6 +93,88 @@ def test_apply_knobs_does_not_mutate_the_original():
     assert s.to_dict() == orig.to_dict()
 
 
+def _wave_strategy(name: str = "WaveTest") -> Strategy:
+    """Invented two-wave strategy (no entry_window condition: each wave has its own window)."""
+    return Strategy.from_dict({
+        "name": name,
+        "direction": "bull_put",
+        "conditions": [
+            {"kind": "short_delta", "params": {"min": 0.10, "max": 0.30}},
+            {"kind": "spread_width", "params": {"min": 10, "max": 20}},
+            {"kind": "credit", "params": {"min": 0.50}},
+        ],
+        "exit_rules": {"stop_loss": {"multiplier": 3.0}},
+        "budget": 5000.0,
+        "waves": [{"start": "10:00", "end": "10:30"},
+                  {"start": "11:00", "end": "11:30", "reentries": 1}],
+    })
+
+
+def test_apply_wave_knobs():
+    s = _wave_strategy()
+    tune.apply_knobs(s, {"wave1.start": "9:45", "wave1.end": "10:15", "wave1.budget": 2500,
+                         "wave1.min_lots": 1, "wave1.max_lots": 3.0, "wave1.reentries": 2,
+                         "wave2.carry_surplus": True, "wave2.wait_for_previous": True,
+                         "wave2.budget": None})
+    w1, w2 = s.waves
+    assert (w1.start, w1.end) == ("09:45", "10:15")          # normalized HH:MM
+    assert w1.budget == 2500.0 and isinstance(w1.budget, float)
+    assert (w1.min_lots, w1.max_lots, w1.reentries) == (1, 3, 2)
+    assert isinstance(w1.max_lots, int)
+    assert w2.carry_surplus is True and w2.wait_for_previous is True and w2.budget is None
+    assert not any(c.kind == "entry_window" for c in s.conditions)
+    assert tune.is_known_knob("wave2.reentries") and tune.is_known_knob("wave12.end")
+    assert not tune.is_known_knob("wave0.start") and not tune.is_known_knob("wave1.color")
+    assert not tune.is_known_knob("wave100.start") and not tune.is_known_knob("waves")
+
+
+def test_wave_knob_missing_wave_refused():
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave3.start": "12:00"})
+    assert str(err.value) == "wave3 does not exist (the strategy has 2 waves)"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"wave1.reentries": 1})
+    assert str(err.value) == "wave1 does not exist (the strategy has 0 waves)"
+
+
+def test_entry_window_knob_refused_on_wave_strategy():
+    for knob, value in (("entry_window.start", "10:00"), ("entry_window.end", "11:00")):
+        with pytest.raises(ValueError) as err:
+            tune.apply_knobs(_wave_strategy(), {knob: value})
+        assert str(err.value) == ("entry_window knobs don't apply to a strategy with waves; "
+                                  "use waveN.start / waveN.end")
+
+
+def test_distance_and_cap_knobs():
+    s = _strategy()
+    tune.apply_knobs(s, {"short_distance.min_sd": 1.5, "short_distance.max_sd": 3,
+                         "short_distance.min_points": 20, "daily_stop_cap": 2})
+    dist = {c.kind: c for c in s.conditions}["short_distance"]
+    assert dist.params == {"min_sd": 1.5, "max_sd": 3.0, "min_points": 20.0}
+    assert s.daily_stop_cap == 2 and isinstance(s.daily_stop_cap, int)
+    tune.apply_knobs(s, {"short_distance.max_sd": None, "daily_stop_cap": None})
+    assert dist.params["max_sd"] is None and s.daily_stop_cap is None   # None = unbounded / off
+    with pytest.raises(ValueError, match="short_distance.min_sd"):
+        tune.apply_knobs(_strategy(), {"short_distance.min_sd": -1})
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"daily_stop_cap": 0})
+    assert str(err.value) == "daily stop cap must be a whole number of at least 1"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"short_distance.min_sd": 3, "short_distance.max_sd": 1})
+    assert str(err.value) == "distance: max moves must not be below min moves"
+
+
+def test_invalid_wave_variant_names_problem():
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave2.start": "11:45"})
+    assert str(err.value) == "wave 2: start must not be after end"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave1.reentries": 11})
+    assert str(err.value) == "wave 1: re-entries must be a whole number from 0 to 10"
+    with pytest.raises(ValueError, match="wave1.carry_surplus"):
+        tune.apply_knobs(_wave_strategy(), {"wave1.carry_surplus": True})
+
+
 # ---------------------------------------------------------------- fail-fast guards
 
 def test_unsupported_live_strategy_fails_before_compute(tmp_path):

@@ -51,8 +51,13 @@ python -m spx_trade_desk.sim.tune --strategy MyStrategy --spec docs/experiments/
   compared as whole baselines).
 - `variants[].knobs` — dotted paths from the whitelist in
   `sim_tune.KNOB_WHITELIST` (full taxonomy + mechanisms:
-  `references/knobs.md`). Unknown knob ⇒ ValueError listing the whitelist;
-  `null` unsets (`take_profit.pct`, `credit.max`, `budget`).
+  `references/knobs.md`), plus per-wave `waveN.<field>` knobs for the
+  strategy's own waves (`tune.is_known_knob`). Unknown knob ⇒ ValueError
+  listing the whitelist; `null` unsets (`take_profit.pct`, `credit.max`,
+  `budget`, `short_distance.*`, `daily_stop_cap`, `waveN.budget`,
+  `waveN.min_lots` / `.max_lots`). A wave the strategy lacks, or
+  `entry_window.*` on a wave strategy, is refused by name; a variant that
+  breaks a wave rule fails with the rule's message.
 - Variant name `baseline` is reserved; names must be unique.
 - Unknown keys anywhere in the spec fail loudly — the runner never silently
   ignores a setting.

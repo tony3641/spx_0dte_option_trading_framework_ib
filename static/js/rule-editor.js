@@ -864,7 +864,11 @@ const RuleEditor = (function () {
         entry_window: { start: 'entry_window.start', end: 'entry_window.end' },
         volatility: { vix_enabled: 'volatility.vix_enabled', vix_op: 'volatility.vix_op',
                       vix_value: 'volatility.vix_value' },
+        short_distance: { min_sd: 'short_distance.min_sd', max_sd: 'short_distance.max_sd',
+                          min_points: 'short_distance.min_points' },
     };
+    const WAVE_KNOB_FIELDS = ['start', 'end', 'budget', 'carry_surplus', 'min_lots', 'max_lots',
+        'reentries', 'wait_for_previous'];
 
     // "3 waves: 13:00-13:45 (1 re-entry), 13:30-14:30 x2, ..." (xN = max spreads, when set).
     function wavesSummary(waves) {
@@ -909,8 +913,29 @@ const RuleEditor = (function () {
         html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' (% of credit)' : '') : 'none',
                     'take_profit.pct');
         html += row('Stop loss', sl ? esc(sl.multiplier) + 'x credit' : 'none', 'exit.stop_multiplier');
-        if (s.daily_stop_cap != null) html += row('Daily stop cap', esc(s.daily_stop_cap) + ' stops');
+        // With Try... controls the cap shows even when off: an unset cap is still worth trying.
+        if (s.daily_stop_cap != null || slot('daily_stop_cap')) {
+            html += row('Daily stop cap', s.daily_stop_cap != null ? esc(s.daily_stop_cap) + ' stops' : 'off',
+                        'daily_stop_cap');
+        }
         if ((s.waves || []).length) html += row('Waves', esc(wavesSummary(s.waves)));
+        if (K) {
+            (s.waves || []).forEach((w, i) => {
+                const n = i + 1;
+                const parts = WAVE_KNOB_FIELDS.map(f => {
+                    const knob = `wave${n}.${f}`;
+                    const v = w[f];
+                    const text = `${f}=${v === null || v === undefined ? 'unset' : v}`;
+                    const sp = slot(knob);
+                    if (!sp) return `<span class="rs-param">${esc(text)}</span>`;
+                    return `<span class="rs-param-wrap${sp.tried ? ' trying' : ''}" data-knob="${esc(knob)}">` +
+                        `<span class="rs-param">${esc(text)}</span>${sp.html || ''}</span>`;
+                });
+                const tried = WAVE_KNOB_FIELDS.some(f => { const sp = slot(`wave${n}.${f}`); return sp && sp.tried; });
+                html += `<div class="rs-row${tried ? ' trying' : ''}" data-wave-row="${n}"><span class="rs-k">Wave ${n}</span>` +
+                    `<span class="rs-v"><span class="rs-params">${parts.join('')}</span></span></div>`;
+            });
+        }
         html += `<div class="rs-h">Conditions</div>` + list((s.conditions || []).map(c => {
             if (!K) {
                 const p = fmtParams(c.params);

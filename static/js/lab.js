@@ -143,7 +143,8 @@ const StrategyLab = (function () {
         const r = row(current);
         if (!r || !r.strategy || r.strategy.parent_name) return null;   // Try only on a parent's own rules
         const knobs = {};
-        LabTune.KNOB_ORDER.forEach(k => {
+        // the draft's own knobs: its waves' wave{N}.*, and no entry_window.* when it has waves
+        (LabTune.knobsFor ? LabTune.knobsFor(r.strategy) : LabTune.KNOB_ORDER).forEach(k => {
             const control = tryControlHtml(k);
             if (control) knobs[k] = control;
         });
