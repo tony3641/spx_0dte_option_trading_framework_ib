@@ -128,6 +128,10 @@ def arm_strategy(state, name) -> dict:
     s = getattr(state, "strategies", {}).get(name)
     if s is None:
         return {"ok": False, "error": f"Strategy '{name}' not found"}
+    from spx_trade_desk.strategy.rules import take_profit_problems
+    problems = take_profit_problems(s)
+    if problems:
+        return {"ok": False, "error": f"strategy {s.name}: {problems[0]}"}
     s.armed = True
     reset_strategy_runtime(state, s.name)
     return {"ok": True, "name": s.name, "armed": True, "auto_execute": s.auto_execute,

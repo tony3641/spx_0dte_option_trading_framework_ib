@@ -242,3 +242,14 @@ def test_promote_refuses_adding_waves_while_a_trade_is_working(client, monkeypat
                                   "removed while it has a working entry or an open spread; "
                                   "save again once it is flat")
     assert server.state.strategies["MyStrategy"].waves == []
+
+
+def test_promote_refuses_a_take_profit_fraction_of_1_or_more(client):
+    s = _strat()
+    s["exit_rules"] = {"take_profit": {"mode": "pct_credit", "value": 50}}
+    client.put("/api/lab/drafts/MyStrategy", json=s)          # a draft may hold it
+    r = client.post("/api/lab/drafts/MyStrategy/promote", json={})
+    assert r.status_code == 409
+    assert r.json()["detail"] == ("take profit: the fraction of credit must be greater than 0 "
+                                  "and less than 1 (0.5 = close at half the credit)")
+    assert "MyStrategy" not in server.state.strategies

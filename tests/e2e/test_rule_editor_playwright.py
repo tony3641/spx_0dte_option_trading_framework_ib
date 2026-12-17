@@ -361,3 +361,35 @@ def test_wave_hint_without_any_budget(rpage):
     assert "no budget → 1 spread at 20 wide" in page.inner_text("#reTestHost #wv_hint_0")
     page.fill("#reTestHost #wv_max_0", "3")
     assert "no budget → 3 spreads at 20 wide" in page.inner_text("#reTestHost #wv_hint_0")
+
+
+
+def test_take_profit_is_a_fraction_of_credit(browser_env):
+    """The field reads as a fraction of the credit and validate() refuses 0, 1 and above."""
+    p, url = browser_env
+    browser, page = _open(p, url)
+    try:
+        out = page.evaluate("""() => {
+            const host = document.createElement('div'); document.body.appendChild(host);
+            const s = { name: 'MyStrategy', direction: 'bull_put', conditions: [], run_days: [0],
+                        exit_rules: { take_profit: { mode: 'pct_credit', value: 0.5 },
+                                      stop_loss: { multiplier: 3 } } };
+            const ed = RuleEditor.mount(host, s, {});
+            const label = host.querySelector('#tpEnabled').parentElement.textContent.trim();
+            const res = {};
+            for (const v of ['0.5', '50', '1', '0']) {
+                host.querySelector('#tpValue').value = v;
+                res[v] = ed.validate();
+            }
+            host.querySelector('#tpValue').value = '0.4';
+            const tp = ed.getStrategy().exit_rules.take_profit;
+            ed.destroy();
+            return { label, res, tp };
+        }""")
+        msg = ("take profit: the fraction of credit must be greater than 0 and less than 1 "
+               "(0.5 = close at half the credit)")
+        assert out["label"] == "Take profit at fraction of credit (0-1)"
+        assert out["res"] == {"0.5": [], "50": [msg], "1": [msg], "0": [msg]}
+        assert out["tp"] == {"mode": "pct_credit", "value": 0.4}
+    finally:
+        browser.close()

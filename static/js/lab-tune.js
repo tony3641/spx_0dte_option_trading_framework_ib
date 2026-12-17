@@ -39,7 +39,7 @@
         'volatility.vix_op': { kind: 'op', label: 'VIX gate op', options: ['above', 'below', 'range'] },
         'volatility.vix_value': { kind: 'number', label: 'VIX gate level', min: 0 },
         'exit.stop_multiplier': { kind: 'number', label: 'Stop-loss multiplier', min: 0, positive: true },
-        'take_profit.pct': { kind: 'number', label: 'Take-profit % of credit', min: 0, positive: true },
+        'take_profit.pct': { kind: 'number', label: 'Take-profit fraction of credit (0-1)', min: 0, positive: true, belowOne: true },
         'budget': { kind: 'number', label: 'Budget', min: 0 },
         'short_distance.min_sd': { kind: 'number', label: 'Distance min moves (VIX1D)', min: 0 },
         'short_distance.max_sd': { kind: 'number', label: 'Distance max moves (VIX1D)', min: 0 },
@@ -160,6 +160,7 @@
             if (info.min != null && n < info.min) return { error: info.label + ' must be at least ' + info.min + '.' };
             if (info.positive && n <= 0) return { error: info.label + ' must be greater than 0.' };
             if (info.max != null && n > info.max) return { error: info.label + ' must be at most ' + info.max + '.' };
+            if (info.belowOne && n >= 1) return { error: info.label + ' must be less than 1 (0.5 = close at half the credit).' };
             out.push(n);
         }
         return out.length ? { values: out } : { error: 'Enter a value first.' };

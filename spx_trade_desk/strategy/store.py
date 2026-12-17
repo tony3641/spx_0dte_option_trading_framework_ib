@@ -7,7 +7,7 @@ from typing import Dict, Optional
 
 from spx_trade_desk.resources import CONFIG_DIR
 from spx_trade_desk.strategy.models import Strategy
-from spx_trade_desk.strategy.rules import live_rule_problems
+from spx_trade_desk.strategy.rules import live_rule_problems, take_profit_problems
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +29,17 @@ def load_strategies(path=None) -> Dict[str, Strategy]:
         if not isinstance(data, dict):
             return {}
         data = {name: Strategy.from_dict(d) for name, d in data.items()}
-        return validate_strategy_tree(data)
+        out = validate_strategy_tree(data)
     except Exception as e:
         logger.error(f"Failed to load strategies from {p}: {e} — starting empty")
         return {}
+    for name, s in out.items():
+        problems = take_profit_problems(s)
+        if problems and s.armed:
+            # Kept (never dropped: saving would lose it) but never armed with a bad value.
+            logger.error(f"Disarming strategy '{name}': {'; '.join(problems)}")
+            s.armed = False
+    return out
 
 
 def validate_strategy_tree(strategies) -> dict:
@@ -40,7 +47,8 @@ def validate_strategy_tree(strategies) -> dict:
 
     Drops (fail-safe, logged): a child whose parent is missing, a child with no
     enabled trigger, any strategy in a parent cycle, and a wave strategy that fails
-    ``live_rule_problems`` (in a family, or no stop). Any other master is kept.
+    ``live_rule_problems`` (in a family, or no stop). Any other master is kept. A bad take
+    profit value never drops a strategy (``load_strategies`` disarms it instead).
     """
     ok = dict(strategies)
 
@@ -62,7 +70,7 @@ def validate_strategy_tree(strategies) -> dict:
                 logger.error(f"Dropping strategy '{n}': parent '{s.parent_name}' not found")
                 del ok[n]; changed = True; continue
             if s.waves:
-                problems = live_rule_problems(s, ok)
+                problems = live_rule_problems(s, ok, check_take_profit=False)
                 if problems:
                     logger.error(f"Dropping strategy '{n}': {'; '.join(problems)}")
                     del ok[n]; changed = True; continue
@@ -78,11 +86,14 @@ def validate_strategy_tree(strategies) -> dict:
     return ok
 
 
-def save_strategies(path, strategies: Dict[str, Strategy]) -> None:
+def save_strategies(path, strategies: Dict[str, Strategy], checked=None) -> None:
     """Write the whole set. Raises ValueError (nothing written) when any strategy
-    fails ``live_rule_problems``."""
+    fails ``live_rule_problems``. The take-profit value is checked only for the strategies
+    named in ``checked`` (all when None): one saved before the rule existed never blocks
+    saving or deleting the others."""
     for s in strategies.values():
-        problems = live_rule_problems(s, strategies)
+        problems = live_rule_problems(s, strategies,
+                                      check_take_profit=checked is None or s.name in checked)
         if problems:
             raise ValueError("; ".join(problems))
     p = _resolve(path)
@@ -97,7 +108,7 @@ def save_strategies(path, strategies: Dict[str, Strategy]) -> None:
 def save_strategy(path, strategy: Strategy) -> None:
     strategies = load_strategies(path)
     strategies[strategy.name] = strategy
-    save_strategies(path, strategies)
+    save_strategies(path, strategies, checked={strategy.name})
 
 
 def delete_strategy(path, name: str) -> bool:
@@ -105,5 +116,5 @@ def delete_strategy(path, name: str) -> bool:
     if name not in strategies:
         return False
     del strategies[name]
-    save_strategies(path, strategies)
+    save_strategies(path, strategies, checked=set())
     return True

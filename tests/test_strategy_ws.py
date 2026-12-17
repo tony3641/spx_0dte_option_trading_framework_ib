@@ -494,3 +494,53 @@ async def test_status_push_loop_broadcasts_wave_status(monkeypatch):
 
     statuses = [m for m in messages if m["type"] == "strategy_status"]
     assert [m["data"]["name"] for m in statuses] == ["WaveTest"]
+
+
+# ---------------------------------------------------------------------------
+# Take profit fraction of credit (final review I3)
+# ---------------------------------------------------------------------------
+TP_MSG = ("take profit: the fraction of credit must be greater than 0 and less than 1 "
+          "(0.5 = close at half the credit)")
+
+
+@pytest.mark.asyncio
+async def test_strategy_save_refuses_a_take_profit_fraction_of_1_or_more(app_state, tmp_path,
+                                                                         monkeypatch):
+    p = tmp_path / "strategies.json"
+    monkeypatch.setattr(store, "STRATEGIES_PATH", p)
+    body = _body("TpTest")
+    body["exit_rules"] = {"take_profit": {"mode": "pct_credit", "value": 50}}
+    ws = FakeWS([f"strategy_save:{json.dumps(body)}"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    assert [e["data"]["message"] for e in ws.sent_by_type("strategy_error")] == [TP_MSG]
+    assert "TpTest" not in app_state.strategies and not p.exists()
+
+
+@pytest.mark.asyncio
+async def test_strategy_arm_refuses_a_take_profit_fraction_of_1_or_more(app_state):
+    from spx_trade_desk.strategy.models import ExitRules, TakeProfit
+    app_state.strategies["TpTest"] = Strategy(
+        name="TpTest", direction="bull_put", conditions=[],
+        exit_rules=ExitRules(take_profit=TakeProfit(mode="pct_credit", value=1.0)))
+    ws = FakeWS(["strategy_arm:TpTest"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    assert app_state.strategies["TpTest"].armed is False
+    assert [e["data"]["message"] for e in ws.sent_by_type("strategy_error")] == [
+        f"strategy TpTest: {TP_MSG}"]
+    assert ws.sent_by_type("strategy_list")                   # the button repaints as off
+
+
+def test_discord_arm_refuses_a_take_profit_fraction_of_1_or_more(app_state):
+    from spx_trade_desk.discord.bot import arm_strategy
+    from spx_trade_desk.strategy.models import ExitRules, TakeProfit
+    app_state.strategies["TpTest"] = Strategy(
+        name="TpTest", direction="bull_put", conditions=[],
+        exit_rules=ExitRules(take_profit=TakeProfit(mode="pct_credit", value=1.0)))
+    assert arm_strategy(app_state, "TpTest") == {"ok": False,
+                                                 "error": f"strategy TpTest: {TP_MSG}"}
+    assert app_state.strategies["TpTest"].armed is False
+

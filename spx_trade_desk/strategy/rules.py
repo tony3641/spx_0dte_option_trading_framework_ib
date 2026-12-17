@@ -20,6 +20,8 @@ NO_ENTRY_WINDOW = ("a strategy with waves has no entry window condition "
                    "(each wave has its own window)")
 DISTANCE_ORDER = "distance: max moves must not be below min moves"
 STOP_CAP = "daily stop cap must be a whole number of at least 1"
+TP_FRACTION = ("take profit: the fraction of credit must be greater than 0 and less than 1 "
+               "(0.5 = close at half the credit)")
 
 
 def _is_whole(v: Any) -> bool:
@@ -80,9 +82,24 @@ def wave_problems(strategy: Strategy) -> List[str]:
     return out
 
 
-def live_rule_problems(strategy: Strategy, all_strategies: Dict[str, Strategy]) -> List[str]:
+def take_profit_problems(strategy: Strategy) -> List[str]:
+    """A ``pct_credit`` take profit is a fraction of the credit: 0 < value < 1. (The live
+    rule closes when the spread's mark is at or below value x credit, so 1 or more would close
+    every entry at once.)"""
+    tp = strategy.exit_rules.take_profit
+    if tp is None or tp.mode != "pct_credit":
+        return []
+    v = _number(tp.value)
+    return [] if v is not None and 0 < v < 1 else [TP_FRACTION]
+
+
+def live_rule_problems(strategy: Strategy, all_strategies: Dict[str, Strategy],
+                       check_take_profit: bool = True) -> List[str]:
     """``wave_problems`` plus the live-only rules: a wave strategy is outside any
-    parent/child family and has a stop-loss multiplier with hold-to-expiry off."""
+    parent/child family and has a stop-loss multiplier with hold-to-expiry off, and any
+    strategy's ``pct_credit`` take profit is between 0 and 1 (``take_profit_problems``;
+    ``check_take_profit=False`` leaves it out, for the load and for strategies a save does not
+    touch, so an old file still loads)."""
     out = wave_problems(strategy)
     if strategy.waves:
         named_as_parent = any(o.parent_name == strategy.name
@@ -92,4 +109,6 @@ def live_rule_problems(strategy: Strategy, all_strategies: Dict[str, Strategy]) 
         er = strategy.exit_rules
         if er.stop_loss is None or er.hold_to_expire:
             out.append(STOP_REQUIRED)
+    if check_take_profit:
+        out.extend(take_profit_problems(strategy))
     return out

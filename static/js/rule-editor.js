@@ -326,8 +326,8 @@ const RuleEditor = (function () {
             </div>
             <label>Exit rules</label>
             <div>
-              <label><input type="checkbox" id="tpEnabled" onchange="${call('toggleTp')}"> Take Profit</label>
-              <input id="tpValue" placeholder="% of credit or $" />
+              <label><input type="checkbox" id="tpEnabled" onchange="${call('toggleTp')}"> Take profit at fraction of credit (0-1)</label>
+              <input id="tpValue" type="number" step="0.05" min="0" max="1" placeholder="0.5 = close at half the credit" />
               <label><input type="checkbox" id="slEnabled"> Stop Loss (multiplier of credit)</label>
               <input id="slMultiplier" type="number" step="0.1" placeholder="multiplier (e.g. 5 = 5x credit)" />
             </div>
@@ -445,8 +445,10 @@ const RuleEditor = (function () {
             if (tpEnabled) {
                 const raw = q('tpValue').value.trim();
                 const v = Number(raw);
-                if (!raw || !Number.isFinite(v) || v <= 0) errors.push('Take profit must be a positive number');
-                else tp = { mode: 'pct_credit', value: v };
+                // The same message as strategy/rules.py TP_FRACTION.
+                if (!raw || !Number.isFinite(v) || v <= 0 || v >= 1) {
+                    errors.push('take profit: the fraction of credit must be greater than 0 and less than 1 (0.5 = close at half the credit)');
+                } else tp = { mode: 'pct_credit', value: v };
             }
             if (slEnabled) {
                 const raw = q('slMultiplier').value.trim();
@@ -910,7 +912,7 @@ const RuleEditor = (function () {
         html += row('Direction', esc(s.direction === 'bear_call' ? 'Bear call' : 'Bull put'));
         html += row('Run days', esc(days || 'none') + (gates ? ' (' + esc(gates) + ')' : ''));
         html += row('Budget', s.budget != null ? '$' + esc(Number(s.budget).toLocaleString()) : 'n/a', 'budget');
-        html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' (% of credit)' : '') : 'none',
+        html += row('Take profit', tp ? esc(tp.value) + (tp.mode === 'pct_credit' ? ' x credit (fraction)' : '') : 'none',
                     'take_profit.pct');
         html += row('Stop loss', sl ? esc(sl.multiplier) + 'x credit' : 'none', 'exit.stop_multiplier');
         // With Try... controls the cap shows even when off: an unset cap is still worth trying.

@@ -26,6 +26,7 @@ from spx_trade_desk.ib.connection import update_vix
 from spx_trade_desk.strategy.engine import mode_switch_error, reset_strategy_runtime, wave_status
 from spx_trade_desk.strategy.store import load_strategies, save_strategy, delete_strategy
 from spx_trade_desk.strategy.models import Strategy
+from spx_trade_desk.strategy.rules import take_profit_problems
 from spx_trade_desk.web import push
 from spx_trade_desk.web.push import ClientChannel, encode, record_client_perf, stamp
 
@@ -393,6 +394,12 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
                 elif msg.startswith("strategy_arm:"):
                     s = state.strategies.get(_unquote_name(msg.split(":", 1)[1]))
                     if s is not None:
+                        problems = take_profit_problems(s)
+                        if problems:          # never armed with a value saved before the rule
+                            out.send_message({"type": "strategy_error", "data": {
+                                "message": f"strategy {s.name}: {problems[0]}"}})
+                            out.send_message(_strategy_list_payload(state))
+                            continue
                         s.armed = True
                         reset_strategy_runtime(state, s.name)
                         out.send_message(_strategy_list_payload(state))

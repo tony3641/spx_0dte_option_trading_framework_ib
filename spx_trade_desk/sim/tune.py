@@ -266,8 +266,9 @@ def apply_knobs(strategy: Strategy, knobs: Dict[str, Any]) -> Strategy:
                 strategy.exit_rules.take_profit = None
             else:
                 pct = _as_float(name, value, 0.0)
-                if pct <= 0:
-                    raise ValueError(f"{name} must be > 0, got {pct}")
+                if not 0 < pct < 1:
+                    raise ValueError(f"{name} must be greater than 0 and less than 1 "
+                                     f"(a fraction of the credit), got {pct}")
                 strategy.exit_rules.take_profit = TakeProfit(mode="pct_credit", value=pct)
         elif name == "budget":
             if value is None:

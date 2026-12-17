@@ -705,3 +705,9 @@ def test_holdout_below_min_days_notice(tmp_path):
         assert float(row["held_out_total"]) == 0.0
         assert float(row["tuned_total"]) == pytest.approx(
             by_name[row["variant"]]["summary"]["total"])
+
+
+@pytest.mark.parametrize("value", [0, 1, 1.5, 50])
+def test_take_profit_knob_must_be_a_fraction_below_1(value):
+    with pytest.raises(ValueError, match="greater than 0 and less than 1"):
+        tune.apply_knobs(_strategy(), {"take_profit.pct": value})
