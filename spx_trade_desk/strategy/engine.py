@@ -1042,22 +1042,41 @@ def _legacy_stop_working(state, trade: Optional[dict]) -> bool:
             and not _stop_order_filled(state, stop_id))
 
 
+def strategy_busy(state, name: str) -> bool:
+    """The strategy holds a working entry, an open spread or a stop that may still be working,
+    in either mode: legacy pending entry, open trade, open-position key or a done trade whose
+    stop is not retired; or any wave slot with a working entry, an open spread or a stop not
+    yet retired."""
+    rt = getattr(state, "runtime", {}).get(name)
+    if rt is None:
+        return name in (getattr(state, "strategy_open_positions", None) or {})
+    legacy_busy = (rt.pending is not None or (rt.trade is not None and not rt.done)
+                   or name in state.strategy_open_positions
+                   or _legacy_stop_working(state, rt.trade))   # done, its stop not yet retired
+    return legacy_busy or any(_slot_busy(state, s) or _legacy_stop_working(state, s.trade)
+                              for s in rt.slots.values())
+
+
 def mode_switch_error(state, old: Optional[Strategy], new: Strategy) -> Optional[str]:
     """The save error for an edit that adds or removes waves (none <-> some) while the
     strategy holds a working entry or an open spread in either mode, else None. Changing the
     waves of a strategy that keeps having waves stays allowed."""
     if old is None or bool(old.waves) == bool(new.waves):
         return None
-    rt = getattr(state, "runtime", {}).get(new.name)
-    if rt is None:
+    if getattr(state, "runtime", {}).get(new.name) is None:
         return None
-    legacy_busy = (rt.pending is not None or (rt.trade is not None and not rt.done)
-                   or new.name in state.strategy_open_positions
-                   or _legacy_stop_working(state, rt.trade))   # done, its stop not yet retired
-    slots_busy = any(_slot_busy(state, s) for s in rt.slots.values())
-    if legacy_busy or slots_busy:
+    if strategy_busy(state, new.name):
         return (f"strategy {new.name}: waves can't be added or removed while it has a working "
                 f"entry or an open spread; save again once it is flat")
+    return None
+
+
+def delete_error(state, name: str) -> Optional[str]:
+    """The error for deleting a strategy that is still busy (``strategy_busy``), else None:
+    once deleted the engine would stop following its working entry, stop and take profit."""
+    if strategy_busy(state, name):
+        return (f"strategy {name}: can't be deleted while it has a working entry, an open "
+                f"spread or a working stop; delete it once it is flat")
     return None
 
 

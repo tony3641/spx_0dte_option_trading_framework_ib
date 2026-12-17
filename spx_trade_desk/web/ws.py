@@ -23,7 +23,8 @@ from spx_trade_desk.market.price_bars import snapshot_payload
 from spx_trade_desk.ib.account import refresh_account_state, build_account_payload
 from spx_trade_desk.ib.orders import handle_place_order, handle_cancel_order
 from spx_trade_desk.ib.connection import update_vix
-from spx_trade_desk.strategy.engine import mode_switch_error, reset_strategy_runtime, wave_status
+from spx_trade_desk.strategy.engine import (delete_error, mode_switch_error,
+                                            reset_strategy_runtime, wave_status)
 from spx_trade_desk.strategy.store import load_strategies, save_strategy, delete_strategy
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.strategy.rules import take_profit_problems
@@ -388,6 +389,11 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
 
                 elif msg.startswith("strategy_delete:"):
                     name = _unquote_name(msg.split(":", 1)[1])
+                    err = delete_error(state, name)
+                    if err:                   # the engine must keep following its orders
+                        out.send_message({"type": "strategy_error", "data": {"message": err}})
+                        out.send_message(_strategy_list_payload(state))   # the client restores it
+                        continue
                     state.strategies.pop(name, None)
                     delete_strategy(None, name)
 

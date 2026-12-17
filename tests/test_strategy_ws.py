@@ -544,3 +544,86 @@ def test_discord_arm_refuses_a_take_profit_fraction_of_1_or_more(app_state):
                                                  "error": f"strategy TpTest: {TP_MSG}"}
     assert app_state.strategies["TpTest"].armed is False
 
+
+# ---------------------------------------------------------------------------
+# Delete refused while the strategy is busy (final review I4)
+# ---------------------------------------------------------------------------
+DELETE_MSG = ("strategy WaveTest: can't be deleted while it has a working entry, an open spread "
+              "or a working stop; delete it once it is flat")
+
+
+class _StopHandle:
+    def __init__(self, status="PreSubmitted"):
+        self.status, self.filled, self.remaining = status, 0.0, 1.0
+
+
+def _busy_legacy_pending(state):
+    from spx_trade_desk.strategy.engine import get_runtime
+    get_runtime(state, "WaveTest").pending = {"order_id": 501, "candidate": {}, "qty": 1}
+
+
+def _busy_legacy_open(state):
+    from spx_trade_desk.strategy.engine import get_runtime
+    rt = get_runtime(state, "WaveTest")
+    rt.entered = True
+    rt.trade = _trade()
+
+
+def _busy_legacy_stop_working(state):
+    from spx_trade_desk.strategy.engine import get_runtime
+    rt = get_runtime(state, "WaveTest")
+    rt.entered = rt.done = True                      # closed by take profit, stop not retired
+    rt.trade = dict(_trade(close_reason="take_profit"), stop_order_id=77)
+    state.active_trades = {77: _StopHandle()}
+
+
+def _busy_slot_open(state):
+    from spx_trade_desk.strategy.engine import get_runtime
+    from spx_trade_desk.strategy.models import SlotState
+    get_runtime(state, "WaveTest").slots[1] = SlotState(wave=1, trade=_trade())
+
+
+def _busy_slot_stop_working(state):
+    from spx_trade_desk.strategy.engine import get_runtime
+    from spx_trade_desk.strategy.models import SlotState
+    trade = dict(_trade(close_reason="take_profit"), stop_order_id=77)
+    get_runtime(state, "WaveTest").slots[1] = SlotState(wave=1, trade=trade, done=True)
+    state.active_trades = {77: _StopHandle()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [_busy_legacy_pending, _busy_legacy_open,
+                                  _busy_legacy_stop_working, _busy_slot_open,
+                                  _busy_slot_stop_working])
+async def test_strategy_delete_refused_while_busy(app_state, tmp_path, monkeypatch, busy):
+    p = tmp_path / "strategies.json"
+    monkeypatch.setattr(store, "STRATEGIES_PATH", p)
+    app_state.positions = []
+    app_state.strategies["WaveTest"] = Strategy.from_dict(_body("WaveTest"))
+    store.save_strategy(None, app_state.strategies["WaveTest"])
+    busy(app_state)
+    ws = FakeWS(["strategy_delete:WaveTest"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    assert [e["data"]["message"] for e in ws.sent_by_type("strategy_error")] == [DELETE_MSG]
+    assert "WaveTest" in app_state.strategies and "WaveTest" in store.load_strategies()
+    lists = ws.sent_by_type("strategy_list")
+    assert lists and "WaveTest" in [s["name"] for s in lists[-1]["data"]["strategies"]]
+
+
+@pytest.mark.asyncio
+async def test_strategy_delete_allowed_once_flat(app_state, tmp_path, monkeypatch):
+    from spx_trade_desk.strategy.engine import get_runtime
+    monkeypatch.setattr(store, "STRATEGIES_PATH", tmp_path / "strategies.json")
+    app_state.strategies["WaveTest"] = Strategy.from_dict(_body("WaveTest"))
+    store.save_strategy(None, app_state.strategies["WaveTest"])
+    rt = get_runtime(app_state, "WaveTest")
+    rt.entered = rt.done = True
+    rt.trade = dict(_trade(close_reason="stop_loss"), stop_order_id=77, stop_retired=True)
+    ws = FakeWS(["strategy_delete:WaveTest"])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    assert ws.sent_by_type("strategy_error") == []
+    assert "WaveTest" not in app_state.strategies and "WaveTest" not in store.load_strategies()
