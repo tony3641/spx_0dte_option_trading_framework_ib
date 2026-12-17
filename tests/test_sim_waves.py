@@ -154,6 +154,15 @@ def test_daily_stop_cap_blocks_third_wave():
     assert len(_run(_strategy(waves, cap=3), script).trades) == 3
 
 
+def test_daily_stop_cap_binds_on_the_bar_of_the_stop():
+    # Both spreads stop at bar 3 (09:34): a wave starting on that bar opens nothing, as live
+    # counts a stop the moment its order fills, before the next entry.
+    waves = [WaveSpec("09:31", "09:35"), WaveSpec("09:31", "09:35"), WaveSpec("09:34", "09:50")]
+    script = {0: 5000.0, 3: 4980.0}
+    assert [t.wave for t in _run(_strategy(waves), script).trades] == [1, 2, 3]
+    assert [t.wave for t in _run(_strategy(waves, cap=2), script).trades] == [1, 2]
+
+
 def test_daily_stop_cap_blocks_a_reentry():
     waves = [WaveSpec("09:31", "09:55", reentries=2)]
     r = _run(_strategy(waves, cap=1), {0: 5000.0, 3: 4980.0})

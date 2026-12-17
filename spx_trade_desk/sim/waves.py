@@ -19,7 +19,8 @@ strikes are free again and when the slot may re-enter.
   max_lots)``; 0 means no entry at that bar.
 - **Re-entry:** after a stop at bar e, the slot is idle again from e + 1 while
   ``reentries`` allow and e + 1 is inside its window; any other exit ends the slot.
-- **Daily stop cap:** no slot enters at bar t once the stops with exit bar < t reach the cap.
+- **Daily stop cap:** no slot enters at bar t once the stops with exit bar <= t reach the cap
+  (a stop on bar t binds entries on that bar, as live counts it the moment it fills).
 """
 from typing import List, Optional
 
@@ -74,7 +75,7 @@ def run_waves(model, cfg: SimRunConfig, strategy: Strategy, paths, ladder: np.nd
     open_from = np.full((k, n), -1, dtype=np.int64)    # ... from its entry bar
     open_to = np.full((k, n), -2, dtype=np.int64)      # ... through its exit bar
     stops_at = np.zeros((n, steps), dtype=np.int64)    # stops by exit bar, all slots
-    stops_before = np.zeros(n, dtype=np.int64)
+    stops_by = np.zeros(n, dtype=np.int64)            # stops with exit bar <= t
     trades: List[List[WaveTrade]] = [[] for _ in range(n)]
     mtms: List[List[np.ndarray]] = [[] for _ in range(n)]
     never = np.full(n, steps, dtype=np.int64)
@@ -93,9 +94,8 @@ def run_waves(model, cfg: SimRunConfig, strategy: Strategy, paths, ladder: np.nd
     t_lo = min((start_bar[i] for i in running), default=steps)
     t_hi = max((end_bar[i] for i in running), default=-1)
     for t in range(t_lo, t_hi + 1):
-        if t > 0:
-            stops_before += stops_at[:, t - 1]
-        cap_ok = stops_before < cap if cap is not None else None
+        stops_by += stops_at[:, t]       # every spread open at t was entered before t
+        cap_ok = stops_by < cap if cap is not None else None
         bq = None
         for i in running:
             if t < start_bar[i] or t > end_bar[i]:
