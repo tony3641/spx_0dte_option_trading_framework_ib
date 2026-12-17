@@ -18,7 +18,7 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
 - **Real-time option chain streaming** — live 0DTE chain with greeks, wall/flip markers, and a strike filter; only changed fields stream and the table is patched in place.
 - **Account / Order Management tab** — account summary, portfolio positions (legs filled together as one combo order today are grouped into one expandable spread row, here and on the Dashboard; the spread row's Liquidate closes all of its spreads as one combo order, started at the legs' net mid and stepped one tick toward the market every 0.3 s for up to 10 steps), today's executions, and order placement with **Stop Limit** support (also accessible as an order-entry widget on the dashboard).
 - **Strategies tab** — the live desk: the server watches the market for your armed strategies. The tab lists strategies with Arm, Disarm and Delete, shows a read-only rules summary, and has **Edit in Lab**, which copies a strategy into a disarmed draft in the Strategy Lab (rules are edited there, not here):
-  - Conditions (entry window, short delta, spread width, credit, trend, volatility), triggers, and a candidate scanner.
+  - Conditions (entry window, short delta, short distance from spot, spread width, credit, trend, volatility), triggers, and a candidate scanner. Optional entry **waves** and a **daily stop cap** (see "Waves and distance rules" below).
   - **Budget-based position sizing** with total-credit preview per candidate.
   - Live candidates ranked best-first, each with a one-click **Place** button.
   - **Take-profit** (idempotent close loop, per-leg limit prices): `pct_credit` fires when the spread's mid mark from chain quotes is at or below the fraction of the fill credit (the simulator's rule), `dollar` when the position's unrealized P&L reaches that many dollars, `credit_price` when the mark is at or below that price. A stale leg quote gives no mark. It closes the spreads the strategy opened (the spreads held at its strikes, capped at its entry size). **Stop-loss** as a single credit multiplier.
@@ -211,7 +211,54 @@ hold-out guard.
 
 ### Waves and distance rules
 
-How the simulator and the live engine treat the piece-2 rules:
+Three optional rules (piece 2 of the sim-to-live plan), shared by the rule editor, the simulator
+and the live engine. A strategy that uses none of them runs exactly as before. In plain words:
+
+- **Waves** split the day into entry slots. Each wave has its own start and end time (ET),
+  budget, min and max spreads and number of re-entries. Windows may overlap: the waves then
+  scan side by side, the lower wave picks first and no two waves hold a spread on the same
+  strike. From wave 2 on, **wait for previous** (`wait_for_previous`) keeps a wave closed until
+  the previous wave's first fill or the end of the previous wave's window, whichever comes
+  first (never before the wave's own start). A wave **re-enters only after a stop**, while it
+  has re-entries left, its window is still open and the daily stop cap is not reached; a take
+  profit, expiry or manual close ends the wave for the day. **Size** is the wave's budget (blank:
+  the strategy's) divided by the spread's margin (width x 100), capped at max spreads (and,
+  live, by ExcessLiquidity); below min spreads the wave doesn't enter and keeps scanning, and
+  with no budget anywhere it takes max spreads (or 1). **+ previous wave's surplus**
+  (`carry_surplus`, which turns waiting on) adds the budget the previous wave did not use at its
+  first fill (its whole budget if it never filled). A strategy with waves has no
+  `entry_window` condition (each wave has its own) and, to go live, needs a stop-loss
+  multiplier, cannot hold to expiry and cannot be a parent or a child. Adding or removing
+  waves is refused while the strategy has an open spread or a working entry order; save again
+  once it is flat (editing the waves it keeps is allowed).
+- **Short distance** (`short_distance`) keeps only short strikes far enough below spot (above,
+  for a bear call): `min_sd` / `max_sd` in VIX1D-implied standard moves of the time left today
+  (`ln(spot / strike) / (VIX1D / 100 x sqrt(minutes left / 525600))`, `strategy/distance.py`)
+  and `min_points`, the plain distance in index points. Blank bounds are off. Live, a strategy
+  with this condition makes no entry while there is no VIX1D print or the last one is older than
+  120 s (blocker `vix1d_stale`).
+- **Daily stop cap** (`daily_stop_cap`, blank = off): once this many stops have hit today,
+  across all waves, no wave opens a new spread. A stop counts the moment its order fills, not
+  when the position shows flat. The count starts again each day. Both engines apply it to
+  strategies with waves.
+- **Unfilled entries** (every automated strategy, with or without waves): an entry order that
+  hasn't filled after 120 s, or is still working when its window ends, is cancelled and the
+  strategy rescans with the current best candidate; nothing is used up. A partial fill keeps
+  working until then and becomes the trade for the spreads that filled, with its stop sized to
+  them; the stop is re-checked every 3 s tick against the spreads the strategy itself still
+  holds (lots held by hand at the same strikes don't count). What IB does with a combo
+  bracket's stop after a partial fill is not verified yet: check the partial-fill stop handling
+  on a paper gateway before relying on it.
+- **Take profit** fires on the spread's mark against its fill credit: `pct_credit` closes when
+  the mid mark from chain quotes (short mid - long mid) is at or below that fraction of the
+  credit the entry actually filled at, the simulator's rule. It needs fresh quotes on both legs
+  (a missing or stale quote gives no mark, so no close), and it closes only the spreads the
+  strategy opened, never lots placed by hand at the same strikes.
+- **Positions first:** no automated entry is placed until IB's account download has completed
+  after a start or a reconnect (blocker `positions_loading`), so spreads already held are seen
+  before anything new is opened.
+
+How the simulator and the live engine implement them:
 
 - **Waves** (`sim/waves.py`): a strategy with waves runs each wave as a slot with its own
   window, size and re-entries, in one bar loop per path; a strategy without waves runs exactly
@@ -226,7 +273,10 @@ How the simulator and the live engine treat the piece-2 rules:
   keeps the spreads in `by_wave` (`date, wave, entry_time, exit_time, exit_reason, short,
   long, qty, fill_credit, net`). The Monte Carlo result has the table per sweep cell and, at
   its root, the first cell's (`risk.wave_table`); counts and net are totals over the paths.
-  Without waves every `waves` is null and nothing else changes.
+  Without waves every `waves` is null and nothing else changes. The Lab shows the table on
+  the Replay page (all replayed days, plus a Waves column in the day table and `waves_traded`
+  in its CSV) and on the Monte Carlo page (the selected sweep row's table); both are hidden for
+  a strategy without waves, and an average credit with no entries shows as a dash.
 - **Waves live** (`strategy/engine.py` `run_strategy_tick`): each wave is a slot
   (`RuntimeState.slots`, a `SlotState` per wave) with its own window, working entry, trade,
   stop and take profit, tracked in `strategy_open_positions` under `"<name>#w<wave>"`. Every

@@ -95,6 +95,13 @@
 .lab-rule-panel-head .help:hover .tooltip, .lab-rule-panel-head .help:focus .tooltip { display: block; }
 /* The rule panel sits against the right edge: open its tooltip leftwards so it stays on screen. */
 .lab-rule-panel-head .help .tooltip { left: auto; right: -8px; transform: none; }
+/* "Rule help" line under the rules summary: one "?" per piece-2 rule (waves, distance, stop cap, re-entry). */
+.lab-rule-help { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 6px 0;
+  font-size: 12px; color: var(--text-muted); }
+.lab-rule-help-item { display: inline-flex; align-items: center; }
+/* Its tooltips open under the whole line, at the line's width, so none leaves the drawer. */
+.lab-rules .lab-rule-help .help { position: static; }
+.lab-rules .lab-rule-help .help .tooltip { top: calc(100% + 4px); left: 0; right: 0; width: auto; transform: none; }
 
 /* "?" chips beside the dialog buttons (promote and delete-confirm dialog footers). */
 #labTab .lab-modal-btn { display: inline-flex; align-items: center; gap: 4px; }
@@ -297,6 +304,8 @@
 .lab-rp-table td.neg { color: var(--down); }
 .lab-rp-table tr.held td { background: var(--accent-bg); }
 .lab-rp-table tr.skipped td { color: var(--text-faint); }
+/* The day table's Waves column shows only for a strategy with waves (lab-replay.js sets data-waves). */
+.lab-rp-table:not([data-waves="on"]) .lab-rp-wavecol { display: none; }
 .lab-rp-scroll { max-height: 420px; overflow: auto; background: var(--bg-panel);
   border: 1px solid var(--border); border-radius: var(--r-md); }
 .lab-rp-scroll .lab-rp-table th, .lab-rp-scroll .lab-rp-table td { padding: 4px 6px; }
