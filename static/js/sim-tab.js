@@ -192,6 +192,8 @@
         purgeCharts();
         $('simTiles').innerHTML = '';
         $('simSweep').innerHTML = '';
+        $('simWaves').textContent = '';
+        $('simWavesBlock').hidden = true;
         $('simDataInfo').textContent = '';
         $('simDDSub').textContent = '';
         $('simProgress').style.width = '0%';
@@ -267,6 +269,14 @@
             selectedCell = parseInt(tr.dataset.i, 10);
             render();
         }));
+    }
+
+    // Per-wave table of the selected sweep cell (lab-mc.js renders it); hidden for a strategy
+    // without waves, whose cells carry waves: null.
+    function waveTable(cell) {
+        const waves = cell.waves !== undefined ? cell.waves : currentResult.waves;
+        const shown = window.LabWaveTable ? LabWaveTable.fill($('simWaves'), waves) : false;
+        $('simWavesBlock').hidden = !shown;
     }
 
     const RTH_START_MIN = 570;   // 09:30 ET — mirrors sim_engine / sim_data
@@ -412,6 +422,7 @@
         const cell = currentResult.cells[selectedCell];
         tiles(cell);
         sweepTable();
+        waveTable(cell);
         charts(cell, currentResult.meta);
         spotFanChart(currentResult.meta);
         const m = currentResult.meta;
@@ -452,6 +463,7 @@
             dd: 'Intraday max-drawdown stats across entered paths (mean / p95 / worst).',
             dd_hist: 'Bootstrap resample: per-sequence max drawdowns, their mean/p95 and the ruin probability.',
             fan: 'MTM quantile fan of the open spread through the day (entered paths).',
+            waves: 'Per-wave table of a strategy with waves (null without): entries, stops, re-entries (entries after the first entry of the wave on the same path), net and average fill credit (null when the wave had no entries); counts and net are totals over the paths.',
         };
         return g;
     }

@@ -25,8 +25,10 @@ days with ``replay.run_replay``, whose days are split by ``sim.holdout`` into th
 the held-out span. ``run_replay`` has no cancel hook, so the runner's progress callback raises a
 private exception once Cancel was requested (it unwinds the replay and ends the job
 ``cancelled``). The result is ``{summary_all, summary_tuned, summary_held_out, holdout: {active,
-fraction, tuned_dates, held_out_dates, notice}, days, warnings, caveats, price_sources}``; the
-warnings and caveats are the engine's own, and always present. A range with no replayed day
+fraction, tuned_dates, held_out_dates, notice}, days, waves, warnings, caveats, price_sources}``;
+the warnings and caveats are the engine's own, and always present. ``waves`` is the per-wave
+table over all replayed days (``replay.wave_summary``; each ``summary_*`` carries its own span's
+table under ``waves``), None for a strategy without waves. A range with no replayed day
 (all rows skipped by the strategy's schedule or excluded for their data) is refused naming
 the Data & costs drawer.
 
@@ -838,6 +840,7 @@ def _replay_payload(res, use_holdout: bool) -> dict:
     engine's warnings and caveat are always included: the page shows them above the numbers
     and cannot dismiss them."""
     days, by_strategy = res.days, res.days_by_strategy
+    waves = (res.by_wave, res.n_waves)
     replayed = holdout.replayed_dates(days)
     if not replayed:
         raise JobRefused(_NO_REPLAY_DAYS)
@@ -847,10 +850,12 @@ def _replay_payload(res, use_holdout: bool) -> dict:
     else:
         tuned, held_out, notice = replayed, [], None
     active = bool(held_out)
+    summary_all = holdout.summarize_span(days, replayed, by_strategy, *waves)
     return _scrub({
-        "summary_all": holdout.summarize_span(days, replayed, by_strategy),
-        "summary_tuned": holdout.summarize_span(days, tuned, by_strategy),
-        "summary_held_out": holdout.summarize_span(days, held_out, by_strategy),
+        "summary_all": summary_all,
+        "summary_tuned": holdout.summarize_span(days, tuned, by_strategy, *waves),
+        "summary_held_out": holdout.summarize_span(days, held_out, by_strategy, *waves),
+        "waves": summary_all["waves"],
         "holdout": {"active": active,
                     "fraction": holdout.HOLDOUT_FRACTION if use_holdout else 0.0,
                     "tuned_dates": [d.isoformat() for d in tuned],

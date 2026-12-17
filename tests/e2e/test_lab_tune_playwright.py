@@ -821,6 +821,36 @@ def test_removing_a_rule_drops_its_tried_values_and_updates_the_run_count(env):
         browser.close()
 
 
+def test_tune_page_offers_wave_knobs(env):
+    """A two-wave draft is offered wave1.* and wave2.* Try... controls (wave 1 has no previous
+    wave to carry from or wait for) and no entry_window.* knob: each wave has its own window."""
+    from spx_trade_desk.strategy.models import WaveSpec
+    waved = _strategy(name="WaveTest")
+    waved.conditions = [c for c in waved.conditions if c.kind != "entry_window"]
+    waved.waves = [WaveSpec(start="10:00", end="10:30"),
+                   WaveSpec(start="11:00", end="11:30", reentries=1)]
+    browser, page, errors = _open_tune(env, drafts=(waved,))
+    try:
+        page.wait_for_selector('#labSummary button[data-try-toggle="wave2.reentries"]')
+        offered = page.eval_on_selector_all(
+            "#labSummary button[data-try-toggle]", "els => els.map(e => e.dataset.tryToggle)")
+        for field in ("start", "end", "budget", "min_lots", "max_lots", "reentries"):
+            assert f"wave1.{field}" in offered and f"wave2.{field}" in offered
+        assert "wave2.carry_surplus" in offered and "wave2.wait_for_previous" in offered
+        assert "wave1.carry_surplus" not in offered and "wave1.wait_for_previous" not in offered
+        assert not any(k.startswith("entry_window.") for k in offered)
+        assert not any(k.startswith("wave3.") for k in offered)
+        assert "daily_stop_cap" in offered
+        _add_try(page, "wave2.reentries", [0, 2])
+        assert _text(page, "#labTnRun") == "Run 2 variants"
+        assert page.evaluate("() => LabTune.getTries()") == [
+            {"knob": "wave2.reentries", "values": [0, 2]}]
+        assert "Wave 2 re-entries" in _text(page, "#labTnTries")
+        assert not errors
+    finally:
+        browser.close()
+
+
 # ---- Monte Carlo evaluate ---------------------------------------------------------------------
 
 def _mc_result():

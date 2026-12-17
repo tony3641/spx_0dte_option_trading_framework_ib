@@ -37,23 +37,24 @@
 
 /* Inline "?" help chips + hover tooltip for the sim tiles, chart headers and run-form
    controls. Mirrors the dashboard's existing .chart-title .help pattern (charts.css). */
-.sim-tile .help, .sim-chart-head .help, .sim-panel .help, .sim-actions .help {
+.sim-tile .help, .sim-chart-head .help, .sim-waves-head .help, .sim-panel .help, .sim-actions .help {
   pointer-events: auto; display: inline-block; margin-left: 8px; vertical-align: middle;
   background: var(--bg-raised); color: var(--text-muted); border-radius: 50%; width: 18px; height: 18px;
   line-height: 18px; text-align: center; font-size: 12px; cursor: default; position: relative;
 }
-.sim-tile .help:focus, .sim-chart-head .help:focus, .sim-panel .help:focus, .sim-actions .help:focus { outline: 2px solid var(--border-strong); }
-.sim-tile .help .tooltip, .sim-chart-head .help .tooltip, .sim-panel .help .tooltip, .sim-actions .help .tooltip {
+.sim-tile .help:focus, .sim-chart-head .help:focus, .sim-waves-head .help:focus, .sim-panel .help:focus, .sim-actions .help:focus { outline: 2px solid var(--border-strong); }
+.sim-tile .help .tooltip, .sim-chart-head .help .tooltip, .sim-waves-head .help .tooltip, .sim-panel .help .tooltip, .sim-actions .help .tooltip {
   display: none; position: absolute; top: 26px; left: 50%; transform: translateX(-50%);
   background: var(--bg-overlay); color: var(--text-strong); padding: 8px 10px; border-radius: 6px; font-size: 12px;
   width: 300px; z-index: 40; text-align: left; line-height: 1.25; white-space: normal;
 }
-.sim-tile .help .tooltip::after, .sim-chart-head .help .tooltip::after, .sim-panel .help .tooltip::after, .sim-actions .help .tooltip::after {
+.sim-tile .help .tooltip::after, .sim-chart-head .help .tooltip::after, .sim-waves-head .help .tooltip::after, .sim-panel .help .tooltip::after, .sim-actions .help .tooltip::after {
   content: ''; position: absolute; top: -6px; left: 50%; transform: translateX(-50%);
   border-width: 6px; border-style: solid; border-color: transparent transparent var(--border) transparent;
 }
 .sim-tile .help:hover .tooltip, .sim-tile .help:focus .tooltip,
 .sim-chart-head .help:hover .tooltip, .sim-chart-head .help:focus .tooltip,
+.sim-waves-head .help:hover .tooltip, .sim-waves-head .help:focus .tooltip,
 .sim-panel .help:hover .tooltip, .sim-panel .help:focus .tooltip,
 .sim-actions .help:hover .tooltip, .sim-actions .help:focus .tooltip { display: block; }
 .sim-sweep { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 12px; }
@@ -61,6 +62,10 @@
   padding: 5px 8px; text-align: right; }
 .sim-sweep th:first-child, .sim-sweep td:first-child { text-align: left; }
 .sim-sweep tr.selected { background: var(--up-bg); cursor: pointer; }
+/* Per-wave table of the selected sweep row (strategies with waves only). */
+.sim-waves-head { font-size: 13px; font-weight: 600; color: var(--text); margin-bottom: 4px; opacity: 0.92; }
+.sim-waves td.pos { color: var(--up); }
+.sim-waves td.neg { color: var(--down); }
 
 /* Strategy Lab Monte Carlo page: collapsible run settings and the stale-results banner. */
 .lab-run-settings { margin: 6px 0; }

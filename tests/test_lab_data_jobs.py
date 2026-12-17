@@ -610,7 +610,10 @@ def test_data_endpoint_lists_excluded_days(api, tmp_path, mock_ib, mock_ib_disco
         "days": 6, "usable": 3, "missing": 1, "first": "2026-07-01", "last": "2026-07-09",
         "excluded": [{"date": "2026-07-06", "reason": "spx bars 100/390"},
                      {"date": "2026-07-07", "reason": "no vix1d"},
-                     {"date": "2026-07-08", "reason": "spx bars 0/390"}]}
+                     {"date": "2026-07-08", "reason": "spx bars 0/390"}],
+        "series": {"SPX": {"first": "2026-07-01", "last": "2026-07-09", "days": 5},
+                   "VIX1D": {"first": "2026-07-01", "last": "2026-07-09", "days": 3},
+                   "VIX": {"first": None, "last": None, "days": 0}}}
     assert body["calibration"] == {"present": False}
     assert body["ib_connected"] is False                      # the dashboard has no IB client yet
     api.box["ib"] = mock_ib
@@ -623,7 +626,9 @@ def test_data_endpoint_lists_excluded_days(api, tmp_path, mock_ib, mock_ib_disco
 def test_data_endpoint_with_no_history_and_a_moved_store(api, tmp_path, monkeypatch):
     empty = api.get("/api/lab/data").json()["history"]
     assert empty == {"days": 0, "usable": 0, "missing": 0, "first": None, "last": None,
-                     "excluded": []}
+                     "excluded": [],
+                     "series": {s: {"first": None, "last": None, "days": 0}
+                                for s in ("SPX", "VIX1D", "VIX")}}
     # The store root is resolved on every call, so a moved HISTORY_DIR is followed.
     other = tmp_path / "other_store"
     monkeypatch.setattr(history, "HISTORY_DIR", other)

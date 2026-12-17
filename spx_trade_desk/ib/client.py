@@ -255,6 +255,7 @@ class IBClient(EWrapper, EClient):
         self._connected_evt: Optional[asyncio.Event] = None
         self.account_values: List[AccountValue] = []
         self.portfolio: List[PortfolioItem] = []
+        self.account_download_complete = False   # set by accountDownloadEnd, cleared on (re)subscribe
         self.executions: List[ExecutionRecord] = []
         self.account_dirty = False
         self.on_account_dirty: Optional[Callable] = None
@@ -437,6 +438,7 @@ class IBClient(EWrapper, EClient):
             # IB re-pushes the full account snapshot on (re)subscribe. Start
             # clean so a reconnect/re-subscribe doesn't stack stale entries on
             # top of the incoming snapshot.
+            self.account_download_complete = False   # until this subscription's accountDownloadEnd
             self.account_values = []
             self.portfolio = []
         EClient.reqAccountUpdates(self, subscribe, account)
@@ -488,6 +490,7 @@ class IBClient(EWrapper, EClient):
         self._mark_dirty()
 
     def accountDownloadEnd(self, accountName):
+        self.account_download_complete = True       # the portfolio now holds the full snapshot
         self._mark_dirty()
 
     def execDetails(self, reqId, contract, execution):

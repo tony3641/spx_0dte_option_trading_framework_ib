@@ -326,3 +326,39 @@ def test_claim_slot_busy_message():
         jobs.claim_slot("j3")
     jobs.release_slot("j1")
     jobs.claim_slot("j3")
+
+
+def _distance_override():
+    from spx_trade_desk.strategy.models import Condition
+    from tests.test_sim_engine import _strategy
+    s = _strategy()
+    s.conditions = list(s.conditions) + [Condition(kind="short_distance",
+                                                   params={"min_sd": 0.5})]
+    return s, []
+
+
+def test_distance_without_a_ratio_warns_once(monkeypatch):
+    """The tracked Cold default carries a finite ATM/VIX1D ratio (no warning); a pricing
+    table without one warns once, and only for a strategy that uses distance."""
+    from spx_trade_desk.sim.price_source import VIX1D_RATIO_WARNING, ZModelSource
+    cfg = _cfg(n_paths=20)
+    cold = jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0,
+                                 strategy_override=_distance_override())
+    assert VIX1D_RATIO_WARNING not in cold["meta"]["garch_warnings"]
+
+    def no_ratio(pricer, steps, bar_seconds, atm_vix1d_ratio=None):
+        return ZModelSource(pricer, steps, bar_seconds, atm_vix1d_ratio=float("nan"))
+    monkeypatch.setattr(jobs, "ZModelSource", no_ratio)
+    plain = jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0)
+    assert VIX1D_RATIO_WARNING not in plain["meta"]["garch_warnings"]
+    payload = jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0,
+                                    strategy_override=_distance_override())
+    assert payload["meta"]["garch_warnings"].count(VIX1D_RATIO_WARNING) == 1
+
+
+def test_distance_under_dynamic_k_warns_it_is_not_applied():
+    cfg = _cfg(n_paths=20, strike_mode="dynamic_k", dynamic_k_values=[0.5])
+    payload = jobs.execute_pipeline(cfg, load_bars(cfg), lambda p, m: None, spot0=SPOT0,
+                                    strategy_override=_distance_override())
+    warns = payload["meta"]["garch_warnings"]
+    assert warns.count(jobs.DYNAMIC_K_DISTANCE_WARNING) == 1

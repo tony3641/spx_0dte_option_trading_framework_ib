@@ -249,3 +249,57 @@ def test_promote_check_branches():
                                   result=_replay_result(1.0, dates=()))
     out = promote_check("hash-1", [spanless_newest])
     assert out["status"] == "unchecked"
+
+
+# ---------------------------------------------------------------------------
+# Wave drafts (piece 2): stop rule applies on promote, not to drafts
+# ---------------------------------------------------------------------------
+
+from spx_trade_desk.strategy.models import WaveSpec
+
+_STOP_MSG = "a strategy with waves needs a stop-loss multiplier (and can't hold to expiry)"
+
+
+def _wave_draft(drafts, name="WaveTest"):
+    d = new_draft(drafts, name)
+    d.strategy.waves = [WaveSpec(start="13:00", end="13:30", reentries=1)]
+    return d
+
+
+def test_draft_with_waves_and_no_stop_saves(tmp_path):
+    drafts = {}
+    _wave_draft(drafts)
+    path = tmp_path / "lab_drafts.json"
+    save_drafts(path, drafts)
+    loaded = load_drafts(path)
+    assert loaded["WaveTest"].strategy.waves[0].reentries == 1
+    assert loaded["WaveTest"].strategy.exit_rules.stop_loss is None
+
+
+def test_promote_refuses_wave_draft_without_stop():
+    drafts = {}
+    _wave_draft(drafts)
+    with pytest.raises(PromoteError, match=_STOP_MSG.replace("(", r"\(").replace(")", r"\)")):
+        promote(drafts, "WaveTest", {})
+    drafts["WaveTest"].strategy.exit_rules = ExitRules(stop_loss=StopLoss(multiplier=4.0))
+    assert [s.name for s in promote(drafts, "WaveTest", {})] == ["WaveTest"]
+
+
+def test_promote_refuses_wave_draft_named_as_live_parent():
+    drafts = {}
+    d = _wave_draft(drafts, "MyStrategy")
+    d.strategy.exit_rules = ExitRules(stop_loss=StopLoss(multiplier=4.0))
+    with pytest.raises(PromoteError, match="can't be a parent or a child"):
+        promote(drafts, "MyStrategy", _live(), on_clash="overwrite")
+
+
+def test_rules_hash_unchanged_by_unused_wave_fields():
+    import hashlib, json
+    s = _strategy()
+    legacy = s.to_dict()
+    for k in ("armed", "auto_execute", "waves", "daily_stop_cap"):
+        legacy.pop(k)
+    blob = json.dumps({"strategy": legacy, "children": []}, sort_keys=True, separators=(",", ":"))
+    assert rules_hash(s) == hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    s.daily_stop_cap = 2
+    assert rules_hash(s) != hashlib.sha256(blob.encode("utf-8")).hexdigest()

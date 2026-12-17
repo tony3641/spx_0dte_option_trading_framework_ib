@@ -18,13 +18,13 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
 - **Real-time option chain streaming** — live 0DTE chain with greeks, wall/flip markers, and a strike filter; only changed fields stream and the table is patched in place.
 - **Account / Order Management tab** — account summary, portfolio positions (legs filled together as one combo order today are grouped into one expandable spread row, here and on the Dashboard; the spread row's Liquidate closes all of its spreads as one combo order, started at the legs' net mid and stepped one tick toward the market every 0.3 s for up to 10 steps), today's executions, and order placement with **Stop Limit** support (also accessible as an order-entry widget on the dashboard).
 - **Strategies tab** — the live desk: the server watches the market for your armed strategies. The tab lists strategies with Arm, Disarm and Delete, shows a read-only rules summary, and has **Edit in Lab**, which copies a strategy into a disarmed draft in the Strategy Lab (rules are edited there, not here):
-  - Conditions (entry window, short delta, spread width, credit, trend, volatility), triggers, and a candidate scanner.
+  - Conditions (entry window, short delta, short distance from spot, spread width, credit, trend, volatility), triggers, and a candidate scanner. Optional entry **waves** and a **daily stop cap** (see "Waves and distance rules" below).
   - **Budget-based position sizing** with total-credit preview per candidate.
   - Live candidates ranked best-first, each with a one-click **Place** button.
-  - **Take-profit** (idempotent close loop, per-leg limit prices) and **stop-loss** as a single credit multiplier.
-  - One-shot eval loop with re-entry guards, margin checks, and a kill switch.
+  - **Take-profit** (idempotent close loop, per-leg limit prices): `pct_credit` fires when the spread's mid mark from chain quotes is at or below the fraction of the fill credit (the simulator's rule; the value must be greater than 0 and less than 1, e.g. 0.5 = close at half the credit), `dollar` when the strategy's own spreads have made that many dollars from the mark (`(fill credit - mark) x 100 x its spreads`), `credit_price` when the mark is at or below that price. A stale leg quote gives no mark. It closes only the strategy's own spreads (its lots over the positions held when the entry was placed, capped at its entry size), never lots held by hand at the same strikes, and skips a trade that already closed. **Stop-loss** as a single credit multiplier.
+  - One-shot eval loop with re-entry guards, margin checks, and a kill switch. An auto entry that hasn't filled after 120 s (or is still working when the entry window ends) is cancelled and the strategy rescans; a partial fill keeps working until then, counts for the filled spreads, and its stop is resized (or replaced by a standalone stop) to the filled spreads, then re-checked every cadence against the spreads the strategy itself still holds (lots held by hand at the same strikes don't count): an ended stop, or one whose IB-reported remaining quantity differs (a partly filled stop keeps working for the spreads left), is repaired at most 3 times before an alert, the size only goes down by the stop's own reported fills or after a manual partial close, and the stop is cancelled once the strategy is flat on two distinct position refreshes made after IB's account download completed; a rejected or inactive entry waits 120 s before the next try. A drop in the holding counts as a manual close only when it is the same on two distinct complete refreshes with no new stop fill (positions can show the stop's own fill before its order status), a manual close that the stop's later fill report explains is undone, and a stop that ends Filled while the strategy still holds spreads it should cover is replaced by a standalone stop with an alert. The partial-fill stop handling is not yet verified on the paper gateway.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
-- **Strategy Lab tab** — work on private strategy drafts (start blank, copy a live strategy, or **Edit in Lab** on the Strategies tab), edit their rules with the shared rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed; a promote check warns on a bad held-out run and asks for acknowledgement). Three pages act on the selected draft: **Monte Carlo** (intraday stress test: GJR-GARCH + Student-t paths, z-model pricing from recorded chains, tick-rule fills, sweeps, stress dials, PnL/CVaR/max-DD/ruin), **Replay** (the draft over the real days in the 1-minute price history, 75/25 tuned/held-out split, equity curve, day table and CSV download) and **Tune** (Try values for up to 14 rule knobs, tuned and held-out columns, Apply to draft; at most 60 variants). The header's **Data** and **Costs** chips open the **Data & costs** drawer: price history (Fetch from IB, Import CSV), optional fill-cost calibration from IBKR statements (the statements are never kept) and a price check (pills plus the full validation report). **Recent runs** reloads saved Replay and Tune results.
+- **Strategy Lab tab** — work on private strategy drafts (start blank, copy a live strategy, or **Edit in Lab** on the Strategies tab), edit their rules with the shared rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed; a promote check warns on a bad held-out run and asks for acknowledgement). Three pages act on the selected draft: **Monte Carlo** (intraday stress test: GJR-GARCH + Student-t paths, z-model pricing from recorded chains, tick-rule fills, sweeps, stress dials, PnL/CVaR/max-DD/ruin), **Replay** (the draft over the real days in the 1-minute price history, 75/25 tuned/held-out split, equity curve, day table and CSV download) and **Tune** (Try values for the tunable rule knobs, per wave too, tuned and held-out columns, Apply to draft; at most 60 variants). The header's **Data** and **Costs** chips open the **Data & costs** drawer: price history (Fetch from IB, Import CSV), optional fill-cost calibration from IBKR statements (the statements are never kept) and a price check (pills plus the full validation report). **Recent runs** reloads saved Replay and Tune results.
 - **Logging tab** — server-side framework log streamed to the browser.
 - **Light and dark themes** — a terminal-style dense layout with an amber accent and tabular monospace numerals; see Themes below.
 
@@ -103,7 +103,7 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Dashboard** — the SPX intraday chart (1-minute bars with an RSI(14) pane and the hedge-flow pane below) takes the upper 72% of the screen, with the gamma exposure profile as a column on its right edge, on the same price axis (see Charts). The IV smile (left) and Positions & P&L (right) sit side by side under it, and together the two rows fill the window below the header, so the dashboard does not scroll. Level badges and the status bar stay above. At 1100 px and below the panels stack into one column.
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
-- **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls.
+- **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls. Delete is refused while the strategy has a working entry, an open spread or a stop that is still working (delete it once it is flat), so the engine never stops following its orders; Arm is refused while its `pct_credit` take profit is not between 0 and 1.
 - **Strategy Lab** — drafts, rule editor, promote check, Monte Carlo, Replay, Tune, Recent runs and the Data & costs drawer (see "Strategy Lab" below).
 - **Log** — real-time framework log.
 
@@ -180,8 +180,12 @@ hold-out guard.
   and a day table (one row per session, skipped days with their reason, and each day's price
   source) with **Download CSV** built in the browser.
 - **Tune** (`tune` job kind; CLI: `python -m spx_trade_desk.sim.tune` below) tries a few values
-  for the 14 allowed rule knobs (`tune.KNOB_WHITELIST`: short delta, spread width, credit,
-  entry window, VIX gate, stop-loss multiplier, take-profit % and budget). With the Tune page
+  for the allowed rule knobs (`tune.KNOB_WHITELIST`: short delta, spread width, credit,
+  entry window, VIX gate, stop-loss multiplier, take-profit fraction of credit (0-1), budget, the `short_distance`
+  bounds `min_sd` / `max_sd` / `min_points` and `daily_stop_cap`; plus, on a draft with waves,
+  `waveN.start`, `.end`, `.budget`, `.carry_surplus`, `.min_lots`, `.max_lots`, `.reentries` and
+  `.wait_for_previous` for each of its own waves — a wave it doesn't have is refused by name, and
+  so is `entry_window.*`, since a wave strategy has no entry window). With the Tune page
   open the rules column shows **Try...** on each tunable rule: add one or more values, then pick
   **One at a time** (each value against the baseline: the sum of the value counts — three values
   on one rule give three variants) or **Combine** (every combination: the product). A tune may
@@ -204,6 +208,110 @@ hold-out guard.
   the results not held out. On Monte Carlo the guard is a seed guard: the ranking seed plus two
   held-out seeds (seed+1, seed+2). The guard reduces over-fitting and does not remove it; replay
   stop results are optimistic in both spans.
+
+### Waves and distance rules
+
+Three optional rules (piece 2 of the sim-to-live plan), shared by the rule editor, the simulator
+and the live engine. A strategy that uses none of them runs exactly as before. In plain words:
+
+- **Waves** split the day into entry slots. Each wave has its own start and end time (ET),
+  budget, min and max spreads and number of re-entries. Windows may overlap: the waves then
+  scan side by side, the lower wave picks first and no two waves hold a spread on the same
+  strike. From wave 2 on, **wait for previous** (`wait_for_previous`) keeps a wave closed until
+  the previous wave's first fill or the end of the previous wave's window, whichever comes
+  first (never before the wave's own start). A wave **re-enters only after a stop**, while it
+  has re-entries left, its window is still open and the daily stop cap is not reached; a take
+  profit, expiry or manual close ends the wave for the day. **Size** is the wave's budget (blank:
+  the strategy's) divided by the spread's margin (width x 100), capped at max spreads (and,
+  live, by ExcessLiquidity); below min spreads the wave doesn't enter and keeps scanning, and
+  with no budget anywhere it takes max spreads (or 1). **+ previous wave's surplus**
+  (`carry_surplus`, which turns waiting on) adds the budget the previous wave did not use at its
+  first fill (its whole budget if it never filled). A strategy with waves has no
+  `entry_window` condition (each wave has its own) and, to go live, needs a stop-loss
+  multiplier, cannot hold to expiry and cannot be a parent or a child. Adding or removing
+  waves is refused while the strategy has an open spread or a working entry order; save again
+  once it is flat (editing the waves it keeps is allowed).
+- **Short distance** (`short_distance`) keeps only short strikes far enough below spot (above,
+  for a bear call): `min_sd` / `max_sd` in VIX1D-implied standard moves of the time left today
+  (`ln(spot / strike) / (VIX1D / 100 x sqrt(minutes left / 525600))`, `strategy/distance.py`)
+  and `min_points`, the plain distance in index points. Blank bounds are off. Live, a strategy
+  with this condition makes no entry while there is no VIX1D print or the last one is older than
+  120 s (blocker `vix1d_stale`).
+- **Daily stop cap** (`daily_stop_cap`, blank = off): once this many stops have hit today,
+  across all waves, no wave opens a new spread. A stop counts the moment its order fills, not
+  when the position shows flat. The count starts again each day. Waves only: both engines
+  ignore it on a strategy without waves (the editor still accepts the field there).
+- **Unfilled entries** (every automated strategy, with or without waves): an entry order that
+  hasn't filled after 120 s, or is still working when its window ends, is cancelled and the
+  strategy rescans with the current best candidate; nothing is used up. A partial fill keeps
+  working until then and becomes the trade for the spreads that filled, with its stop sized to
+  them; the stop is re-checked every 3 s tick against the spreads the strategy itself still
+  holds (lots held by hand at the same strikes don't count). What IB does with a combo
+  bracket's stop after a partial fill is not verified yet: check the partial-fill stop handling
+  on a paper gateway before relying on it.
+- **Take profit** has three modes. `pct_credit` closes when the spread's mid mark from chain
+  quotes (short mid - long mid) is at or below that fraction of the credit the entry actually
+  filled at, the simulator's rule; the value must be greater than 0 and less than 1 (0.5 =
+  close at half the credit): saving, arming, Lab promote, the editor and the tune knob refuse
+  anything else, and a strategy saved earlier with such a value loads disarmed. `dollar`
+  closes when the strategy's own spreads have made that many dollars, measured from the mark
+  (`(fill credit - mark) x 100 x its spreads`, not the unrealized P&L of every lot at the
+  strikes); `credit_price` closes when the mark is at or below that price. Every mode needs
+  fresh quotes on both legs (a missing or stale quote gives no mark, so no close). The close
+  order is for the strategy's own spreads only: the increase of both legs over the positions
+  held when its entry was placed, capped at its entry size. Lots placed by hand at the same
+  strikes are never closed, and a trade that already closed (stop, manual, expiry) is skipped
+  even while lots remain at its strikes.
+- **Positions first:** no automated entry is placed until IB's account download has completed
+  after a start or a reconnect (blocker `positions_loading`), so spreads already held are seen
+  before anything new is opened.
+
+How the simulator and the live engine implement them:
+
+- **Waves** (`sim/waves.py`): a strategy with waves runs each wave as a slot with its own
+  window, size and re-entries, in one bar loop per path; a strategy without waves runs exactly
+  as before. Families have no waves, and waves refuse `dynamic_k`.
+- **Distance** (`short_distance`): short strikes that fail the distance rule are masked before
+  ranking, as in the live engine. Under `dynamic_k` it is not applied (a run warning says so).
+- **Per-wave results.** Replay, Monte Carlo and the Lab's replay job report a per-wave table
+  for a strategy with waves: one row per wave with `entries`, `stops`, `reentries` (entries
+  after the wave's first on the same day or path), `net` and `avg_credit` (the plain mean fill
+  credit of its entries). Replay puts it in `summary["waves"]` (and each hold-out span's
+  summary in the Lab), adds `waves_traded` to every day row (`"1,2"`, empty when none) and
+  keeps the spreads in `by_wave` (`date, wave, entry_time, exit_time, exit_reason, short,
+  long, qty, fill_credit, net`). The Monte Carlo result has the table per sweep cell and, at
+  its root, the first cell's (`risk.wave_table`); counts and net are totals over the paths.
+  Without waves every `waves` is null and nothing else changes. The Lab shows the table on
+  the Replay page (all replayed days, plus a Waves column in the day table and `waves_traded`
+  in its CSV) and on the Monte Carlo page (the selected sweep row's table); both are hidden for
+  a strategy without waves, and an average credit with no entries shows as a dash.
+- **Waves live** (`strategy/engine.py` `run_strategy_tick`): each wave is a slot
+  (`RuntimeState.slots`, a `SlotState` per wave) with its own window, working entry, trade,
+  stop and take profit, tracked in `strategy_open_positions` under `"<name>#w<wave>"`. Every
+  3 s the global conditions and candidates are evaluated once; the slots are then visited in
+  wave order (lower waves choose first). A slot enters when it is released (a waiting wave at
+  the earlier of the previous wave's first fill and the end of its window), inside its window,
+  idle, out of its retry back-off and under the daily stop cap. It takes the best candidate
+  with no strike held by another slot (working entry or open spread) or by any open account
+  position (spreads placed by hand), sized from its own budget plus a carried surplus and
+  capped by ExcessLiquidity. Unfilled entries are cancelled after 120 s and rescanned, as for
+  every strategy. A close is read once the slot's spreads are gone on two complete position
+  refreshes: a stop counts toward the daily cap and frees the slot for a re-entry while
+  re-entries are left inside the window; a take profit, expiry or manual close ends the slot
+  for the day; a stop counts toward the daily cap as soon as IB shows it filling. Flat reads
+  count only after the spread's legs were seen held (or its stop or take-profit close
+  filled). No automated entry is placed until IB's account download has completed. The day
+  roll clears every slot (a previous session's spread is closed out as expired) and zeroes
+  the stop count; a wave removed by an edit keeps its open spread tracked until it closes,
+  and adding or removing all waves is refused while the strategy holds a working entry or
+  an open spread. Strategies without waves keep the strategy-level path unchanged.
+- **Per-wave status.** The Strategies-tab card of a wave strategy shows one line per wave,
+  for example `W1 open 5800/5790 x2 · re-entries 0/1` or
+  `W2 waiting: waiting for wave 1 · re-entries 0/0`. A wave is waiting (before start,
+  waiting for the previous wave, daily stop cap, not armed), scanning, pending (entry order
+  working), open (strikes and spreads) or done (the close reason, or window ended). The
+  WebSocket sends it as `strategy_status` every 5 s (`engine.wave_status`), and the Discord
+  `/strategy` text shows the same lines.
 
 ### Data & costs drawer
 
@@ -485,12 +593,14 @@ It is read-only: nothing here touches IB orders.
 - **History store** (`sim/history.py`; `data/history/`, gitignored; `HISTORY_DIR` moves it).
   One CSV per series and year (`SPX_1m_YYYY.csv`, `VIX1D_1m_YYYY.csv`, optionally
   `VIX_1m_YYYY.csv`) with `ts,open,high,low,close`: ET, regular hours only, stamped at the
-  bar close (09:31 is the 09:30-09:31 bar).
+  bar close (09:31 is the 09:30-09:31 bar). 1-minute VIX is stored like VIX1D (same fetch,
+  same format); a day does not need it to be usable.
   - `python -m spx_trade_desk.sim.history import --series SPX PATH.csv [...]` merges
     1-minute CSVs. Stamps are bar-open by default, as IB sends them (`--label close` for
     bar-close stamps). Rows off a session, outside regular hours or with a bad price are
     dropped; a stamp already stored keeps the stored row.
-  - `python -m spx_trade_desk.sim.history coverage` lists the days, the usable days and
+  - `python -m spx_trade_desk.sim.history coverage` lists the days, the usable days, one
+    line per series (its first and last stored day and day count over the SPX span) and
     each excluded day with its reason. A session between the store's first and last day
     with no SPX bars at all is listed too (`spx bars 0/390`); a replay over it excludes it
     with a warning.
@@ -498,7 +608,10 @@ It is read-only: nothing here touches IB orders.
     fetches missing sessions from TWS (read-only) over the recorder's connection with
     `RECORD_IB_CLIENT_ID` (see "Chain library" below). A month missing 3 or more sessions
     gets one `1 M` request; the rest, and the day after a 31-day month that `1 M` misses,
-    get `1 D` requests. IB error 162 or 10197 stops it and keeps what was written. The
+    get `1 D` requests. A series with no rows at all (VIX added to an existing store, say)
+    is backfilled from the store's first SPX day, whatever `--since` is (an earlier `--since`
+    still wins); every other series starts at `--since`. IB error 162 or 10197 stops it and
+    keeps what was written. The
     recorder's after-close step runs it up to the day, from 20 sessions back (never before
     the store's first day), so a session a failed step left out fills on a later day. Every
     history request waits for a token of the request pacer (`IB_REQUEST_RATE`) first, so a
@@ -516,12 +629,13 @@ It is read-only: nothing here touches IB orders.
     removes an abandoned upload then) or until a job uses it (a job's files and its temp
     directory are removed however it ends, and nothing from an upload is logged).
     `GET /api/lab/data` reports the store's days, usable
-    and missing sessions, first and last day and each excluded day with its reason, plus
-    whether IB is connected.
+    and missing sessions, first and last day, each excluded day with its reason and, under
+    `series`, each series' first and last day and day count, plus whether IB is connected.
   - The Lab's **Data & costs** drawer (the **Data chip** in the Lab header; it opens by itself the
     first time a browser tab opens the Lab with no usable history, and not again after you close
     it) drives these from box 1, **Price history**: the status line (`N usable days from first to
-    last, K excluded`) with an expandable list of the excluded days and why, **Fetch from IB**
+    last, K excluded`), a line per series (`SPX: first to last (N days) · VIX1D: ... · VIX: none`)
+    with an expandable list of the excluded days and why, **Fetch from IB**
     (off, with the reason shown, while IB is not connected or the store is empty and no first day
     is chosen) and **Import CSV** (drop files or pick them, choose SPX or VIX1D and whether the
     times are bar open or bar close; the box shows `added / duplicates / dropped` when it
@@ -562,9 +676,11 @@ It is read-only: nothing here touches IB orders.
   - A parent runs with its children as a family, and each member passes its own schedule
     gate. A child named on its own is refused: replay its parent.
   - Output, in `reports/output/replay/<strategy>/` (gitignored): `days.csv` (one row per
-    day: the trade, its exit, gross, commission, net, price source and VIX1D at entry),
-    `days_by_strategy.csv`, `summary.json` (total and by year, win rate, max drawdown, the
-    10 worst days, stops, CVaR 5%, results by VIX1D regime) and `meta.json`.
+    day: the trade, its exit, gross, commission, net, price source, VIX1D at entry and the
+    waves that traded), `days_by_strategy.csv`, `summary.json` (total and by year, win rate,
+    max drawdown, the 10 worst days, stops, CVaR 5%, results by VIX1D regime, and the
+    per-wave table for a strategy with waves) and `meta.json`; a strategy with waves also
+    writes `by_wave.csv` (one row per spread).
   - A skipped day carries its reason (`run_days`, `half_day`, `fomc`, `nfp`, `excluded`).
     `meta.excluded` lists only the days that passed the strategy's schedule and were then
     excluded for their data.

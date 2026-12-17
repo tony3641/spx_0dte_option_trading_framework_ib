@@ -58,7 +58,9 @@ from spx_trade_desk.sim.config import REMOVED_KEYS, SimRunConfig, removed_key_wa
 from spx_trade_desk.sim.data import load_bars
 from spx_trade_desk.sim.engine import _reject_unsupported_strategy
 from spx_trade_desk.sim.jobs import execute_pipeline
-from spx_trade_desk.strategy.models import Condition, StopLoss, Strategy, TakeProfit
+from spx_trade_desk.strategy.models import (Condition, StopLoss, Strategy, TakeProfit,
+                                            _whole_or_raw)
+from spx_trade_desk.strategy.rules import wave_problems
 
 # Dotted knob paths the runner knows how to apply. Deliberately a subset of what
 # the sim consumes: trend / atm_iv gates and non-pct take-profit modes are NOT
@@ -74,7 +76,40 @@ KNOB_WHITELIST = (
     "exit.stop_multiplier",
     "take_profit.pct",
     "budget",
+    # piece-2 rules (spec 5.7): VIX1D distance bounds and the daily stop cap
+    "short_distance.min_sd", "short_distance.max_sd", "short_distance.min_points",
+    "daily_stop_cap",
 )
+# The piece-2 rule knobs above. A spec that uses none of them records the same knob_whitelist
+# in its results meta as before they existed (the meta lists the base knobs plus the rule and
+# wave knobs the variants actually use).
+_RULE_KNOBS = ("short_distance.min_sd", "short_distance.max_sd", "short_distance.min_points",
+               "daily_stop_cap")
+# Per-wave knobs "wave{N}.<field>", N = 1..the baseline's number of waves (checked on apply).
+WAVE_KNOB_FIELDS = ("start", "end", "budget", "carry_surplus", "min_lots", "max_lots",
+                    "reentries", "wait_for_previous")
+_WAVE_KNOB_RE = re.compile(
+    r"^wave([1-9][0-9]?)\.(start|end|budget|carry_surplus|min_lots|max_lots|reentries"
+    r"|wait_for_previous)$")
+NO_ENTRY_WINDOW_KNOB = ("entry_window knobs don't apply to a strategy with waves; "
+                        "use waveN.start / waveN.end")
+
+
+def is_known_knob(name: str) -> bool:
+    """True for a ``KNOB_WHITELIST`` knob or a ``wave{N}.<field>`` knob (N = 1..99)."""
+    return isinstance(name, str) and (name in KNOB_WHITELIST or bool(_WAVE_KNOB_RE.match(name)))
+
+
+def allowed_knob_names() -> List[str]:
+    """The names an unknown-knob message lists: the whitelist plus the per-wave pattern."""
+    return list(KNOB_WHITELIST) + [f"waveN.{f}" for f in WAVE_KNOB_FIELDS]
+
+
+def _meta_whitelist(spec: dict) -> List[str]:
+    used = {k for v in spec.get("variants") or [] for k in (v.get("knobs") or {})}
+    base = [k for k in KNOB_WHITELIST if k not in _RULE_KNOBS]
+    return base + [k for k in _RULE_KNOBS if k in used] + sorted(
+        k for k in used if _WAVE_KNOB_RE.match(k))
 
 _DATASET_KEYS = ("source", "csv_path", "bar_size", "spot0", "lookback_days", "from", "to",
                  "holdout")
@@ -148,12 +183,53 @@ def _set_param(strategy: Strategy, kind: str, key: str, value: Any) -> None:
         cond.params[key] = value
 
 
+def _apply_wave_knob(strategy: Strategy, name: str, value: Any) -> None:
+    m = _WAVE_KNOB_RE.match(name)
+    n, field = int(m.group(1)), m.group(2)
+    k = len(strategy.waves)
+    if n > k:
+        raise ValueError(f"wave{n} does not exist (the strategy has {k} waves)")
+    wave = strategy.waves[n - 1]
+    if field in ("start", "end"):
+        setattr(wave, field, _as_hhmm(name, value))
+    elif field == "budget":
+        wave.budget = None if value is None else _as_float(name, value)
+    elif field in ("carry_surplus", "wait_for_previous"):
+        flag = bool(value)
+        if n == 1 and flag:
+            raise ValueError(f"{name} doesn't apply to wave 1 (there is no previous wave)")
+        setattr(wave, field, flag)
+        if wave.carry_surplus:          # as WaveSpec.from_dict: carrying the surplus waits
+            wave.wait_for_previous = True
+    elif field == "reentries":
+        wave.reentries = _whole_or_raw(value)
+    else:                               # min_lots / max_lots; None = unset
+        setattr(wave, field, _whole_or_raw(value))
+
+
 def apply_knobs(strategy: Strategy, knobs: Dict[str, Any]) -> Strategy:
-    """Apply whitelist knobs to a strategy copy IN PLACE (caller deep-copies)."""
+    """Apply whitelist knobs to a strategy copy IN PLACE (caller deep-copies).
+
+    Also takes ``wave{N}.<field>`` knobs for the strategy's own waves. Raises ``ValueError``
+    for an unknown knob, a wave the strategy doesn't have, an ``entry_window.*`` knob on a
+    strategy with waves, and, after applying, the first ``rules.wave_problems`` message of
+    the result (so an invalid variant names its problem)."""
     for name, value in knobs.items():
-        if name not in KNOB_WHITELIST:
-            raise _whitelist_err("knob", name, KNOB_WHITELIST)
-        if name == "short_delta.min":
+        if not is_known_knob(name):
+            raise _whitelist_err("knob", name, allowed_knob_names())
+        if name.startswith("entry_window.") and strategy.waves:
+            raise ValueError(NO_ENTRY_WINDOW_KNOB)
+        if _WAVE_KNOB_RE.match(name):
+            _apply_wave_knob(strategy, name, value)
+        elif name in ("short_distance.min_sd", "short_distance.max_sd",
+                      "short_distance.min_points"):
+            # None = unbounded, kept as null like the Rule editor saves a blank bound
+            key = name.split(".", 1)[1]
+            _condition(strategy, "short_distance").params[key] = (
+                None if value is None else _as_float(name, value, 0.0))
+        elif name == "daily_stop_cap":
+            strategy.daily_stop_cap = None if value is None else _whole_or_raw(value)
+        elif name == "short_delta.min":
             _set_param(strategy, "short_delta", "min", _as_float(name, value, 0.0, 1.0))
         elif name == "short_delta.max":
             _set_param(strategy, "short_delta", "max", _as_float(name, value, 0.0, 1.0))
@@ -190,14 +266,18 @@ def apply_knobs(strategy: Strategy, knobs: Dict[str, Any]) -> Strategy:
                 strategy.exit_rules.take_profit = None
             else:
                 pct = _as_float(name, value, 0.0)
-                if pct <= 0:
-                    raise ValueError(f"{name} must be > 0, got {pct}")
+                if not 0 < pct < 1:
+                    raise ValueError(f"{name} must be greater than 0 and less than 1 "
+                                     f"(a fraction of the credit), got {pct}")
                 strategy.exit_rules.take_profit = TakeProfit(mode="pct_credit", value=pct)
         elif name == "budget":
             if value is None:
                 strategy.budget = None
             else:
                 strategy.budget = _as_float(name, value, 0.0)
+    problems = wave_problems(strategy)
+    if problems:
+        raise ValueError(problems[0])
     return strategy
 
 
@@ -419,7 +499,7 @@ def run_experiment(spec: dict, out_dir: str,
                   dataset=spec.get("dataset") or {}, run=spec.get("run") or {},
                   stress=spec.get("stress") or {}, seeds=seeds,
                   spot0=spot0, smoke=smoke, crn_ok=crn_ok,
-                  knob_whitelist=list(KNOB_WHITELIST),
+                  knob_whitelist=_meta_whitelist(spec),
                   generated_at=datetime.now().isoformat(timespec="seconds"),
                   total_elapsed_s=round(time.time() - t_start, 1)),
         variants=payloads)
@@ -588,8 +668,10 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
                          "held_out_dates": [d.isoformat() for d in held_out],
                          "notice": notice}
     span_summaries = ([None] * len(results) if span is None
-                      else [(holdout.summarize_span(r.days, span[0]),
-                             holdout.summarize_span(r.days, span[1]))
+                      else [(holdout.summarize_span(r.days, span[0], None, r.by_wave,
+                                                    r.n_waves),
+                             holdout.summarize_span(r.days, span[1], None, r.by_wave,
+                                                    r.n_waves))
                             for _, _, r in results])
     years = sorted({y for _, _, r in results for y in r.summary["by_year"]})
     rows = [_replay_row(v, r.summary, k, years, sums)
@@ -612,7 +694,7 @@ def _run_replay_experiment(spec: dict, out_dir: str, strategies: Dict[str, Strat
                   dataset=spec.get("dataset") or {}, stress=spec.get("stress") or {},
                   requested={"from": start.isoformat(), "to": end.isoformat()},
                   days=days, same_days=same_days, smoke=smoke, cfg=cfg.to_dict(),
-                  knob_whitelist=list(KNOB_WHITELIST),
+                  knob_whitelist=_meta_whitelist(spec),
                   generated_at=datetime.now().isoformat(timespec="seconds"),
                   total_elapsed_s=round(time.time() - t_start, 1)),
         variants=payloads)

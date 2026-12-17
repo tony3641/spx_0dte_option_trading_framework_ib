@@ -11,6 +11,7 @@ polling ``orderStatus``. Contracts/orders are native ibapi objects.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import time
@@ -819,6 +820,110 @@ async def _place_multi_leg(ib, state, payload, legs,
     if bag_stop_handle:
         data["stopOrderId"] = bag_stop_handle.order.orderId   # lets the strategy engine tell a stop fill from a manual close
     return {"type": "order_status", "data": data}
+
+
+def reported_order_size(handle) -> Optional[int]:
+    """An order's size as IB last reported it (``filled + remaining`` from orderStatus),
+    else the size on the order object (no status yet), else None. A modify IB rejects sends
+    no new orderStatus, so it never shows here as the new size."""
+    try:
+        size = float(getattr(handle, "filled", 0) or 0) + float(getattr(handle, "remaining", 0) or 0)
+        if size > 0:
+            return int(round(size))
+        order = getattr(handle, "order", None)
+        return int(round(float(order.totalQuantity or 0))) if order is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def reported_order_filled(handle) -> int:
+    """How much of an order IB has reported filled (0 when unknown)."""
+    try:
+        return max(0, int(round(float(getattr(handle, "filled", 0) or 0))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def reported_order_remaining(handle) -> Optional[int]:
+    """What is still working on an order as IB last reported it: ``remaining`` from
+    orderStatus, else (no status yet) the order's size less any reported fill. None when
+    the size is unknown. A partly filled stop covers only this much."""
+    size = reported_order_size(handle)
+    if size is None:
+        return None
+    return max(0, size - reported_order_filled(handle))
+
+
+def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
+    """Make the stop that protects a strategy entry cover exactly ``qty`` spreads.
+
+    A stop that is still working (the bracket child or an earlier replacement) is modified
+    in place so that ``qty`` remains working: its totalQuantity becomes what it already
+    filled plus ``qty`` (setting it to ``qty`` would mark a partly filled stop complete and
+    strip the rest). A stop that is gone (cancelled with its parent, inactive) is replaced
+    by a standalone STP LMT on the same close combo at the same trigger and limit, for
+    ``qty`` and with no parent, after a cancel is sent for the old one. Whether a working
+    stop covers ``qty`` is judged from IB's reported ``remaining`` (orderStatus), so a
+    modify IB rejects is seen again on the next check. Returns the working stop's order id,
+    or None when there is no stop to copy or it already filled."""
+    handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
+    if handle is None:
+        handle = (getattr(ib, "orders", None) or {}).get(stop_order_id)
+    if handle is None or getattr(handle, "order", None) is None or handle.contract is None:
+        return None
+    qty = max(1, int(qty))
+    status = handle.status or ""
+    if status == "Filled":
+        return None
+    if status not in _TERMINAL_STATUSES:
+        if reported_order_remaining(handle) != qty:
+            filled = reported_order_filled(handle)
+            order = copy.copy(handle.order)
+            order.totalQuantity = filled + qty
+            order.transmit = True
+            ib.place_order(handle.contract, order, order_id=stop_order_id)
+            logger.info(f"Entry stop {stop_order_id} resize to {qty} working "
+                        f"(total {filled + qty}, {filled} filled) sent")
+        return stop_order_id
+    try:
+        ib.cancel_order(stop_order_id)    # an Inactive stop can revive: never leave two stops
+    except Exception as e:
+        logger.debug(f"cancel of ended stop {stop_order_id} failed: {e}")
+    return _standalone_stop_copy(ib, state, stop_order_id, handle, qty)
+
+
+def replace_filled_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
+    """Place a standalone copy (same close combo, trigger and limit, no parent) of a stop that
+    IB reports Filled, for ``qty`` spreads: the stop watcher's repair when a stop ended filled
+    while the strategy still holds spreads. Returns the new order id, or None when there is no
+    stop to copy."""
+    handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
+    if handle is None:
+        handle = (getattr(ib, "orders", None) or {}).get(stop_order_id)
+    if handle is None or getattr(handle, "order", None) is None or handle.contract is None:
+        return None
+    return _standalone_stop_copy(ib, state, stop_order_id, handle, max(1, int(qty)))
+
+
+def _standalone_stop_copy(ib, state, stop_order_id, handle, qty: int) -> int:
+    status = handle.status or ""
+    old = handle.order
+    new = Order()
+    new.orderType = old.orderType
+    new.action = old.action
+    new.totalQuantity = qty
+    new.auxPrice = old.auxPrice
+    new.lmtPrice = old.lmtPrice
+    new.tif = old.tif
+    new.outsideRth = old.outsideRth
+    new.transmit = True
+    if getattr(old, "smartComboRoutingParams", None):
+        new.smartComboRoutingParams = list(old.smartComboRoutingParams)
+    new_handle = ib.place_order(handle.contract, new)
+    state.active_trades[new.orderId] = new_handle
+    logger.info(f"Entry stop {stop_order_id} was {status}: standalone {new.orderType} "
+                f"orderId={new.orderId} qty={qty} stop={new.auxPrice} lmt={new.lmtPrice}")
+    return new.orderId
 
 
 async def handle_cancel_order(ib, state, order_id: int,

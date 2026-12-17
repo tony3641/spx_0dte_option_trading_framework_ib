@@ -93,6 +93,88 @@ def test_apply_knobs_does_not_mutate_the_original():
     assert s.to_dict() == orig.to_dict()
 
 
+def _wave_strategy(name: str = "WaveTest") -> Strategy:
+    """Invented two-wave strategy (no entry_window condition: each wave has its own window)."""
+    return Strategy.from_dict({
+        "name": name,
+        "direction": "bull_put",
+        "conditions": [
+            {"kind": "short_delta", "params": {"min": 0.10, "max": 0.30}},
+            {"kind": "spread_width", "params": {"min": 10, "max": 20}},
+            {"kind": "credit", "params": {"min": 0.50}},
+        ],
+        "exit_rules": {"stop_loss": {"multiplier": 3.0}},
+        "budget": 5000.0,
+        "waves": [{"start": "10:00", "end": "10:30"},
+                  {"start": "11:00", "end": "11:30", "reentries": 1}],
+    })
+
+
+def test_apply_wave_knobs():
+    s = _wave_strategy()
+    tune.apply_knobs(s, {"wave1.start": "9:45", "wave1.end": "10:15", "wave1.budget": 2500,
+                         "wave1.min_lots": 1, "wave1.max_lots": 3.0, "wave1.reentries": 2,
+                         "wave2.carry_surplus": True, "wave2.wait_for_previous": True,
+                         "wave2.budget": None})
+    w1, w2 = s.waves
+    assert (w1.start, w1.end) == ("09:45", "10:15")          # normalized HH:MM
+    assert w1.budget == 2500.0 and isinstance(w1.budget, float)
+    assert (w1.min_lots, w1.max_lots, w1.reentries) == (1, 3, 2)
+    assert isinstance(w1.max_lots, int)
+    assert w2.carry_surplus is True and w2.wait_for_previous is True and w2.budget is None
+    assert not any(c.kind == "entry_window" for c in s.conditions)
+    assert tune.is_known_knob("wave2.reentries") and tune.is_known_knob("wave12.end")
+    assert not tune.is_known_knob("wave0.start") and not tune.is_known_knob("wave1.color")
+    assert not tune.is_known_knob("wave100.start") and not tune.is_known_knob("waves")
+
+
+def test_wave_knob_missing_wave_refused():
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave3.start": "12:00"})
+    assert str(err.value) == "wave3 does not exist (the strategy has 2 waves)"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"wave1.reentries": 1})
+    assert str(err.value) == "wave1 does not exist (the strategy has 0 waves)"
+
+
+def test_entry_window_knob_refused_on_wave_strategy():
+    for knob, value in (("entry_window.start", "10:00"), ("entry_window.end", "11:00")):
+        with pytest.raises(ValueError) as err:
+            tune.apply_knobs(_wave_strategy(), {knob: value})
+        assert str(err.value) == ("entry_window knobs don't apply to a strategy with waves; "
+                                  "use waveN.start / waveN.end")
+
+
+def test_distance_and_cap_knobs():
+    s = _strategy()
+    tune.apply_knobs(s, {"short_distance.min_sd": 1.5, "short_distance.max_sd": 3,
+                         "short_distance.min_points": 20, "daily_stop_cap": 2})
+    dist = {c.kind: c for c in s.conditions}["short_distance"]
+    assert dist.params == {"min_sd": 1.5, "max_sd": 3.0, "min_points": 20.0}
+    assert s.daily_stop_cap == 2 and isinstance(s.daily_stop_cap, int)
+    tune.apply_knobs(s, {"short_distance.max_sd": None, "daily_stop_cap": None})
+    assert dist.params["max_sd"] is None and s.daily_stop_cap is None   # None = unbounded / off
+    with pytest.raises(ValueError, match="short_distance.min_sd"):
+        tune.apply_knobs(_strategy(), {"short_distance.min_sd": -1})
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"daily_stop_cap": 0})
+    assert str(err.value) == "daily stop cap must be a whole number of at least 1"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_strategy(), {"short_distance.min_sd": 3, "short_distance.max_sd": 1})
+    assert str(err.value) == "distance: max moves must not be below min moves"
+
+
+def test_invalid_wave_variant_names_problem():
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave2.start": "11:45"})
+    assert str(err.value) == "wave 2: start must not be after end"
+    with pytest.raises(ValueError) as err:
+        tune.apply_knobs(_wave_strategy(), {"wave1.reentries": 11})
+    assert str(err.value) == "wave 1: re-entries must be a whole number from 0 to 10"
+    with pytest.raises(ValueError, match="wave1.carry_surplus"):
+        tune.apply_knobs(_wave_strategy(), {"wave1.carry_surplus": True})
+
+
 # ---------------------------------------------------------------- fail-fast guards
 
 def test_unsupported_live_strategy_fails_before_compute(tmp_path):
@@ -478,7 +560,9 @@ _NO_HOLDOUT_META_KEYS = ["slug", "strategy", "source", "dataset", "stress", "req
                          "days", "same_days", "smoke", "cfg", "knob_whitelist",
                          "generated_at", "total_elapsed_s"]
 _NO_HOLDOUT_VARIANT_KEYS = ["name", "knobs", "days", "summary", "replay_meta"]
-_NO_HOLDOUT_JSON_SHA256 = "d8b6360bca73c3fba11024f41ce395d4ce0b3111203d540b3e8b72e04b11c93e"
+# re-pinned when replay summaries gained "waves" (null for a strategy without waves); nothing
+# else in the output changed
+_NO_HOLDOUT_JSON_SHA256 = "4826de40ed4743399ac180b78c6e176be48f24a5deebb745ec1de5deab2ebe6c"
 
 
 def test_spec_without_holdout_output_unchanged(tmp_path):
@@ -534,6 +618,10 @@ def test_holdout_adds_spans_and_columns(tmp_path, monkeypatch):
             == base["summary"]["traded"])
     assert (base["summary_tuned"]["total"] + base["summary_held_out"]["total"]
             == pytest.approx(base["summary"]["total"]))
+    for payload in results["variants"]:                  # no waves: no per-wave tables
+        assert payload["summary"]["waves"] is None
+        assert payload["summary_tuned"]["waves"] is None
+        assert payload["summary_held_out"]["waves"] is None
 
     with open(tmp_path / "out" / "results.csv", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
@@ -545,6 +633,32 @@ def test_holdout_adds_spans_and_columns(tmp_path, monkeypatch):
         assert float(row["tuned_total"]) == pytest.approx(payload["summary_tuned"]["total"])
         assert float(row["held_out_total"]) == pytest.approx(
             payload["summary_held_out"]["total"])
+
+
+def test_holdout_spans_carry_per_wave_tables(tmp_path, monkeypatch):
+    """A wave strategy's held-out replay tune reports the per-wave table on both spans, each
+    counting only its own days."""
+    monkeypatch.setattr(holdout, "MIN_DAYS", 2)
+    root = tmp_path / "history"
+    _write_history(root)
+    d = _replay_strategy().to_dict()
+    d["conditions"] = [c for c in d["conditions"] if c["kind"] != "entry_window"]
+    d["waves"] = [{"start": "10:00", "end": "10:30"}, {"start": "13:00", "end": "13:30"}]
+    strategy = Strategy.from_dict(d)
+    results = tune.run_experiment(_replay_spec(holdout=0.25), str(tmp_path / "out"),
+                                  strategies={"MyStrategy": strategy}, log=_QUIET,
+                                  history_root=root, library_root=tmp_path / "no_library")
+    base = {p["name"]: p for p in results["variants"]}["baseline"]
+    whole, tuned, held = (base["summary"]["waves"], base["summary_tuned"]["waves"],
+                          base["summary_held_out"]["waves"])
+    assert [w["wave"] for w in tuned] == [w["wave"] for w in held] == [1, 2]
+    assert [w["entries"] for w in tuned] == [3, 3]          # three tuned days
+    assert [w["entries"] for w in held] == [1, 1]           # one held-out day
+    for i in range(2):
+        assert whole[i]["entries"] == tuned[i]["entries"] + held[i]["entries"]
+        assert whole[i]["net"] == pytest.approx(tuned[i]["net"] + held[i]["net"])
+    assert all(r["waves_traded"] == "1,2" for r in base["days_rows"])
+    json.dumps(base, allow_nan=False)
 
 
 def test_holdout_refused_for_mc_dataset():
@@ -591,3 +705,9 @@ def test_holdout_below_min_days_notice(tmp_path):
         assert float(row["held_out_total"]) == 0.0
         assert float(row["tuned_total"]) == pytest.approx(
             by_name[row["variant"]]["summary"]["total"])
+
+
+@pytest.mark.parametrize("value", [0, 1, 1.5, 50])
+def test_take_profit_knob_must_be_a_fraction_below_1(value):
+    with pytest.raises(ValueError, match="greater than 0 and less than 1"):
+        tune.apply_knobs(_strategy(), {"take_profit.pct": value})

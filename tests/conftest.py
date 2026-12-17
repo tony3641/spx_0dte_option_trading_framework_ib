@@ -150,6 +150,7 @@ class MockIBClient:
         self._stream_share: Dict[int, str] = {}
         self.account_values: List[AccountValue] = []
         self.portfolio: List[PortfolioItem] = []
+        self.account_download_complete = True   # mock portfolios are whole; req_account_updates clears it
         self.executions: List[ExecutionRecord] = []
         self.account_dirty = False
         self.on_account_dirty = None
@@ -429,6 +430,12 @@ class MockIBClient:
     def req_account_updates(self, subscribe, account=""):
         self.call_log.append({"method": "req_account_updates",
                               "subscribe": subscribe, "account": account})
+        if subscribe:
+            self.account_download_complete = False
+
+    def accountDownloadEnd(self, accountName=""):
+        """Mirror IBClient: the (re)subscribed portfolio snapshot is complete."""
+        self.account_download_complete = True
 
     def req_executions(self, exec_filter=None):
         self.call_log.append({"method": "req_executions"})

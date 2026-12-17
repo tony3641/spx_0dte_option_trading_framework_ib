@@ -6,6 +6,26 @@
 
     function selectedStrategy() { return _selStrategy; }
 
+    // Per-wave status of wave strategies (strategy_status messages): {name: [wave status]}.
+    function strategyWaves() { return state.strategyWaves || (state.strategyWaves = {}); }
+
+    // One compact line per wave, the same text as the Discord status:
+    // "W1 open 5800/5790 x2 · re-entries 0/1", "W2 waiting: waiting for wave 1 · re-entries 0/0".
+    function waveLine(w) {
+        let head = `W${w.wave} ${w.state}`;
+        if (w.strikes) head += ` ${w.strikes}`;
+        if (w.qty != null) head += ` x${w.qty}`;
+        if (w.reason) head += `: ${w.reason}`;
+        return `${head} · re-entries ${w.reentries}`;
+    }
+
+    function waveLinesHtml(name) {
+        const waves = strategyWaves()[name];
+        if (!waves || !waves.length) return '';
+        return `<div class="strat-waves" style="color:var(--text-muted);font-size:11px;margin-top:3px;">`
+            + waves.map(w => `<div class="strat-wave">${esc(waveLine(w))}</div>`).join('') + '</div>';
+    }
+
     function renderStrategyList() {
         const nav = document.getElementById('strategyNav');
         if (!nav) return;
@@ -18,6 +38,7 @@
                 <span class="strat-status">${s.armed ? (s.auto_execute ? 'auto' : 'scan') : 'off'}</span>
                 <button onclick="event.stopPropagation(); armStrategy('${s.name}')">${s.armed ? 'Disarm' : 'Arm'}</button>
                 <button onclick="event.stopPropagation(); deleteStrategy('${s.name}')">Del</button>
+                ${s.waves && s.waves.length ? waveLinesHtml(s.name) : ''}
             </div>`; }).join('') || '<p>No strategies yet. Create one.</p>';
     }
 
@@ -137,6 +158,16 @@
                 else if (state.strategies[0]) selectStrategy(state.strategies[0].name);
                 renderScanner(_selStrategy);
                 break;
+            case 'strategy_status': {
+                // Arrives every few seconds: rebuild the list (and its Arm/Del buttons) only
+                // when this strategy's wave lines changed, so a click is not lost to a rebuild.
+                const waves = msg.data.waves || [];
+                const lines = (ws) => (ws || []).map(waveLine).join('\n');
+                const changed = lines(strategyWaves()[msg.data.name]) !== lines(waves);
+                strategyWaves()[msg.data.name] = waves;
+                if (changed) renderStrategyList();
+                break;
+            }
             case 'strategy_candidate':
                 state.strategyCandidates[msg.data.name] = msg.data.candidates;
                 if (msg.data.name === _selStrategy) renderScanner(msg.data.name);

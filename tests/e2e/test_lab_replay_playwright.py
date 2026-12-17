@@ -879,3 +879,126 @@ def test_equity_chart_colors_come_from_the_theme_tokens(env, scheme):
         assert not errors
     finally:
         browser.close()
+
+
+# ---- per-wave tables (a result with "waves") ---------------------------------------------------
+
+WAVES = [{"wave": 1, "entries": 12, "stops": 3, "reentries": 2, "net": 1234.5, "avg_credit": 1.15},
+         {"wave": 2, "entries": 0, "stops": 0, "reentries": 0, "net": 0.0, "avg_credit": None}]
+WAVE_HEAD = ["Wave", "Entries", "Stops", "Re-entries", "Net", "Avg credit"]
+
+
+def _wave_rows(page, table):
+    return page.evaluate("""(sel) => [...document.querySelectorAll(sel + ' tbody tr')]
+        .map(tr => [...tr.cells].map(td => td.textContent.trim()))""", table)
+
+
+def _wave_head(page, table):
+    return page.evaluate("""(sel) => [...document.querySelectorAll(sel + ' thead th')]
+        .map(th => th.textContent.trim())""", table)
+
+
+def test_replay_shows_wave_table(env):
+    def add_waves(route):
+        response = route.fetch()
+        body = response.json()
+        body["waves"] = WAVES
+        for i, d in enumerate(body["days"]):
+            d["waves_traded"] = "1,2" if i == 0 else ("1" if d.get("traded") else "")
+        route.fulfill(response=response, json=body)
+
+    browser, page, errors = _open(env)
+    try:
+        _ready(page)
+        page.route(RESULT_URL, add_waves)
+        _run(page)
+        assert page.is_visible("#labRpWavesBlock")
+        assert _wave_head(page, "#labRpWaves") == WAVE_HEAD
+        assert _wave_rows(page, "#labRpWaves") == [
+            ["1", "12", "3", "2", "$1,235", "1.15"],
+            ["2", "0", "0", "0", "$0", "-"]]                         # no entries: no average credit
+        assert page.is_visible("#labRpWavesBlock .help")
+        # The day table names the waves each day traded.
+        assert page.is_visible("#labRpDays th.lab-rp-wavecol")
+        first = page.locator("#labRpDays tbody tr").first
+        assert first.locator("td.lab-rp-wavecol").inner_text().strip() == "1,2"
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_replay_hides_wave_table_without_waves(env):
+    browser, page, errors = _open(env)
+    try:
+        _ready(page)
+        _, payload = _run(page)
+        assert payload["waves"] is None
+        assert page.locator("#labRpWavesBlock").count() == 1        # in the page, but hidden
+        assert not page.is_visible("#labRpWavesBlock")
+        assert page.locator("#labRpWaves tbody tr").count() == 0
+        assert not page.is_visible("#labRpDays th.lab-rp-wavecol")    # no Waves column either
+        assert not errors
+    finally:
+        browser.close()
+
+
+def _mc_cell(sl, waves):
+    return {"sl_multiplier": sl, "k": None, "waves": waves,
+            "stats": {"mean": 10.0, "win_rate": 0.8, "cvar1": -500.0, "worst_day": -900.0,
+                      "never_entered_pct": 0.0, "n": 50, "entered": 0},
+            "breakdown": {"stop": 5}, "dd": {"p95": 100.0}, "ruin_prob": 0.0,
+            "hist": {}, "fan": {}, "dd_hist": {}}
+
+
+def test_mc_shows_wave_table(env):
+    second = [dict(w, net=-50.0, stops=4) for w in WAVES]
+    result = {"cells": [_mc_cell(2.0, WAVES), _mc_cell(3.0, second)], "waves": WAVES, "spx_fan": None,
+              "meta": {"source": "synthetic", "bar_size": "1m", "steps_per_day": 390, "workers": 1,
+                       "garch": {"converged": True}}}
+
+    def prepare(page):
+        page.route("**/api/sim/run", lambda route: route.fulfill(json={"job_id": "wavejob"}))
+        page.route("**/api/sim/status/wavejob",
+                   lambda route: route.fulfill(json={"state": "done", "progress": 1, "message": ""}))
+        page.route("**/api/sim/result/wavejob", lambda route: route.fulfill(json=result))
+
+    browser, page, errors = _open_lab(env, prepare=prepare)
+    try:
+        assert not page.is_visible("#simWavesBlock")                 # nothing before a run
+        page.click("#simRun")
+        page.wait_for_selector("#simWavesBlock", state="visible")
+        assert _wave_head(page, "#simWaves") == WAVE_HEAD
+        assert _wave_rows(page, "#simWaves") == [
+            ["1", "12", "3", "2", "$1,235", "1.15"],
+            ["2", "0", "0", "0", "$0", "-"]]
+        page.click("#simSweep tr[data-i='1']")                       # the selected sweep row's own table
+        assert _wave_rows(page, "#simWaves")[0][2] == "4"
+        assert _wave_rows(page, "#simWaves")[0][4] == "-$50"
+        page.click("#simClear")
+        assert not page.is_visible("#simWavesBlock")
+        assert not errors
+    finally:
+        browser.close()
+
+
+def test_mc_hides_wave_table_without_waves(env):
+    result = {"cells": [_mc_cell(2.0, None)], "waves": None, "spx_fan": None,
+              "meta": {"source": "synthetic", "bar_size": "1m", "steps_per_day": 390, "workers": 1,
+                       "garch": {"converged": True}}}
+
+    def prepare(page):
+        page.route("**/api/sim/run", lambda route: route.fulfill(json={"job_id": "plainjob"}))
+        page.route("**/api/sim/status/plainjob",
+                   lambda route: route.fulfill(json={"state": "done", "progress": 1, "message": ""}))
+        page.route("**/api/sim/result/plainjob", lambda route: route.fulfill(json=result))
+
+    browser, page, errors = _open_lab(env, prepare=prepare)
+    try:
+        page.click("#simRun")
+        page.wait_for_selector("#simSweep tr[data-i]")
+        assert page.locator("#simWavesBlock").count() == 1
+        assert not page.is_visible("#simWavesBlock")
+        assert page.locator("#simWaves tbody tr").count() == 0
+        assert not errors
+    finally:
+        browser.close()

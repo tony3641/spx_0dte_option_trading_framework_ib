@@ -669,6 +669,15 @@
           <div id="simTiles" class="sim-tiles"></div>
           <table class="sim-sweep" id="simSweep"></table>
 
+          <div class="sim-chart-block" id="simWavesBlock" hidden>
+            <div class="sim-waves-head">Per-wave results (selected sweep row)
+              <span class="help" tabindex="0" aria-label="Per-wave results explanation">?
+                <span class="tooltip" role="tooltip">Shown only for a strategy with waves: one row per wave of the selected sweep row, totalled over every simulated path. Entries counts the entries the wave made (each entry is one trade of 1 up to max spreads), Stops how many of those entries the stop loss closed, Re-entries the entries after the wave's first on the same path (a wave re-enters only after a stop), Net their total profit or loss and Avg credit the plain average fill credit of its entries (a dash when the wave never entered).</span>
+              </span>
+            </div>
+            <table class="sim-sweep sim-waves" id="simWaves"></table>
+          </div>
+
           <div class="sim-chart-block">
             <div class="sim-chart-head">Day PnL distribution
               <span class="help" tabindex="0" aria-label="Day PnL distribution explanation">?
@@ -794,14 +803,18 @@
                         </table>
                       </section>
                     </div>
+                    <section class="lab-rp-block" id="labRpWavesBlock" hidden>
+                      <div class="lab-rp-head">Per-wave results<span class="help" tabindex="0" aria-label="Per-wave results explanation">?<span class="tooltip" role="tooltip">Shown only for a strategy with waves: one row per wave over all replayed days. Entries counts the entries the wave made (each entry is one trade of 1 up to max spreads), Stops how many of those entries the stop loss closed, Re-entries the entries after the wave's first on the same day (a wave re-enters only after a stop), Net their total profit or loss and Avg credit the plain average fill credit of its entries (a dash when the wave never entered).</span></span></div>
+                      <table class="lab-rp-table" id="labRpWaves"></table>
+                    </section>
                     <section class="lab-rp-block">
-                      <div class="lab-rp-head">Day table <span class="lab-faint" id="labRpDayCount"></span><span class="help" tabindex="0" aria-label="Day table explanation">?<span class="tooltip" role="tooltip">One row for every session in the range. A skipped day shows why: the strategy's own schedule, a half day, an FOMC or NFP day, or too little price data. Price source says how the day's option prices were made: from recorded option chains, or from the model.</span></span>
+                      <div class="lab-rp-head">Day table <span class="lab-faint" id="labRpDayCount"></span><span class="help" tabindex="0" aria-label="Day table explanation">?<span class="tooltip" role="tooltip">One row for every session in the range. A skipped day shows why: the strategy's own schedule, a half day, an FOMC or NFP day, or too little price data. Price source says how the day's option prices were made: from recorded option chains, or from the model. For a strategy with waves, Waves lists the waves that traded that day.</span></span>
                         <span class="lab-spacer"></span>
-                        <button type="button" id="labRpCsv">Download CSV</button><span class="help" tabindex="0" aria-label="Download CSV explanation">?<span class="tooltip" role="tooltip">Save the day table as a CSV file: one row per day, with the span (tuned or held out) and the price source. The file is made in your browser and is not stored on the server.</span></span>
+                        <button type="button" id="labRpCsv">Download CSV</button><span class="help" tabindex="0" aria-label="Download CSV explanation">?<span class="tooltip" role="tooltip">Save the day table as a CSV file: one row per day, with the span (tuned or held out) and the price source. For a strategy with waves it also has waves_traded, the waves that traded that day. The file is made in your browser and is not stored on the server.</span></span>
                       </div>
                       <div class="lab-rp-scroll">
                         <table class="lab-rp-table" id="labRpDays">
-                          <thead><tr><th>Date</th><th>Result</th><th>Entry</th><th>Short / long</th><th>Qty</th><th>Credit</th><th>Exit</th><th>Net</th><th>Price source</th><th>Span</th></tr></thead>
+                          <thead><tr><th>Date</th><th>Result</th><th>Entry</th><th>Short / long</th><th>Qty</th><th>Credit</th><th>Exit</th><th>Net</th><th>Price source</th><th>Span</th><th class="lab-rp-wavecol">Waves</th></tr></thead>
                           <tbody></tbody>
                         </table>
                       </div>
@@ -815,7 +828,7 @@
               <div class="lab-tn" data-run="idle">
                 <div class="lab-tn-panel">
                   <h3>Tune</h3>
-                  <p class="lab-tn-intro">Try a few values for the rules you picked with Try... in the Rules column. Each value is a variant compared with the baseline. Nothing here trades, and nothing changes the draft until you Apply to draft.</p>
+                  <p class="lab-tn-intro">Try a few values for the rules you picked with Try... in the Rules column. Each value is a variant compared with the baseline. Nothing here trades, and nothing changes the draft until you Apply to draft. <span class="help" tabindex="0" aria-label="Tunable rules explanation">?<span class="tooltip" role="tooltip">Tunable rules: short delta, spread width and credit bounds, the entry window, the VIX gate, the stop-loss multiplier, take-profit fraction of credit (0-1), budget, the distance bounds (min/max moves of VIX1D, min points out of the money: below spot for a bull put, above for a bear call) and the daily stop cap. A draft with waves also offers each wave's start, end, budget, min/max spreads and re-entries, and from wave 2 on &quot;+ previous wave's surplus&quot; and &quot;wait for previous&quot;; it has no entry window (each wave has its own), so the entry window is not offered. Adding or removing waves is a draft edit, not a tune value.</span></span></p>
                   <div class="lab-tn-notice" id="labTnFamilyNotice" role="status" hidden>Family draft: tuning runs the parent without its children. The variants compare the parent's rules alone.</div>
                   <div class="lab-tn-row">
                     <label class="lab-tn-field">Evaluate on
@@ -917,12 +930,18 @@
           </div>
           <aside class="lab-rules" id="labRules">
             <div class="lab-rules-head">
-              <h3>Rules <span class="help" tabindex="0" aria-label="Rules column explanation">?<span class="tooltip" role="tooltip">A read-only summary of the selected draft: main parameters, conditions, triggers and child strategies. Use Edit all rules to change them; every edit is saved to the draft immediately.</span></span></h3>
+              <h3>Rules <span class="help" tabindex="0" aria-label="Rules column explanation">?<span class="tooltip" role="tooltip">A read-only summary of the selected draft: main parameters, waves, daily stop cap, conditions, triggers and child strategies. Use Edit all rules to change them; every edit is saved to the draft immediately.</span></span></h3>
               <button id="labRulesClose" aria-label="Close rules">Close</button>
               <span class="help" tabindex="0" aria-label="Close rules explanation">?<span class="tooltip" role="tooltip">Close the rules drawer. The rules are unchanged; reopen it with the Rules button, or make the window wider.</span></span>
             </div>
             <div class="lab-rule-name" id="labRuleName">No draft selected</div>
             <div id="labSummary" class="lab-summary"></div>
+            <div class="lab-rule-help" id="labRuleHelp">Rule help:
+              <span class="lab-rule-help-item">Waves<span class="help" tabindex="0" aria-label="Waves explanation">?<span class="tooltip" role="tooltip">Waves split the day into entry slots, each with its own start and end time (ET), budget, min and max spreads and re-entries. Windows may overlap; two waves never hold a spread on the same strike, and the lower wave chooses first. From wave 2 on, &quot;wait for previous&quot; holds a wave until the previous wave's first fill or the end of the previous wave's window, whichever comes first, and &quot;+ previous wave's surplus&quot; adds the budget the previous wave did not use (it also turns waiting on). A blank budget uses the strategy budget. A strategy with waves has no entry window condition: each wave has its own.</span></span></span>
+              <span class="lab-rule-help-item">Distance<span class="help" tabindex="0" aria-label="Distance explanation">?<span class="tooltip" role="tooltip">The short_distance condition keeps only short strikes far enough out of the money (below spot for a bull put, above spot for a bear call): min and max moves are measured in VIX1D-implied standard moves of the time left today, and min points is the plain distance from spot in index points. Live, no entry is made when the last VIX1D print is older than 120 s (blocker vix1d_stale). Replay uses the day's 1-minute VIX1D; Monte Carlo derives it from each path's ATM IV.</span></span></span>
+              <span class="lab-rule-help-item">Stop cap<span class="help" tabindex="0" aria-label="Daily stop cap explanation">?<span class="tooltip" role="tooltip">The daily stop cap stops every wave from opening a new spread once this many stops have hit today, across all waves. A stop counts the moment its order fills. Blank means off. The count starts again each trading day. The cap is applied to strategies with waves only, in the live engine and in the simulator.</span></span></span>
+              <span class="lab-rule-help-item">Re-entry<span class="help" tabindex="0" aria-label="Re-entry explanation">?<span class="tooltip" role="tooltip">A wave may enter again only after its spread was stopped out, while it has re-entries left, its window is still open and the daily stop cap is not reached. A take profit, expiry or manual close ends the wave for the day. Re-entries counts the extra entries, so 1 means at most two entries for that wave in a day (each entry is one trade of 1 up to max spreads).</span></span></span>
+            </div>
             <button id="labEditRules" disabled>Edit all rules...</button>
             <span class="help" tabindex="0" aria-label="Edit rules explanation">?<span class="tooltip" role="tooltip">Open the full rule editor on this draft. Changes are saved to the draft as you make them.</span></span>
           </aside>
@@ -976,11 +995,12 @@
             <div class="lab-box-head lab-row">
               <span class="lab-box-num" aria-hidden="true">1</span>
               <h3 id="labBox1Title">Price history</h3>
-              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
+              <span class="help" tabindex="0" aria-label="Price history explanation">?<span class="tooltip" role="tooltip">The 1-minute SPX and VIX1D prices Replay re-runs your rules on (1-minute VIX is stored too, but a day does not need it). The line under the summary shows each series' first and last stored day and its day count. A day counts once it has nearly all of its SPX bars (at most 5% missing) and some VIX1D prices. Days that fall short are listed below and left out of replays. Add history by fetching it from Interactive Brokers or by importing 1-minute CSV files.</span></span>
               <span class="lab-spacer"></span>
               <span class="chip" id="labHistPill">...</span>
             </div>
             <p class="lab-status" id="labHistStatus" role="status"></p>
+            <p class="lab-status" id="labSeriesStatus" hidden></p>
             <div class="lab-row lab-top" id="labCoverageRow" hidden>
               <details class="lab-coverage" id="labCoverage">
                 <summary>Excluded and missing days <span id="labCoverageCount"></span></summary>

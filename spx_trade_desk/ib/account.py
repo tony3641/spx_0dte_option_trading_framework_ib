@@ -368,7 +368,12 @@ def refresh_account_state(ib, state):
         logger.debug(f"account_values error: {e}")
 
     try:
+        # Read the download flag before the list: when it is set, the portfolio already
+        # holds the whole snapshot (IB sends accountDownloadEnd after the last position).
+        complete = bool(getattr(ib, "account_download_complete", False))
         state.positions = [serialize_portfolio_item(p) for p in list(ib.portfolio)]
+        state.positions_complete = complete
+        state.positions_seq = int(getattr(state, "positions_seq", 0) or 0) + 1
     except Exception as e:
         logger.debug(f"portfolio error: {e}")
 

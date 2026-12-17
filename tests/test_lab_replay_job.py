@@ -25,7 +25,7 @@ from spx_trade_desk.sim import history, holdout, jobs, lab_jobs, replay
 from spx_trade_desk.strategy.lab_store import rules_hash
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.web import lab_routes
-from tests.test_sim_replay import _child, _strategy
+from tests.test_sim_replay import _child, _strategy, _wave_strategy
 from tests.test_sim_replay_validate import _import, _stamps
 
 TERMINAL = ("done", "error", "cancelled")
@@ -39,7 +39,7 @@ NO_HISTORY = ("No price history for that range. Open Data & costs (top right) an
 TOO_FEW = ("Too few days to hold any out ({n} < 40): all days are used and results are not "
            "held out.")
 RESULT_KEYS = {"summary_all", "summary_tuned", "summary_held_out", "holdout", "days",
-               "warnings", "caveats", "price_sources"}
+               "waves", "warnings", "caveats", "price_sources"}
 
 
 def _weekdays(n, start=FIRST_DAY):
@@ -343,6 +343,35 @@ def test_null_options_mean_their_defaults(store_days):
 
 
 # ---- families, price source, options -----------------------------------------------------
+
+def test_no_waves_no_wave_keys():
+    """A strategy without waves: ``waves`` is None at the root and in every span summary."""
+    result = _done()
+    assert set(result) == RESULT_KEYS
+    assert result["waves"] is None
+    for key in ("summary_all", "summary_tuned", "summary_held_out"):
+        assert result[key]["waves"] is None
+    assert {r["waves_traded"] for r in result["days"]} == {""}
+
+
+def test_lab_replay_job_includes_waves():
+    """Each span the result reports carries its own per-wave table; the crash days (two
+    tuned, one held out) stop wave 1 at 11:00 and re-enter it once."""
+    result = _done(_wave_strategy())
+    json.dumps(result, allow_nan=False)
+    waves = result["waves"]
+    assert isinstance(waves, list) and [w["wave"] for w in waves] == [1, 2]
+    assert set(waves[0]) == {"wave", "entries", "stops", "reentries", "net", "avg_credit"}
+    assert waves == result["summary_all"]["waves"]
+    tuned, held = result["summary_tuned"]["waves"], result["summary_held_out"]["waves"]
+    assert (waves[0]["stops"], tuned[0]["stops"], held[0]["stops"]) == (3, 2, 1)
+    assert (waves[0]["reentries"], tuned[0]["reentries"], held[0]["reentries"]) == (3, 2, 1)
+    for i in range(2):
+        assert waves[i]["entries"] == tuned[i]["entries"] + held[i]["entries"]
+        assert waves[i]["net"] == pytest.approx(tuned[i]["net"] + held[i]["net"])
+    assert waves[0]["entries"] == 60 + 3 and waves[1]["entries"] == 60
+    assert all(r["waves_traded"] == "1,2" for r in result["days"])
+
 
 def test_family_replay_with_an_active_split_counts_each_member():
     """The by_strategy frame reaches every span summary: a family's member exit reasons and

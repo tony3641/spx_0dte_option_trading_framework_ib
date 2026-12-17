@@ -1,7 +1,7 @@
 """Named-knob tries to a ``sim.tune`` spec, and the 60-variant cap.
 
-The Tune page keeps a list of "tries": one knob from ``tune.KNOB_WHITELIST`` and the values
-to try for it. Two modes turn that list into the variants of a tune spec:
+The Tune page keeps a list of "tries": one knob from ``tune.KNOB_WHITELIST`` (or a per-wave
+``wave{N}.<field>`` knob, see ``tune.is_known_knob``) and the values to try for it. Two modes turn that list into the variants of a tune spec:
 
 - ``one_at_a_time``: each value of each knob on its own against the baseline (the default);
 - ``combine``: the full grid of every knob's values together.
@@ -34,8 +34,8 @@ def _check_tries(tries) -> None:
         if not isinstance(item, dict):
             raise ValueError(f"try {index} must be an object with 'knob' and 'values'")
         knob = item.get("knob")
-        if not isinstance(knob, str) or knob not in tune.KNOB_WHITELIST:
-            allowed = "\n  ".join(tune.KNOB_WHITELIST)
+        if not tune.is_known_knob(knob):
+            allowed = "\n  ".join(tune.allowed_knob_names())
             raise ValueError(f"unknown knob: {knob!r}\nallowed knobs:\n  {allowed}")
         values = item.get("values")
         if not isinstance(values, list) or not values:
@@ -67,7 +67,7 @@ def build_spec(strategy_name: str, tries, mode: str, dataset: dict,
 
     ``variant names``: ``"<knob>=<value>"`` one at a time; combined variants join the pairs
     with ``" & "``. Raises ``ValueError`` for an unknown mode, a malformed try, a knob not in
-    ``tune.KNOB_WHITELIST``, nothing to run, or more than ``MAX_RUNS`` variants
+    ``tune.is_known_knob``, nothing to run, or more than ``MAX_RUNS`` variants
     (``"this would run {n} variants; the limit is 60"``). The input dicts are copied.
     """
     if not isinstance(strategy_name, str) or not strategy_name:

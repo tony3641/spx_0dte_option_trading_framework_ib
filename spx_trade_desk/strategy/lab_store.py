@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence
 
 from spx_trade_desk import resources
 from spx_trade_desk.strategy.models import Strategy
+from spx_trade_desk.strategy.rules import live_rule_problems
 from spx_trade_desk.strategy.store import validate_strategy_tree
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,12 @@ def rules_hash(strategy: Strategy, children: Sequence[Strategy] = ()) -> str:
         d = s.to_dict()
         d.pop("armed", None)
         d.pop("auto_execute", None)
+        # Fields added after a hash was cached are left out at their default, so a
+        # strategy that doesn't use them keeps its old hash (and its cached runs).
+        if not d.get("waves"):
+            d.pop("waves", None)
+        if d.get("daily_stop_cap") is None:
+            d.pop("daily_stop_cap", None)
         return d
     payload = {"strategy": rules(strategy),
                "children": [rules(c) for c in sorted(children, key=lambda c: c.name)]}
@@ -206,6 +213,12 @@ def promote(drafts: Dict[str, Draft], name: str, live: Dict[str, Strategy], *,
     for s in tree:
         s.armed = False
         s.auto_execute = False
+    # Drafts are exempt from the live-only rules (stop mandatory, no family); going live is not.
+    merged = {**live, **{s.name: s for s in tree}}
+    for s in tree:
+        problems = live_rule_problems(s, merged)
+        if problems:
+            raise PromoteError(problems[0])
     kept = validate_strategy_tree({s.name: s for s in tree})
     # A promoted root's parent is outside the tree only if the draft itself is a child.
     if len(kept) != len(tree):

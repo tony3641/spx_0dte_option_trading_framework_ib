@@ -21,6 +21,8 @@ no stress term. BSM runs on the sim
 clock with sigma_sim = IV * CAL_TO_SIM and the sim-clock rate, like ``PricingModel``; the
 half-spread comes from the tables. ``vix1d_ema_min`` > 0 anchors ATM on a causal EMA of the
 VIX1D minute series instead of the raw prints (``vix1d_ema``; 0 = the raw series, exactly).
+That smoothing is a pricing choice only: ``vix1d(t)``, the VIX1D the ``short_distance``
+condition measures against, is always the day's raw ``DayBars.vix1d[t]``.
 
 ``RecordedChainSource`` replays the day's recorded chain-library snapshots on the same
 clock and falls back to a ``HistoricalModelSource`` per strike and per bar.
@@ -191,8 +193,8 @@ def leg_sigma_sim(iv, z, tau, skew: Optional[SkewCorrection] = None,
 class HistoricalModelSource:
     """The z-model smile anchored to one real day's minute-by-minute VIX1D.
 
-    ATM anchor: ``atm(t) = vix1d[t] / 100 * atm_scale`` (``vix1d`` is the EMA of the prints
-    when ``vix1d_ema_min`` > 0). Unlike the Monte Carlo
+    ATM anchor: ``atm(t) = vix1d_atm[t] / 100 * atm_scale`` (``vix1d_atm`` is the EMA of the
+    prints when ``vix1d_ema_min`` > 0, else the raw ``vix1d_raw``). Unlike the Monte Carlo
     ``PricingModel`` there is no ``atm_vix1d_ratio`` and no intraday ``g`` curve: those
     map the PRIOR-day VIX1D close to ATM(09:45) and model the intraday ATM path, while the
     real VIX1D minute series already carries both the day's level and its intraday path.
@@ -227,9 +229,10 @@ class HistoricalModelSource:
         self.t_cal = t_cal(np.maximum(self.tau_min, 0.5 * self.bar_seconds / 60.0))
         self.t_sim = t_sim(self.tau_min)
         self.vix1d_ema_min = int(vix1d_ema_min)
-        self.vix1d = np.asarray(day.vix1d, dtype=float)
+        self.vix1d_raw = np.asarray(day.vix1d, dtype=float)
+        self.vix1d_atm = self.vix1d_raw                          # the series ATM is anchored on
         if self.vix1d_ema_min > 0:                               # 0: the raw prints, exactly
-            self.vix1d = vix1d_ema(self.vix1d, self.vix1d_ema_min, self.bar_seconds)
+            self.vix1d_atm = vix1d_ema(self.vix1d_raw, self.vix1d_ema_min, self.bar_seconds)
         lo, w = tau_row_weights(self.tau_min)
         f = np.asarray(tables.f, dtype=float)
         self.f_rows = f[lo] * (1.0 - w)[:, None] + f[lo + 1] * w[:, None]
@@ -241,7 +244,12 @@ class HistoricalModelSource:
 
     def atm(self, t: int) -> float:
         """Calendar-unit ATM IV at bar t."""
-        return float(self.vix1d[t]) / 100.0 * self.atm_scale
+        return float(self.vix1d_atm[t]) / 100.0 * self.atm_scale
+
+    def vix1d(self, t: int, sigma) -> np.ndarray:
+        """(n,) the day's raw VIX1D print at bar t, broadcast to the paths (never the EMA)."""
+        n = int(np.asarray(sigma).shape[0]) if np.ndim(sigma) else 1
+        return np.full(n, float(self.vix1d_raw[t]))
 
     def z(self, t: int, spot: float, strikes) -> np.ndarray:
         """z of ``strikes`` at bar t and ``spot``: ln(K / S) / (ATM(t) * sqrt(T_cal))."""
@@ -480,3 +488,7 @@ class RecordedChainSource:
         put = bsm_put(float(spot), ladder, float(self.t_sim[t]), self.rate,
                       np.where(use, sig, 1.0))
         return np.where(use, put, ref)
+
+    def vix1d(self, t: int, sigma) -> np.ndarray:
+        """The fallback's raw VIX1D print (snapshots carry no per-bar VIX1D of their own)."""
+        return self.fallback.vix1d(t, sigma)

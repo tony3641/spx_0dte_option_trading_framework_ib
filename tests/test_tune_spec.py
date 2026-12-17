@@ -94,6 +94,20 @@ def test_unknown_knob_message_lists_allowed():
         assert knob in message
 
 
+def test_tune_spec_accepts_wave_knob():
+    tries = [{"knob": "wave2.reentries", "values": [0, 1, 2]},
+             {"knob": "daily_stop_cap", "values": [1, 2]},
+             {"knob": "short_distance.min_sd", "values": [1.0]}]
+    spec = tune_spec.build_spec("WaveTest", tries, "one_at_a_time", {"source": "replay"})
+    assert [v["name"] for v in spec["variants"]][:3] == [
+        "wave2.reentries=0", "wave2.reentries=1", "wave2.reentries=2"]
+    assert len(spec["variants"]) == 6
+    with pytest.raises(ValueError) as err:
+        tune_spec.build_spec("WaveTest", [{"knob": "wave1.colour", "values": [1]}],
+                             "one_at_a_time", {"source": "replay"})
+    assert "wave1.colour" in str(err.value) and "waveN.start" in str(err.value)
+
+
 def test_bad_mode_and_empty_values_are_refused():
     with pytest.raises(ValueError, match="mode"):
         tune_spec.build_spec("MyStrategy", _tries(), "grid", {"source": "replay"})

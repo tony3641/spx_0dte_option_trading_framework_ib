@@ -1,7 +1,8 @@
 // Strategy Lab "Replay" page: re-runs the selected draft on the real days in the price history (the `replay` job
 // kind) and shows the result: tiles, an equity curve with the held-out span shaded, the tuned and held-out spans, results
-// by year and by VIX1D level, one row per day, and a CSV download. Classic script; needs lab.js, lab-jobs.js and
-// lab-data.js loaded first. The markup lives in index.html (#labReplayPage) and is moved into the Lab's page area the
+// by year and by VIX1D level, one row per day, and a CSV download; for a strategy with waves also the per-wave table
+// (all replayed days) and the waves each day traded. Classic script; needs lab.js, lab-jobs.js, lab-mc.js (the
+// per-wave table) and lab-data.js loaded first. The markup lives in index.html (#labReplayPage) and is moved into the Lab's page area the
 // first time the page opens.
 //
 //   LabReplay.showRun(record)  -> show a saved run ({run_id, params, strategy_hash, result}, GET /api/lab/runs/{id}),
@@ -311,11 +312,22 @@
         });
     }
 
+    // The per-wave table of all replayed days (result.waves), shown only for a strategy with waves.
+    function hasWaves() { return !!(result && Array.isArray(result.waves) && result.waves.length); }
+
+    function renderWaves() {
+        const shown = typeof LabWaveTable !== 'undefined' && LabWaveTable.fill($('labRpWaves'), result.waves);
+        $('labRpWavesBlock').hidden = !shown;
+    }
+
     function renderDays() {
-        const body = $('labRpDays').querySelector('tbody');
+        const table = $('labRpDays');
+        const body = table.querySelector('tbody');
         body.textContent = '';
         const days = result.days || [];
         const spans = spanOfDate();
+        const waves = hasWaves();
+        table.dataset.waves = waves ? 'on' : 'off';      // the Waves column shows only for a strategy with waves
         const frag = document.createDocumentFragment();
         days.forEach(d => {
             const skip = d.skip_reason || '';
@@ -332,6 +344,7 @@
                 d.traded ? { text: money(d.net), cls: signClass(d.net) } : '',
                 d.source || '-',
                 span === 'held_out' ? 'held out' : (span === 'tuned' ? 'tuned' : ''),
+                { text: waves ? (d.waves_traded || '') : '', cls: 'lab-rp-wavecol' },
             ], { date: d.date, skip: skip }, span === 'held_out' ? 'held' : (skip ? 'skipped' : ''));
         });
         body.appendChild(frag);
@@ -414,6 +427,7 @@
         renderSpans();
         renderYears();
         renderRegimes();
+        renderWaves();
         renderDays();
         drawChart();
         renderStale();
@@ -432,8 +446,9 @@
         if (!result) return;
         const days = result.days || [];
         const spans = spanOfDate();
-        const lines = [CSV_COLUMNS.concat(['span']).join(',')];
-        days.forEach(d => lines.push(CSV_COLUMNS.map(c => csvCell(d[c])).concat([csvCell(spans[d.date] || '')]).join(',')));
+        const columns = hasWaves() ? CSV_COLUMNS.concat(['waves_traded']) : CSV_COLUMNS;   // waves_traded: wave strategies only
+        const lines = [columns.concat(['span']).join(',')];
+        days.forEach(d => lines.push(columns.map(c => csvCell(d[c])).concat([csvCell(spans[d.date] || '')]).join(',')));
         const first = days.length ? days[0].date : 'none';
         const last = days.length ? days[days.length - 1].date : 'none';
         const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });

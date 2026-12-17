@@ -45,6 +45,9 @@ class ScriptedSource:
         out[SHORT_I] = self.mark_fn(t, float(spot))
         return out
 
+    def vix1d(self, t, sigma):
+        return np.full(np.asarray(sigma).shape[0], 15.0)        # a flat VIX1D (unused here)
+
 
 def _strategy(mult=6.0):
     return Strategy(

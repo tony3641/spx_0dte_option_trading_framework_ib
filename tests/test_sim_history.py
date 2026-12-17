@@ -213,6 +213,26 @@ def test_vix_series_loaded_when_present(tmp_path):
     assert bars.vix[0] == pytest.approx(18.0)
 
 
+def test_coverage_reports_each_series(tmp_path):
+    days = [date(2030, 1, 2), date(2030, 1, 3), date(2030, 1, 4)]
+    for d in days:
+        root = _import_day(tmp_path, d)
+    _write_csv(tmp_path / "vix.csv", _spx_open_labels(days[1]), base=18.0, step=0.001)
+    history.import_csvs([str(tmp_path / "vix.csv")], "VIX", root=root)
+
+    cov = history.coverage(root)
+
+    assert cov["series"]["VIX"] == {"first": date(2030, 1, 3), "last": date(2030, 1, 3), "days": 1}
+    assert cov["series"]["SPX"]["days"] == 3
+    assert cov["series"]["VIX1D"] == {"first": days[0], "last": days[-1], "days": 3}
+    assert cov["days"] == 3          # existing keys unchanged
+
+
+def test_coverage_series_of_an_empty_store(tmp_path):
+    cov = history.coverage(tmp_path / "store")
+    assert cov["series"] == {s: {"first": None, "last": None, "days": 0} for s in history.SERIES}
+
+
 def test_half_day_session_close(tmp_path):
     day = date(2026, 11, 27)          # day after Thanksgiving: NYSE early close
     root = _import_day(tmp_path, day)  # raw bars run to 15:59; the import keeps RTH only
@@ -259,6 +279,7 @@ def test_cli_import_and_coverage(tmp_path, capsys):
     assert history.main(["coverage", "--root", str(root)]) == 0
     out = capsys.readouterr().out
     assert "days: 1" in out and "excluded: 0" in out
+    assert "SPX: 1 day(s)  2026-03-16..2026-03-16" in out and "VIX: 0 day(s)  none" in out
 
 
 # ---------------------------------------------------------------- import hardening

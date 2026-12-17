@@ -6,7 +6,7 @@ from spx_trade_desk.sim.calibrate import CalibratedModel, GarchParams, calibrate
 from spx_trade_desk.sim.config import SimRunConfig
 from spx_trade_desk.sim.engine import EntryState, extract_conditions, run_entry, window_minutes
 from spx_trade_desk.sim.paths import SimPaths
-from spx_trade_desk.sim.price_source import ZModelSource
+from spx_trade_desk.sim.price_source import Quote, ZModelSource
 from spx_trade_desk.sim.pricing_model import build_pricing_model
 from spx_trade_desk.sim.pricing_tables import load_cold
 from spx_trade_desk.strategy.models import Condition, ExitRules, StopLoss, Strategy, TakeProfit
@@ -294,3 +294,115 @@ def test_entry_delta_and_price_share_one_sigma():
         d = abs(float(bsm_put_delta(spot, ladder, T, pricer.rate, iv)[es.short_idx[p]]))
         assert 0.30 <= d <= 0.45
         assert put[es.short_idx[p]] - put[es.long_idx[p]] == pytest.approx(es.theo_credit[p], abs=1e-9)
+
+
+# ---------------------------------------------------------------- short_distance
+
+class _FixedSource:
+    """Scripted PriceSource: put mids rise with the strike (the highest short is the richest
+    credit), every |delta| = 0.20, a flat 0.05 half-spread and a per-bar VIX1D script."""
+    rate = 0.0
+
+    def __init__(self, vix1d_of_bar, steps=390, spot=6000.0):
+        self.vix1d_of_bar = vix1d_of_bar
+        self.steps = steps
+        self.spot = spot
+
+    def quote(self, t, spot, ladder, sigma):
+        n = spot.shape[0]
+        mid = np.broadcast_to(np.exp((ladder - self.spot) / 50.0), (n, len(ladder))).copy()
+        return Quote(mid=mid, half_spread=np.full_like(mid, 0.05), delta=np.full_like(mid, -0.20))
+
+    def mark(self, t, spot, ladder, sigma):
+        return np.exp((ladder - self.spot) / 50.0)
+
+    def vix1d(self, t, sigma):
+        return np.full(np.asarray(sigma).shape[0], float(self.vix1d_of_bar(t)))
+
+
+def _distance_strategy(params, window=("09:35", "10:00")):
+    return Strategy(
+        name="DistTest", direction="bull_put",
+        conditions=[Condition(kind="spread_width", params={"min": 5, "max": 5}),
+                    Condition(kind="entry_window", params={"start": window[0], "end": window[1]}),
+                    Condition(kind="short_distance", params=params)],
+        exit_rules=ExitRules(stop_loss=StopLoss(multiplier=6.0)), budget=None)
+
+
+def _flat_paths(n=2, spot=6000.0, steps=390):
+    return SimPaths(spots=np.full((n, steps), spot), sigmas=np.full((n, steps), 0.0005))
+
+
+def test_extract_conditions_carries_the_distance_params():
+    params = {"min_sd": 1.0, "max_sd": None, "min_points": 20}
+    assert extract_conditions(_distance_strategy(params))["distance"] == params
+    assert extract_conditions(_strategy())["distance"] is None
+
+
+def test_run_entry_distance_mask_matches_live_math():
+    from spx_trade_desk.sim.clock import bar_tau_minutes
+    from spx_trade_desk.strategy.distance import distance_sd, passes_distance
+    cfg = SimRunConfig(strategy_name="DistTest", bar_size="1m")
+    ladder, paths, params = _ladder(), _flat_paths(), {"min_sd": 1.0}
+    source = _FixedSource(lambda t: 15.0)
+    free = run_entry(_model(), cfg, _distance_strategy({}), paths, ladder, source=source)
+    es = run_entry(_model(), cfg, _distance_strategy(params), paths, ladder, source=source)
+    assert es.entered.all()
+    tau = bar_tau_minutes(390, 60)
+    for p in range(2):
+        t, si = int(es.entry_minute[p]), int(es.short_idx[p])
+        assert t == 4                                     # first window bar (09:35)
+        assert ladder[si] < ladder[free.short_idx[p]]     # the mask moved the short down
+        d = distance_sd(6000.0, ladder[si], 15.0, tau[t])
+        assert passes_distance(d, 6000.0 - ladder[si], params)
+        up = distance_sd(6000.0, ladder[si + 1], 15.0, tau[t])
+        assert not passes_distance(up, 6000.0 - ladder[si + 1], params)
+        assert es.long_idx[p] == si - 1                   # width 5
+
+
+def test_run_entry_no_entry_on_nan_vix1d_bar():
+    cfg = SimRunConfig(strategy_name="DistTest", bar_size="1m")
+    source = _FixedSource(lambda t: float("nan") if t < 10 else 15.0)
+    es = run_entry(_model(), cfg, _distance_strategy({"min_sd": 1.0}, window=("09:31", "10:00")),
+                   _flat_paths(), _ladder(), source=source)
+    assert es.entered.all()
+    assert (es.entry_minute >= 10).all()
+
+
+def _zsource(ratio):
+    model, cfg = _model(), SimRunConfig(strategy_name="T", bar_size="1m")
+    pricer = build_pricing_model(model, cfg)
+    return pricer, ZModelSource(pricer, 390, 60, atm_vix1d_ratio=ratio)
+
+
+@pytest.mark.parametrize("t", [0, 120, 388])
+def test_zmodel_vix1d_inverts_atm(t):
+    pricer, source = _zsource(0.85)
+    sigma = np.array([0.0003, 0.0005, 0.0011])            # L below, at and above 1
+    atm_pct = pricer.atm_base[t] * pricer.link(t, sigma) * 100.0
+    v = source.vix1d(t, sigma)
+    assert v.shape == (3,)
+    np.testing.assert_allclose(v * 0.85, atm_pct, rtol=0, atol=1e-12)
+    assert source.vix1d_warning is None
+
+
+def test_zmodel_vix1d_without_ratio_warns():
+    pricer, source = _zsource(float("nan"))
+    sigma = np.array([0.0005, 0.0009])
+    np.testing.assert_allclose(source.vix1d(50, sigma),
+                               pricer.atm_base[50] * pricer.link(50, sigma) * 100.0,
+                               rtol=0, atol=1e-12)
+    assert source.atm_vix1d_ratio == 1.0
+    assert source.vix1d_warning == "distance measured against ATM IV; no ATM/VIX1D ratio available"
+
+
+@pytest.mark.parametrize("tag", ["z", "z_real"])
+def test_no_distance_condition_baseline_unchanged(tag, monkeypatch):
+    """Without short_distance the engine never asks a source for VIX1D, and the pinned
+    regression baselines still match bit for bit."""
+    from tests.test_sim_regression import CASES, _assert_cell_matches, _cell, _npz
+
+    def boom(self, t, sigma):
+        raise AssertionError("vix1d() called without a short_distance condition")
+    monkeypatch.setattr(ZModelSource, "vix1d", boom)
+    _assert_cell_matches(_npz(tag), *_cell(CASES[tag]))
