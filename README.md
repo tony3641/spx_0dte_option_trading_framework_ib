@@ -239,8 +239,8 @@ and the live engine. A strategy that uses none of them runs exactly as before. I
   120 s (blocker `vix1d_stale`).
 - **Daily stop cap** (`daily_stop_cap`, blank = off): once this many stops have hit today,
   across all waves, no wave opens a new spread. A stop counts the moment its order fills, not
-  when the position shows flat. The count starts again each day. Both engines apply it to
-  strategies with waves.
+  when the position shows flat. The count starts again each day. Waves only: both engines
+  ignore it on a strategy without waves (the editor still accepts the field there).
 - **Unfilled entries** (every automated strategy, with or without waves): an entry order that
   hasn't filled after 120 s, or is still working when its window ends, is cancelled and the
   strategy rescans with the current best candidate; nothing is used up. A partial fill keeps
@@ -249,11 +249,14 @@ and the live engine. A strategy that uses none of them runs exactly as before. I
   holds (lots held by hand at the same strikes don't count). What IB does with a combo
   bracket's stop after a partial fill is not verified yet: check the partial-fill stop handling
   on a paper gateway before relying on it.
-- **Take profit** fires on the spread's mark against its fill credit: `pct_credit` closes when
-  the mid mark from chain quotes (short mid - long mid) is at or below that fraction of the
-  credit the entry actually filled at, the simulator's rule. It needs fresh quotes on both legs
-  (a missing or stale quote gives no mark, so no close), and it closes only the spreads the
-  strategy opened, never lots placed by hand at the same strikes.
+- **Take profit** has three modes. `pct_credit` closes when the spread's mid mark from chain
+  quotes (short mid - long mid) is at or below that fraction of the credit the entry actually
+  filled at, the simulator's rule; `dollar` closes when the position's unrealized P&L reaches
+  that many dollars; `credit_price` closes when the mark is at or below that price. The
+  mark-based modes need fresh quotes on both legs (a missing or stale quote gives no mark, so
+  no close). The close order is for min(spreads held at the strikes, spreads the strategy
+  opened): IB aggregates lots at the same strikes, so lots placed by hand there are left alone
+  as long as the strategy's own lots are still all held.
 - **Positions first:** no automated entry is placed until IB's account download has completed
   after a start or a reconnect (blocker `positions_loading`), so spreads already held are seen
   before anything new is opened.

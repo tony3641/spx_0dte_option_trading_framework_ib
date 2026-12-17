@@ -313,7 +313,7 @@
     }
 
     // The per-wave table of all replayed days (result.waves), shown only for a strategy with waves.
-    function hasWaves() { return Array.isArray(result && result.waves); }
+    function hasWaves() { return !!(result && Array.isArray(result.waves) && result.waves.length); }
 
     function renderWaves() {
         const shown = typeof LabWaveTable !== 'undefined' && LabWaveTable.fill($('labRpWaves'), result.waves);
