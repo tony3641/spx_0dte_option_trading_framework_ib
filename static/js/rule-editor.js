@@ -53,13 +53,13 @@ const RuleEditor = (function () {
             ],
         },
         short_distance: {
-            help: 'Distance of the short strike below spot, in VIX1D-implied standard moves of the time left today. Replay reads the raw 1-minute VIX1D of the day; Monte Carlo derives VIX1D from the ATM IV of each path and the library ATM/VIX1D ratio (a warning when there is none). A bar without VIX1D takes no entry.',
+            help: 'Distance of the short strike from spot, out of the money (below spot for a bull put, above for a bear call), in VIX1D-implied standard moves of the time left today. Replay reads the raw 1-minute VIX1D of the day; Monte Carlo derives VIX1D from the ATM IV of each path and the library ATM/VIX1D ratio (a warning when there is none). A bar without VIX1D takes no entry.',
             opDriven: false,
             keepNull: true,   // blank bounds are saved as null (unbounded), matching the server shape
             fields: [
                 { key: 'min_sd', label: 'Min moves (VIX1D)', type: 'number', step: '0.1', default: null, optional: true },
                 { key: 'max_sd', label: 'Max moves (VIX1D)', type: 'number', step: '0.1', default: null, optional: true },
-                { key: 'min_points', label: 'Min points below spot', type: 'number', step: '1', default: null, optional: true },
+                { key: 'min_points', label: 'Min points out of the money', type: 'number', step: '1', default: null, optional: true },
             ],
         },
         trend: {

@@ -158,10 +158,16 @@
                 else if (state.strategies[0]) selectStrategy(state.strategies[0].name);
                 renderScanner(_selStrategy);
                 break;
-            case 'strategy_status':
-                strategyWaves()[msg.data.name] = msg.data.waves || [];
-                renderStrategyList();
+            case 'strategy_status': {
+                // Arrives every few seconds: rebuild the list (and its Arm/Del buttons) only
+                // when this strategy's wave lines changed, so a click is not lost to a rebuild.
+                const waves = msg.data.waves || [];
+                const lines = (ws) => (ws || []).map(waveLine).join('\n');
+                const changed = lines(strategyWaves()[msg.data.name]) !== lines(waves);
+                strategyWaves()[msg.data.name] = waves;
+                if (changed) renderStrategyList();
                 break;
+            }
             case 'strategy_candidate':
                 state.strategyCandidates[msg.data.name] = msg.data.candidates;
                 if (msg.data.name === _selStrategy) renderScanner(msg.data.name);

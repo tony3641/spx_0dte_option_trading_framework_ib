@@ -43,7 +43,7 @@
         'budget': { kind: 'number', label: 'Budget', min: 0 },
         'short_distance.min_sd': { kind: 'number', label: 'Distance min moves (VIX1D)', min: 0 },
         'short_distance.max_sd': { kind: 'number', label: 'Distance max moves (VIX1D)', min: 0 },
-        'short_distance.min_points': { kind: 'number', label: 'Distance min points below spot', min: 0 },
+        'short_distance.min_points': { kind: 'number', label: 'Distance min points out of the money', min: 0 },
         'daily_stop_cap': { kind: 'number', label: 'Daily stop cap', min: 1, integer: true },
     };
     // Per-wave knobs wave{N}.<field> (N = 1..the draft's number of waves), as tune.apply_knobs.
