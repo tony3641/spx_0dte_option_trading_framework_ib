@@ -21,8 +21,8 @@ A real-time Gamma Exposure (GEX) dashboard for SPX 0DTE options, powered by Inte
   - Conditions (entry window, short delta, short distance from spot, spread width, credit, trend, volatility), triggers, and a candidate scanner. Optional entry **waves** and a **daily stop cap** (see "Waves and distance rules" below).
   - **Budget-based position sizing** with total-credit preview per candidate.
   - Live candidates ranked best-first, each with a one-click **Place** button.
-  - **Take-profit** (idempotent close loop, per-leg limit prices): `pct_credit` fires when the spread's mid mark from chain quotes is at or below the fraction of the fill credit (the simulator's rule), `dollar` when the position's unrealized P&L reaches that many dollars, `credit_price` when the mark is at or below that price. A stale leg quote gives no mark. It closes the spreads the strategy opened (the spreads held at its strikes, capped at its entry size). **Stop-loss** as a single credit multiplier.
-  - One-shot eval loop with re-entry guards, margin checks, and a kill switch. An auto entry that hasn't filled after 120 s (or is still working when the entry window ends) is cancelled and the strategy rescans; a partial fill keeps working until then, counts for the filled spreads, and its stop is resized (or replaced by a standalone stop) to the filled spreads, then re-checked every cadence against the spreads the strategy itself still holds (lots held by hand at the same strikes don't count): an ended stop, or one whose IB-reported remaining quantity differs (a partly filled stop keeps working for the spreads left), is repaired at most 3 times before an alert, the size only goes down after a manual partial close or a stop fill, and the stop is cancelled once the strategy is flat on two distinct position refreshes made after IB's account download completed; a rejected or inactive entry waits 120 s before the next try. The partial-fill stop handling is not yet verified on the paper gateway.
+  - **Take-profit** (idempotent close loop, per-leg limit prices): `pct_credit` fires when the spread's mid mark from chain quotes is at or below the fraction of the fill credit (the simulator's rule; the value must be greater than 0 and less than 1, e.g. 0.5 = close at half the credit), `dollar` when the strategy's own spreads have made that many dollars from the mark (`(fill credit - mark) x 100 x its spreads`), `credit_price` when the mark is at or below that price. A stale leg quote gives no mark. It closes only the strategy's own spreads (its lots over the positions held when the entry was placed, capped at its entry size), never lots held by hand at the same strikes, and skips a trade that already closed. **Stop-loss** as a single credit multiplier.
+  - One-shot eval loop with re-entry guards, margin checks, and a kill switch. An auto entry that hasn't filled after 120 s (or is still working when the entry window ends) is cancelled and the strategy rescans; a partial fill keeps working until then, counts for the filled spreads, and its stop is resized (or replaced by a standalone stop) to the filled spreads, then re-checked every cadence against the spreads the strategy itself still holds (lots held by hand at the same strikes don't count): an ended stop, or one whose IB-reported remaining quantity differs (a partly filled stop keeps working for the spreads left), is repaired at most 3 times before an alert, the size only goes down by the stop's own reported fills or after a manual partial close, and the stop is cancelled once the strategy is flat on two distinct position refreshes made after IB's account download completed; a rejected or inactive entry waits 120 s before the next try. A drop in the holding counts as a manual close only when it is the same on two distinct complete refreshes with no new stop fill (positions can show the stop's own fill before its order status), a manual close that the stop's later fill report explains is undone, and a stop that ends Filled while the strategy still holds spreads it should cover is replaced by a standalone stop with an alert. The partial-fill stop handling is not yet verified on the paper gateway.
   - **Subsequent strategies** — trigger children off a parent trade's state (parent close / time window), with acyclic tree validation.
 - **Strategy Lab tab** — work on private strategy drafts (start blank, copy a live strategy, or **Edit in Lab** on the Strategies tab), edit their rules with the shared rule editor (the only place rules are edited), and promote a draft to the live list (always disarmed; a promote check warns on a bad held-out run and asks for acknowledgement). Three pages act on the selected draft: **Monte Carlo** (intraday stress test: GJR-GARCH + Student-t paths, z-model pricing from recorded chains, tick-rule fills, sweeps, stress dials, PnL/CVaR/max-DD/ruin), **Replay** (the draft over the real days in the 1-minute price history, 75/25 tuned/held-out split, equity curve, day table and CSV download) and **Tune** (Try values for the tunable rule knobs, per wave too, tuned and held-out columns, Apply to draft; at most 60 variants). The header's **Data** and **Costs** chips open the **Data & costs** drawer: price history (Fetch from IB, Import CSV), optional fill-cost calibration from IBKR statements (the statements are never kept) and a price check (pills plus the full validation report). **Recent runs** reloads saved Replay and Tune results.
 - **Logging tab** — server-side framework log streamed to the browser.
@@ -103,7 +103,7 @@ The exact URLs are printed to the console when the server starts. You can overri
 - **Dashboard** — the SPX intraday chart (1-minute bars with an RSI(14) pane and the hedge-flow pane below) takes the upper 72% of the screen, with the gamma exposure profile as a column on its right edge, on the same price axis (see Charts). The IV smile (left) and Positions & P&L (right) sit side by side under it, and together the two rows fill the window below the header, so the dashboard does not scroll. Level badges and the status bar stay above. At 1100 px and below the panels stack into one column.
 - **Option Chain** — full streaming chain table with greeks and order entry. The Strategy Builder is a collapsible order dock at the bottom: collapsed (the default) it shows one line (legs, net price, max loss) and the order row; the arrow button expands the legs table and the combo numbers. The order row shows the order's Bid / Mid / Ask (spreads as a signed net, negative for a credit); the limit price defaults to the mid on the SPX tick (0.05, or 0.10 above $2.00) and follows it until you type a price, and clicking Bid, Mid or Ask puts that price in the limit.
 - **Account** — account summary, positions, executions, order placement.
-- **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls.
+- **Strategies** — strategy list, read-only rules summary with Edit in Lab, live candidates, and arm/disarm/delete controls. Delete is refused while the strategy has a working entry, an open spread or a stop that is still working (delete it once it is flat), so the engine never stops following its orders; Arm is refused while its `pct_credit` take profit is not between 0 and 1.
 - **Strategy Lab** — drafts, rule editor, promote check, Monte Carlo, Replay, Tune, Recent runs and the Data & costs drawer (see "Strategy Lab" below).
 - **Log** — real-time framework log.
 
@@ -181,7 +181,7 @@ hold-out guard.
   source) with **Download CSV** built in the browser.
 - **Tune** (`tune` job kind; CLI: `python -m spx_trade_desk.sim.tune` below) tries a few values
   for the allowed rule knobs (`tune.KNOB_WHITELIST`: short delta, spread width, credit,
-  entry window, VIX gate, stop-loss multiplier, take-profit %, budget, the `short_distance`
+  entry window, VIX gate, stop-loss multiplier, take-profit fraction of credit (0-1), budget, the `short_distance`
   bounds `min_sd` / `max_sd` / `min_points` and `daily_stop_cap`; plus, on a draft with waves,
   `waveN.start`, `.end`, `.budget`, `.carry_surplus`, `.min_lots`, `.max_lots`, `.reentries` and
   `.wait_for_previous` for each of its own waves — a wave it doesn't have is refused by name, and
@@ -251,12 +251,17 @@ and the live engine. A strategy that uses none of them runs exactly as before. I
   on a paper gateway before relying on it.
 - **Take profit** has three modes. `pct_credit` closes when the spread's mid mark from chain
   quotes (short mid - long mid) is at or below that fraction of the credit the entry actually
-  filled at, the simulator's rule; `dollar` closes when the position's unrealized P&L reaches
-  that many dollars; `credit_price` closes when the mark is at or below that price. The
-  mark-based modes need fresh quotes on both legs (a missing or stale quote gives no mark, so
-  no close). The close order is for min(spreads held at the strikes, spreads the strategy
-  opened): IB aggregates lots at the same strikes, so lots placed by hand there are left alone
-  as long as the strategy's own lots are still all held.
+  filled at, the simulator's rule; the value must be greater than 0 and less than 1 (0.5 =
+  close at half the credit): saving, arming, Lab promote, the editor and the tune knob refuse
+  anything else, and a strategy saved earlier with such a value loads disarmed. `dollar`
+  closes when the strategy's own spreads have made that many dollars, measured from the mark
+  (`(fill credit - mark) x 100 x its spreads`, not the unrealized P&L of every lot at the
+  strikes); `credit_price` closes when the mark is at or below that price. Every mode needs
+  fresh quotes on both legs (a missing or stale quote gives no mark, so no close). The close
+  order is for the strategy's own spreads only: the increase of both legs over the positions
+  held when its entry was placed, capped at its entry size. Lots placed by hand at the same
+  strikes are never closed, and a trade that already closed (stop, manual, expiry) is skipped
+  even while lots remain at its strikes.
 - **Positions first:** no automated entry is placed until IB's account download has completed
   after a start or a reconnect (blocker `positions_loading`), so spreads already held are seen
   before anything new is opened.
