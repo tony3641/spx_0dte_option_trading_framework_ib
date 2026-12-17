@@ -737,7 +737,8 @@ def _promote_pending(holder, pending: dict, filled: int, now_mono: float) -> Non
         "entry_order_id": pending.get("order_id"),
         "leg_baseline": dict(pending.get("leg_baseline") or {}),
         "stop_qty": int(filled),             # the spreads the engine keeps the stop working for
-        "stop_basis_qty": int(filled),       # the trade qty stop_qty was last raised with
+        "stop_fills_total": 0,               # the stop orders' reported fills
+        "manual_closed": 0,                  # spreads closed by hand (settled reads)
         "open_ts": now_mono,
         "close_ts": None,
         "close_reason": None,
@@ -1599,6 +1600,146 @@ def _flat_reads_count(state, trade: dict) -> bool:
             or _tp_close_filled(state, trade))
 
 
+def _stop_reported_fill(handle) -> int:
+    """Spreads IB reports the stop order filled: ``filled`` from orderStatus, the order's size
+    when it is Filled without a fill count."""
+    from spx_trade_desk.ib.orders import reported_order_filled, reported_order_size
+    filled = reported_order_filled(handle)
+    if _handle_status(handle) == "Filled":
+        filled = max(filled, int(reported_order_size(handle) or 0))
+    return filled
+
+
+def _record_stop_fills(trade: dict, stop_id, handle) -> Optional[int]:
+    """Add the stop's newly reported fills to ``stop_fills_total`` (the trade's stop fills
+    over all its stop orders, counted once each: the only source of the stop's own fills).
+    Returns this stop's reported fill, None while its handle is unknown."""
+    if handle is None:
+        return None
+    filled = _stop_reported_fill(handle)
+    seen = trade.get("stop_fill_seen") or {}
+    prev = int(seen.get("filled") or 0) if seen.get("id") == stop_id else 0
+    if filled > prev:
+        trade["stop_fills_total"] = int(trade.get("stop_fills_total") or 0) + filled - prev
+    trade["stop_fill_seen"] = {"id": stop_id, "filled": max(prev, filled)}
+    return filled
+
+
+def _stop_target(trade: dict) -> int:
+    """Spreads the stop should still work for: the trade's size less the stop's own fills and
+    the spreads closed by hand (``manual_closed``, set only from settled reads)."""
+    return max(0, int(trade.get("qty") or 0) - int(trade.get("stop_fills_total") or 0)
+               - int(trade.get("manual_closed") or 0))
+
+
+def _stop_exec_spreads(state, trade: dict, stop_id) -> int:
+    """Spreads the stop executed according to ``state.executions`` (the combo's shares, else
+    its short leg's): IB's execDetails can arrive before the stop's orderStatus."""
+    cand = trade.get("candidate") or {}
+    right = short_right_for(cand.get("direction", "bull_put"))
+    bag = leg = 0.0
+    for ex in getattr(state, "executions", None) or []:
+        if ex.get("orderId") != stop_id:
+            continue
+        try:
+            shares = float(ex.get("shares") or 0)
+            if ex.get("secType") == "BAG":
+                bag += shares
+            elif (ex.get("right") == right and ex.get("strike") is not None
+                  and float(ex["strike"]) == float(cand.get("short_strike"))):
+                leg += shares
+        except (TypeError, ValueError):
+            continue
+    return int(round(max(bag, leg)))
+
+
+def _stop_read_settled(state, trade: dict, held: int, stop_id, stop_filled: int) -> bool:
+    """True once the strategy's holding and the stop's reported fills are the same on two
+    distinct complete position refreshes, with no stop execution IB's orderStatus has not
+    reported yet. Positions can show a stop's fill before its orderStatus: an unsettled drop
+    in the holding is never read as a manual close."""
+    if not getattr(state, "positions_complete", False):
+        return False
+    if _stop_exec_spreads(state, trade, stop_id) > stop_filled:
+        trade.pop("stop_sync", None)
+        return False
+    fills = int(trade.get("stop_fills_total") or 0)
+    seq = getattr(state, "positions_seq", None)
+    sync = trade.get("stop_sync")
+    if sync is None or sync.get("held") != held or sync.get("fills") != fills:
+        trade["stop_sync"] = {"held": held, "fills": fills, "seq": seq, "reads": 1}
+        return False
+    if seq != sync.get("seq"):
+        sync["seq"] = seq
+        sync["reads"] = int(sync.get("reads") or 0) + 1
+    return int(sync.get("reads") or 0) >= 2
+
+
+def _reconcile_manual_closes(trade: dict, held: int) -> None:
+    """On a settled read, bring ``manual_closed`` in line with the holding. Fewer spreads held
+    than the stop works for: the difference was closed by hand. More held after the stop
+    reported fills since a manual close was inferred: that close was the stop's own fill seen
+    in positions first, so it is undone (by at most those fills). Lots added by hand later
+    never raise the stop otherwise."""
+    expected = _stop_target(trade)
+    fills = int(trade.get("stop_fills_total") or 0)
+    manual = int(trade.get("manual_closed") or 0)
+    if held < expected:
+        trade["manual_closed"] = manual + (expected - held)
+        trade["manual_fill_mark"] = fills
+    elif held > expected and manual > 0:
+        undo = min(held - expected, manual, fills - int(trade.get("manual_fill_mark") or 0))
+        if undo > 0:
+            trade["manual_closed"] = manual - undo
+            trade["manual_fill_mark"] = int(trade.get("manual_fill_mark") or 0) + undo
+
+
+async def _stop_repairs_exhausted(name: str, trade: dict, stop_id, status: str, remaining,
+                                  target: int, broadcast_fn) -> bool:
+    """True (and an ERROR plus one strategy_error) once the trade used its stop repairs."""
+    attempts = int(trade.get("stop_repairs") or 0)
+    if attempts < STOP_REPAIR_MAX_ATTEMPTS:
+        return False
+    if not trade.get("stop_alerted"):
+        trade["stop_alerted"] = True
+        trade["stop_unprotected"] = True
+        logger.error(f"{name}: stop {stop_id} is {status or 'unconfirmed'} with {remaining} "
+                     f"working (want {target}) after {attempts} repairs")
+        if broadcast_fn is not None:
+            await _alert_if_unprotected(name, trade, broadcast_fn)
+    return True
+
+
+async def _replace_filled_stop(ib, state, name: str, trade: dict, qty: int,
+                               broadcast_fn) -> None:
+    """The stop is Filled while the strategy still holds ``qty`` spreads it should cover (a
+    settled read): place a standalone copy for them, within the repair cap, and alert."""
+    stop_id = trade.get("stop_order_id")
+    if await _stop_repairs_exhausted(name, trade, stop_id, "Filled", 0, qty, broadcast_fn):
+        return
+    trade["stop_repairs"] = int(trade.get("stop_repairs") or 0) + 1
+    logger.error(f"{name}: stop {stop_id} filled while the strategy still holds {qty} "
+                 f"spread(s): placing a standalone stop for them")
+    from spx_trade_desk.ib import orders as ib_orders
+    try:
+        new_id = ib_orders.replace_filled_stop(ib, state, stop_id, qty)
+    except Exception as e:
+        logger.error(f"{name}: replacing filled stop {stop_id} failed: {e}")
+        new_id = None
+    if new_id is None:
+        trade["stop_unprotected"] = True
+        if broadcast_fn is not None:
+            await _alert_if_unprotected(name, trade, broadcast_fn)
+        return
+    trade["stop_order_id"] = new_id
+    trade.pop("stop_sync", None)
+    if broadcast_fn is not None:
+        await broadcast_fn({"type": "strategy_error", "data": {
+            "name": name,
+            "message": f"strategy {name}: its stop filled while the strategy still held {qty} "
+                       f"spread(s); a standalone stop was placed for them, check it by hand"}})
+
+
 async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=None,
                               done: bool = False) -> None:
     """Each cadence, keep a strategy trade's stop working for the spreads the strategy
@@ -1609,43 +1750,39 @@ async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=N
       cancelled (WARNING) and the stop is retired; it is never replaced. The same snapshot
       read twice counts once, a snapshot from before the download ends never counts, and
       the stop is never retired while its order handle is unknown.
-    * Open trade (not done): the target is ``stop_qty``, the spreads the stop should still
-      work for. It drops by what the stop itself fills, drops to what the strategy holds
-      after a partial manual close and rises only by a late fill of the entry. A stop that
-      IB ended (Cancelled/ApiCancelled/Inactive) is replaced; one whose IB-reported
-      ``remaining`` differs from the target is modified to filled + target
-      (``resize_entry_stop``); a filled stop, or one whose handle is unknown, is left alone.
-      At most ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade, then an ERROR and a
+    * Open trade (not done): the target (``stop_qty``, ``_stop_target``) is the trade's size
+      less the stop's own fills as IB reports them on the order (``stop_fills_total``, each
+      fill counted once) and less the spreads closed by hand (``manual_closed``). A lower
+      holding is read as a manual close only on a settled read (``_stop_read_settled``: the
+      same holding and stop fills on two distinct complete refreshes, no unreported stop
+      execution), because positions can show the stop's own fill before its orderStatus;
+      until then a working stop is left alone. A manual close inferred from positions that
+      the stop's later fill report explains is undone (``_reconcile_manual_closes``), so the
+      target never falls below the strategy's spreads because of the order the reports came
+      in. The target rises with a late fill of the entry, never with lots added by hand.
+      A stop that IB ended (Cancelled/ApiCancelled/Inactive) is replaced for min(target,
+      held); a working one whose IB-reported ``remaining`` differs from the target is
+      modified to filled + target (``resize_entry_stop``); a Filled stop while the strategy
+      still holds spreads the target covers (settled read) is replaced by a standalone copy
+      and alerted (``_replace_filled_stop``); one whose handle is unknown is left alone. At
+      most ``STOP_REPAIR_MAX_ATTEMPTS`` repairs per trade, then an ERROR and a
       strategy_error. A modify IB hasn't confirmed is checked again next cadence and counts
       toward that cap.
     """
     stop_id = trade.get("stop_order_id")
     if ib is None or stop_id is None or trade.get("stop_retired"):
         return
-    from spx_trade_desk.ib.orders import reported_order_filled, reported_order_remaining
+    from spx_trade_desk.ib.orders import reported_order_remaining
     if not done:
         _sync_entry_fill(state, trade)
-    qty = int(trade.get("qty") or 0)
-    basis = int(trade.get("stop_basis_qty") or qty)
-    stop_qty = int(trade["stop_qty"]) if trade.get("stop_qty") is not None else qty
-    if qty > basis:
-        stop_qty += qty - basis                        # a late entry fill raises the stop with it
-    trade["stop_basis_qty"] = qty
     handle = _entry_handle(state, stop_id)
     status = _handle_status(handle)
-    if handle is not None:
-        # The stop's own fills close strategy spreads before positions show it (they refresh
-        # every few seconds): take them off the target at once, so a lagging position read
-        # never makes the target exceed what the stop still has to cover.
-        seen = trade.get("stop_fill_seen") or {}
-        prev = int(seen.get("filled") or 0) if seen.get("id") == stop_id else 0
-        stop_filled = reported_order_filled(handle)
-        if stop_filled > prev:
-            stop_qty -= stop_filled - prev
-        trade["stop_fill_seen"] = {"id": stop_id, "filled": max(prev, stop_filled)}
-    trade["stop_qty"] = max(0, stop_qty)
+    stop_filled = _record_stop_fills(trade, stop_id, handle)
+    target = _stop_target(trade)
+    trade["stop_qty"] = target
     held = _observe_legs(state, trade)
     if held <= 0:
+        trade.pop("stop_sync", None)
         if not _flat_reads_count(state, trade):
             return                                     # legs never seen held: a lagging read
         seq = getattr(state, "positions_seq", None)
@@ -1667,29 +1804,34 @@ async def _maintain_trade_stop(ib, state, name: str, trade: dict, broadcast_fn=N
         return
     trade["flat_checks"] = 0
     trade.pop("flat_seq", None)
-    if done or handle is None or status == "Filled":
+    if done or handle is None:
         return
-    target = min(trade["stop_qty"], held)
-    if target <= 0:
+    if _stop_read_settled(state, trade, held, stop_id, stop_filled):
+        _reconcile_manual_closes(trade, held)
+        target = _stop_target(trade)
+        trade["stop_qty"] = target
+        if status == "Filled" and target > 0:
+            await _replace_filled_stop(ib, state, name, trade, min(target, held), broadcast_fn)
+            return
+    if status == "Filled":
         return
-    trade["stop_qty"] = target                         # never raised by a lower holding later
+    if status in ("Cancelled", "ApiCancelled", "Inactive"):
+        want = min(target, held)                       # an ended stop fills no more: no race
+    elif held < target:
+        return                                         # unsettled drop: may be the stop's own fill
+    else:
+        want = target
+    if want <= 0:
+        return
     remaining = reported_order_remaining(handle)
-    if status not in ("Cancelled", "ApiCancelled", "Inactive") and remaining == target:
+    if status not in ("Cancelled", "ApiCancelled", "Inactive") and remaining == want:
         return
-    attempts = int(trade.get("stop_repairs") or 0)
-    if attempts >= STOP_REPAIR_MAX_ATTEMPTS:
-        if not trade.get("stop_alerted"):
-            trade["stop_alerted"] = True
-            trade["stop_unprotected"] = True
-            logger.error(f"{name}: stop {stop_id} is {status or 'unconfirmed'} with {remaining} "
-                         f"working (want {target}) after {attempts} repairs")
-            if broadcast_fn is not None:
-                await _alert_if_unprotected(name, trade, broadcast_fn)
+    if await _stop_repairs_exhausted(name, trade, stop_id, status, remaining, want, broadcast_fn):
         return
-    trade["stop_repairs"] = attempts + 1
+    trade["stop_repairs"] = int(trade.get("stop_repairs") or 0) + 1
     logger.warning(f"{name}: repairing stop {stop_id} ({status or 'no status'}, "
-                   f"{remaining} working, want {target})")
-    _protect_filled_lots(ib, state, trade, target)
+                   f"{remaining} working, want {want})")
+    _protect_filled_lots(ib, state, trade, want)
 
 
 async def _update_parent_role(name: str, state, broadcast_fn=None, now=None) -> None:

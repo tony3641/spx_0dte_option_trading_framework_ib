@@ -889,6 +889,24 @@ def resize_entry_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
         ib.cancel_order(stop_order_id)    # an Inactive stop can revive: never leave two stops
     except Exception as e:
         logger.debug(f"cancel of ended stop {stop_order_id} failed: {e}")
+    return _standalone_stop_copy(ib, state, stop_order_id, handle, qty)
+
+
+def replace_filled_stop(ib, state, stop_order_id, qty: int) -> Optional[int]:
+    """Place a standalone copy (same close combo, trigger and limit, no parent) of a stop that
+    IB reports Filled, for ``qty`` spreads: the stop watcher's repair when a stop ended filled
+    while the strategy still holds spreads. Returns the new order id, or None when there is no
+    stop to copy."""
+    handle = (getattr(state, "active_trades", None) or {}).get(stop_order_id)
+    if handle is None:
+        handle = (getattr(ib, "orders", None) or {}).get(stop_order_id)
+    if handle is None or getattr(handle, "order", None) is None or handle.contract is None:
+        return None
+    return _standalone_stop_copy(ib, state, stop_order_id, handle, max(1, int(qty)))
+
+
+def _standalone_stop_copy(ib, state, stop_order_id, handle, qty: int) -> int:
+    status = handle.status or ""
     old = handle.order
     new = Order()
     new.orderType = old.orderType

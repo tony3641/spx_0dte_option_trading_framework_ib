@@ -2046,14 +2046,14 @@ async def test_manual_close_cancels_the_still_working_stop(monkeypatch, app_stat
     assert [c for c in rig.ib.call_log[n:] if c["method"] in ("place_order", "cancel_order")] == cancels
 
 
-async def _full_bracket(monkeypatch, app_state, *, manual=0):
-    rig = _WorkingRig(monkeypatch, app_state, budget=3000.0, bracket=True)
+async def _full_bracket(monkeypatch, app_state, *, manual=0, lots=3):
+    rig = _WorkingRig(monkeypatch, app_state, budget=1000.0 * lots, bracket=True)
     rig.state.positions = _legs(rig.best, manual) if manual else []
     await rig.tick(0)
-    rig.ib._apply_status(rig.parent, "Filled", filled=3, remaining=0)
-    rig.state.positions = _legs(rig.best, manual + 3)
+    rig.ib._apply_status(rig.parent, "Filled", filled=lots, remaining=0)
+    rig.state.positions = _legs(rig.best, manual + lots)
     await rig.tick(3)
-    assert rig.rt.trade["qty"] == 3
+    assert rig.rt.trade["qty"] == lots
     return rig
 
 
@@ -2063,7 +2063,9 @@ async def test_partial_manual_close_resizes_stop_down_never_up(monkeypatch, app_
     sid = rig.stop.order_id
     rig.state.positions = _legs(rig.best, 2)            # the owner closes one spread
     n = len(rig.ib.call_log)
-    await rig.tick(6)
+    await rig.tick(6)                                    # one read: may be the stop's own fill
+    assert _place_calls(rig, n) == []
+    await rig.tick(7)                                    # settled on a second refresh
     assert [(c["orderId"], c["totalQuantity"]) for c in _place_calls(rig, n)] == [(sid, 2.0)]
     rig.state.positions = _legs(rig.best, 3)            # a hand-placed lot at the same strikes
     n = len(rig.ib.call_log)
@@ -2134,10 +2136,100 @@ async def test_partly_filled_stop_is_resized_to_filled_plus_held(monkeypatch, ap
     assert _stop_calls(rig, n) == []                    # 2 remaining for 2 held
     rig.state.positions = _legs(rig.best, 1)
     await rig.tick(9)
+    assert _stop_calls(rig, n) == []                    # one read is not settled
+    await rig.tick(10)
     assert _stop_calls(rig, n) == [("place_order", sid, 2.0)]
     assert rig.stop.remaining == 1.0
     await rig.tick(12)
     assert _stop_calls(rig, n) == [("place_order", sid, 2.0)]
+
+
+def _stop_reports(rig, filled):
+    """The stop's orderStatus after IB filled ``filled`` of it (``remaining`` from its size)."""
+    rig.ib._apply_status(rig.stop, "Filled" if filled >= rig.stop.order.totalQuantity else "Submitted",
+                         filled=filled, remaining=float(rig.stop.order.totalQuantity) - filled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ordering", ["positions_first", "status_first"])
+async def test_stop_partial_fill_keeps_covering_the_held_spreads_in_either_order(monkeypatch,
+                                                                                app_state, ordering):
+    """3 held, the stop fills 1. Whether positions or the stop's orderStatus show it first,
+    the stop is never shrunk on top of its own fill: 2 stay working for the 2 held."""
+    rig = await _full_bracket(monkeypatch, app_state)
+    n = len(rig.ib.call_log)
+    if ordering == "positions_first":
+        rig.state.positions = _legs(rig.best, 2)        # the fill shows; orderStatus not yet
+        await rig.tick(6)
+        _stop_reports(rig, 1)
+    else:
+        _stop_reports(rig, 1)
+        await rig.tick(6)
+        rig.state.positions = _legs(rig.best, 2)
+    for at in (9, 12, 15, 18):
+        await rig.tick(at)
+    assert _stop_calls(rig, n) == []
+    assert rig.stop.remaining == 2.0 and rig.rt.trade["stop_qty"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_stop_fill_reported_long_after_positions_is_not_counted_twice(monkeypatch,
+                                                                             app_state):
+    """The stop's orderStatus lags positions across two refreshes, so the drop is read as a
+    manual close and the stop is resized; when the fill report comes, the inferred close is
+    undone and the stop is raised back to the 2 spreads still held."""
+    rig = await _full_bracket(monkeypatch, app_state)
+    sid = rig.stop.order_id
+    rig.state.positions = _legs(rig.best, 2)            # the stop filled 1, unreported
+    n = len(rig.ib.call_log)
+    await rig.tick(6)
+    await rig.tick(9)
+    assert _stop_calls(rig, n) == [("place_order", sid, 2.0)]   # read as a manual close
+    _stop_reports(rig, 1)                               # IB: 1 of the (now) 2 filled
+    assert rig.stop.remaining == 1.0
+    for at in (12, 15, 18):
+        await rig.tick(at)
+    assert _stop_calls(rig, n) == [("place_order", sid, 2.0), ("place_order", sid, 3.0)]
+    assert rig.stop.remaining == 2.0 and rig.rt.trade["stop_qty"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_filled_stop_while_the_strategy_still_holds_is_replaced_and_alerted(monkeypatch,
+                                                                                   app_state):
+    """2 held; the stop's fill of 1 shows in positions long before its orderStatus, the resize
+    to 1 completes the stop (IB already filled 1). The strategy still holds 1 on settled
+    reads: a standalone stop is placed for it and a strategy_error raised."""
+    rig = await _full_bracket(monkeypatch, app_state, lots=2)
+    sid = rig.stop.order_id
+    rig.state.positions = _legs(rig.best, 1)
+    n = len(rig.ib.call_log)
+    await rig.tick(6)
+    await rig.tick(9)
+    assert _stop_calls(rig, n) == [("place_order", sid, 1.0)]
+    _stop_reports(rig, 1)                               # the modify left it complete: Filled
+    assert rig.stop.status == "Filled"
+    rig.events.clear()
+    for at in (12, 15, 18, 21):
+        await rig.tick(at)
+    new = rig.ib.get_placed_orders()[-1]
+    assert new.order_id != sid and new.order.totalQuantity == 1
+    assert new.order.orderType == "STP LMT" and getattr(new.order, "parentId", 0) == 0
+    assert rig.rt.trade["stop_order_id"] == new.order_id
+    assert _stop_calls(rig, n)[1:] == [("place_order", new.order_id, 1)]
+    msgs = [m["data"]["message"] for m in rig.events if m["type"] == "strategy_error"]
+    assert msgs == ["strategy WaveTest: its stop filled while the strategy still held 1 "
+                    "spread(s); a standalone stop was placed for them, check it by hand"]
+
+
+@pytest.mark.asyncio
+async def test_a_fully_filled_stop_with_lagging_positions_is_not_replaced(monkeypatch, app_state):
+    rig = await _full_bracket(monkeypatch, app_state)
+    _stop_reports(rig, 3)                               # Filled; positions still show 3
+    n = len(rig.ib.call_log)
+    for at in (6, 9, 12, 15):
+        await rig.tick(at)
+    assert _stop_calls(rig, n) == []
+    assert not [m for m in rig.events if m["type"] == "strategy_error"]
 
 
 @pytest.mark.asyncio
