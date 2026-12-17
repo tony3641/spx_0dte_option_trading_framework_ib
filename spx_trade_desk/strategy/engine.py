@@ -1723,6 +1723,7 @@ async def _update_parent_role(name: str, state, broadcast_fn=None, now=None) -> 
     trade["close_ts"] = time.monotonic()
     trade["close_reason"] = classify_parent_close(strat, cand, state, trade, now=now)
     rt.done = True
+    getattr(state, "strategy_open_positions", {}).pop(name, None)   # nothing left for the TP
     await fire_children(strat, state, broadcast_fn)
 
 
@@ -1758,20 +1759,22 @@ def _daily_reset(state) -> None:
         rt.slots.clear()
 
 
-def tp_should_close(tp, fill_credit: float, mark: Optional[float], net_pnl_dollars: float) -> bool:
+def tp_should_close(tp, fill_credit: float, mark: Optional[float],
+                    net_pnl_dollars: Optional[float]) -> bool:
     """The live take-profit trigger, in consistent units (the sim's rule for ``pct_credit``):
 
     * ``pct_credit``: the spread's mid mark is at or below ``value x fill_credit``;
-    * ``dollar``: the position's total unrealized P&L in dollars reaches ``value``;
+    * ``dollar``: the strategy's own P&L in dollars reaches ``value``
+      (``net_pnl_dollars``, from the mark: ``(fill_credit - mark) x 100 x its spreads``);
     * ``credit_price``: the mark is at or below ``value`` (a per-share price).
 
-    Without a mark (no quotes on both legs) the mark-based modes don't close."""
+    Without a mark (no quotes on both legs) no mode closes."""
     if tp is None:
         return False
     if tp.mode == "pct_credit":
         return mark is not None and mark <= tp.value * fill_credit
     if tp.mode == "dollar":
-        return net_pnl_dollars >= tp.value
+        return net_pnl_dollars is not None and net_pnl_dollars >= tp.value
     if tp.mode == "credit_price":
         return mark is not None and mark <= tp.value
     return False
@@ -1817,35 +1820,26 @@ def _usable_credit(credit, candidate) -> float:
     return c if c > 0 else float(candidate.credit_mid or 0)
 
 
-def _tp_close_qty(positions: list, trade: dict) -> int:
-    """Spreads a take profit closes: the spreads held at the strikes, capped at the size
-    the strategy opened when that is known (IB aggregates a contract into one position,
-    so lots placed by hand or by another strategy at the same strikes are left alone)."""
-    held = _spreads_held(positions, trade)
-    try:
-        opened = int(trade.get("qty") or 0)
-    except (TypeError, ValueError):
-        opened = 0
-    return min(held, opened) if opened > 0 else held
-
-
 async def maybe_flatten_at_take_profit(ib, state, candidate, positions, tp, gth=False,
                                        qty: Optional[int] = None,
                                        fill_credit: Optional[float] = None,
                                        trade: Optional[dict] = None) -> bool:
-    """Close every spread held when the take profit fires (``tp_should_close``).
+    """Close ``qty`` spreads when the take profit fires (``tp_should_close``).
 
     ``fill_credit`` is the trade's credit from fills, else the candidate's entry mid;
-    ``qty`` is the spreads held (``_spreads_held``), derived from ``positions`` if None.
-    Returns True only when a close order was actually accepted (not on Error),
-    so the caller can broadcast an exit once and not re-attempt every cadence.
+    ``qty`` is the spreads the strategy itself holds (``take_profit_tick`` passes
+    ``_strategy_held``), derived from ``positions`` only when None. ``dollar`` mode measures
+    the P&L of those ``qty`` spreads from the mark, never the unrealized P&L of every lot IB
+    lists at the strikes. Returns True only when a close order was actually accepted (not on
+    Error), so the caller can broadcast an exit once and not re-attempt every cadence.
     """
-    net_pnl = sum(float(p.get("unrealizedPNL", 0) or 0) for p in positions)
     credit = _usable_credit(fill_credit, candidate)
-    if not tp_should_close(tp, credit, spread_mark(state, candidate), net_pnl):
-        return False
     if qty is None:
         qty = _spreads_held(positions, {})
+    mark = spread_mark(state, candidate)
+    pnl = (credit - mark) * 100.0 * int(qty) if mark is not None else None
+    if not tp_should_close(tp, credit, mark, pnl):
+        return False
     # Marketable close: BUY back the short at ask, SELL the long at bid. The
     # framework needs a real per-leg limit (LMT validation in handle_place_order);
     # _place_multi_leg recomputes the signed BAG limit from per-leg prices.
@@ -1903,7 +1897,12 @@ def _tp_holder(state, key: str):
 async def take_profit_tick(ib, state, broadcast_fn) -> None:
     """One take-profit pass over ``strategy_open_positions``: a strategy's trade, or a wave
     slot's spread (``slot_key``), each independently. A slot's take profit ends the slot for
-    the day (no re-entry); a strategy's fires its children."""
+    the day (no re-entry); a strategy's fires its children.
+
+    Only the strategy's own spreads are ever closed: a trade that already closed (stop,
+    manual, expiry) or a done holder is skipped, and the close is sized to ``_strategy_held``
+    (the trade's lots over its placement baseline, capped at its size), never to the lots IB
+    lists at the strikes, which include spreads held by hand."""
     for key, cand_dict in list(state.strategy_open_positions.items()):
         strat, holder, wave = _tp_holder(state, key)
         if strat is None:
@@ -1913,17 +1912,18 @@ async def take_profit_tick(ib, state, broadcast_fn) -> None:
             continue
         if holder.pending is not None:
             continue      # a working entry holds nothing yet: lots there aren't its own
+        trade = holder.trade
+        if trade is None or trade.get("close_reason") is not None or holder.done:
+            continue      # nothing the strategy holds, or its spread already closed
+        held = _strategy_held(state, trade)
+        if held <= 0:
+            continue      # its own lots are gone (or not shown yet): lots there aren't its own
         cand = Candidate(**cand_dict)
-        positions = find_strategy_positions(cand, state)
-        if len(positions) < 2:
-            continue
-        trade = holder.trade or {}
-        if trade:
-            _refresh_trade_credit(state, trade)
+        _refresh_trade_credit(state, trade)
         closed = await maybe_flatten_at_take_profit(
-            ib, state, cand, positions, tp, gth=getattr(strat, "gth", False),
-            qty=_tp_close_qty(positions, trade),
-            fill_credit=_usable_credit(trade.get("credit"), cand), trade=holder.trade)
+            ib, state, cand, find_strategy_positions(cand, state), tp,
+            gth=getattr(strat, "gth", False), qty=held,
+            fill_credit=_usable_credit(trade.get("credit"), cand), trade=trade)
         if not closed:
             continue
         if holder.trade is not None:

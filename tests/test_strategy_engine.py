@@ -1371,19 +1371,21 @@ async def test_take_profit_loop_uses_fill_credit_and_spreads_held(monkeypatch, m
     assert "WaveTest" not in app_state.strategy_open_positions
 
 
-async def _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, positions, trade, executions=()):
+async def _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, positions, trade, executions=(),
+                            tp=None, done=False):
     """One pass of take_profit_loop over a WaveTest strategy; returns (payloads, runtime)."""
     import spx_trade_desk.strategy.engine as eng
     from spx_trade_desk.strategy.models import ExitRules
     app_state.connected = True
     strat = Strategy(name="WaveTest", direction="bull_put", conditions=[],
-                     exit_rules=ExitRules(take_profit=TakeProfit(mode="pct_credit", value=0.5)))
+                     exit_rules=ExitRules(take_profit=tp or TakeProfit(mode="pct_credit", value=0.5)))
     app_state.strategies = {"WaveTest": strat}
     app_state.strategy_open_positions = {"WaveTest": cand.to_dict()}
     app_state.positions = positions
     app_state.executions = list(executions)
     rt = eng.get_runtime(app_state, "WaveTest")
     rt.trade = trade
+    rt.done = done
     placed = []
     async def fake_place(ib, state, payload, ws=None, refresh_fn=None):
         placed.append(payload)
@@ -1423,11 +1425,64 @@ async def test_tp_closes_only_the_spreads_the_strategy_opened(monkeypatch, mock_
 
 
 @pytest.mark.asyncio
-async def test_tp_closes_all_held_when_the_opened_size_is_unknown(monkeypatch, mock_ib, app_state):
+async def test_tp_closes_nothing_when_the_opened_size_is_unknown(monkeypatch, mock_ib, app_state):
+    """Without the trade's size no lot at the strikes can be told to be the strategy's."""
     cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
     placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(5),
                                         {"candidate": cand.to_dict(), "credit": 0.30, "qty": None})
-    assert [p["comboQuantity"] for p in placed] == [5]
+    assert placed == []
+
+
+@pytest.mark.asyncio
+async def test_tp_never_closes_hand_lots_once_the_strategy_is_flat(monkeypatch, mock_ib, app_state):
+    """3 spreads held by hand before a 1-lot entry whose stop filled: only the hand lots are
+    left at the strikes, so a mark below the target closes nothing."""
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))   # mark 0.10 <= 0.15
+    trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1,
+             "leg_baseline": {"5000.0P": -3.0, "4990.0P": 3.0}}
+    placed, rt = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(3),
+                                         trade)
+    assert placed == []
+    assert rt.trade.get("close_reason") is None
+
+
+@pytest.mark.asyncio
+async def test_tp_closes_only_the_strategys_own_remaining_spreads(monkeypatch, mock_ib, app_state):
+    """3 hand spreads before a 2-lot entry whose stop filled 1: 4 at the strikes, 1 the
+    strategy's, so the close is for 1 (never min(4, 2))."""
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
+    trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 2,
+             "leg_baseline": {"5000.0P": -3.0, "4990.0P": 3.0}}
+    placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(4),
+                                        trade)
+    assert [p["comboQuantity"] for p in placed] == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", ["close_reason", "done"])
+async def test_tp_skips_a_trade_that_already_closed(monkeypatch, mock_ib, app_state, closed):
+    cand = _tp_bull_put_state(app_state, (0.10, 0.12), (0.00, 0.02))
+    trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1,
+             "close_reason": "stop_loss" if closed == "close_reason" else None}
+    placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, _tp_positions(1),
+                                        trade, done=closed == "done")
+    assert placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,fires", [(20.0, False), (10.0, True)])
+async def test_tp_dollar_uses_the_strategys_own_spreads_not_hand_lots_pnl(monkeypatch, mock_ib,
+                                                                          app_state, value, fires):
+    """Dollar mode: (fill credit - mark) x 100 x the strategy's spreads, here (0.30 - 0.19) x
+    100 x 1 = $11. The $500 of unrealized P&L on the hand lots at the strikes never counts."""
+    cand = _tp_bull_put_state(app_state, (0.19, 0.21), (0.00, 0.02))   # mark 0.20 - 0.01 = 0.19
+    positions = [{"contract": {"strike": 5000.0, "right": "P"}, "position": -3, "unrealizedPNL": 500.0},
+                 {"contract": {"strike": 4990.0, "right": "P"}, "position": 3, "unrealizedPNL": 0.0}]
+    trade = {"candidate": cand.to_dict(), "credit": 0.30, "qty": 1,
+             "leg_baseline": {"5000.0P": -2.0, "4990.0P": 2.0}}
+    placed, _ = await _run_tp_loop_once(monkeypatch, mock_ib, app_state, cand, positions, trade,
+                                        tp=TakeProfit(mode="dollar", value=value))
+    assert [p["comboQuantity"] for p in placed] == ([1] if fires else [])
 
 
 @pytest.mark.asyncio

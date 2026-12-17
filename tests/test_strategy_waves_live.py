@@ -572,3 +572,35 @@ async def test_legacy_strategy_unchanged_through_run_strategy_tick(monkeypatch, 
     assert rt.entered and rt.trade["qty"] == 2 and "wave" not in rt.trade
     await rig.tick("10:02", 6)
     assert len(rig.placed) == 1                      # one trade per cycle, as before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waves", [True, False])
+async def test_take_profit_never_closes_hand_lots_after_a_stop(monkeypatch, app_state, waves):
+    """The strategy's spread is stopped out, then the owner opens lots by hand at the same
+    strikes: with the mark below the target the take profit closes nothing."""
+    import spx_trade_desk.strategy.engine as eng
+    rig = _WaveRig(monkeypatch, app_state, [WaveSpec("10:00", "11:00")] if waves else [],
+                   tp=TakeProfit(mode="pct_credit", value=0.5))
+    await rig.tick("10:00", 0)
+    rig.fill(0)
+    await rig.tick("10:01", 3)
+    rig.stop(0)
+    await rig.tick("10:02", 6)
+    await rig.tick("10:03", 9)
+    trade = rig.slot(1).trade if waves else rig.rt.trade
+    assert trade["close_reason"] == "stop_loss"
+    assert rig.state.strategy_open_positions == {}   # the legacy key goes with the close too
+    o = rig.order(0)
+    rig.hold(o["short"], o["long"], 3)               # hand lots at the strikes
+    closes = []
+
+    async def fake_flatten(*a, **k):
+        closes.append(k.get("qty"))
+        return True
+
+    monkeypatch.setattr(eng, "maybe_flatten_at_take_profit", fake_flatten)
+    key = "WaveTest#w1" if waves else "WaveTest"
+    rig.state.strategy_open_positions[key] = A.to_dict()   # even if a key lingered
+    await eng.take_profit_tick(rig.ib, rig.state, rig.bcast)
+    assert closes == []
