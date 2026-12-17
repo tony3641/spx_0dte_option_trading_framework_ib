@@ -9,8 +9,9 @@ from typing import List, Optional, Set
 
 from spx_trade_desk.core import config
 from spx_trade_desk.ib.account import build_account_payload
-from spx_trade_desk.market.hours import market_status, get_expiration_display
-from spx_trade_desk.strategy.engine import (build_candidate_views, reset_strategy_runtime)
+from spx_trade_desk.market.hours import market_status, get_expiration_display, now_et
+from spx_trade_desk.strategy.engine import (build_candidate_views, reset_strategy_runtime,
+                                            wave_status)
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +66,30 @@ def status_view(state) -> dict:
     }
 
 
-def strategies_view(state, name=None) -> dict:
+def _waves_of(state, s, now) -> list:
+    return wave_status(s, (getattr(state, "runtime", {}) or {}).get(s.name), now)
+
+
+def strategies_view(state, name=None, now=None) -> dict:
+    """The strategy (or all of them). Strategies with waves add ``wave_status``: one
+    ``engine.wave_status`` dict per wave (a ``{name: [...]}`` map for the listing)."""
+    now = now or now_et()
     if name:
         s = getattr(state, "strategies", {}).get(name)
         if s is None:
             return {"ok": False, "error": f"Strategy '{name}' not found"}
-        return {"ok": True, "name": name, "strategy": s.to_dict()}
-    return {"ok": True,
-            "strategies": [s.to_dict() for s in getattr(state, "strategies", {}).values()],
-            "kill_switch": getattr(state, "auto_trade_kill_switch", False)}
+        out = {"ok": True, "name": name, "strategy": s.to_dict()}
+        if s.waves:
+            out["wave_status"] = _waves_of(state, s, now)
+        return out
+    strategies = list(getattr(state, "strategies", {}).values())
+    out = {"ok": True,
+           "strategies": [s.to_dict() for s in strategies],
+           "kill_switch": getattr(state, "auto_trade_kill_switch", False)}
+    waves = {s.name: _waves_of(state, s, now) for s in strategies if s.waves}
+    if waves:
+        out["wave_status"] = waves
+    return out
 
 
 def candidates_view(state, name) -> dict:
@@ -193,7 +209,9 @@ class AlertBridge:
             key = f"order:{data.get('orderId')}:{data.get('status')}"
             return ("order_status", key, data) if self._dedup_ok(key) else None
         if mtype == "strategy_exit":
-            key = f"exit:{data.get('name')}:{data.get('event')}"
+            wave = data.get("wave")      # a wave strategy's slots alert apart
+            key = (f"exit:{data.get('name')}:{data.get('event')}" if wave is None
+                   else f"exit:{data.get('name')}#w{wave}:{data.get('event')}")
             return ("strategy_exit", key, data) if self._dedup_ok(key) else None
         if mtype == "strategy_trigger":
             key = f"trigger:{data.get('name')}:{data.get('event')}"
@@ -711,6 +729,19 @@ def _fmt_error_text(result) -> str:
     return f"🔴 {msg}"
 
 
+def _wave_line(w) -> str:
+    """One wave's status as a compact line: 'W1 open 5800/5790 x2 · re-entries 0/1'."""
+    parts = [f"W{w.get('wave')} {w.get('state', '')}"]
+    if w.get("strikes"):
+        parts.append(str(w["strikes"]))
+    if w.get("qty") is not None:
+        parts.append(f"x{w['qty']}")
+    head = " ".join(parts)
+    if w.get("reason"):
+        head += f": {w['reason']}"
+    return f"{head} · re-entries {w.get('reentries', '0/0')}"
+
+
 def _fmt_strategy(result) -> str:
     if not result.get("ok", False):
         return _fmt_error_text(result)
@@ -736,6 +767,8 @@ def _fmt_strategy(result) -> str:
             f"Exit: TP {tp.get('mode', 'pct_credit')} {tp.get('value', 0)} / "
             f"SL x{sl.get('multiplier', 1)}  hold_to_expire={exit_rules.get('hold_to_expire', False)}\n"
             f"Conditions ({len(conds)}):\n{_fence(cond_tbl)}"
+            + ("\nWaves:\n" + "\n".join(_wave_line(w) for w in result["wave_status"])
+               if result.get("wave_status") else "")
         )
     strategies = result.get("strategies") or []
     kill = result.get("kill_switch", False)
@@ -744,6 +777,8 @@ def _fmt_strategy(result) -> str:
              _badge(s.get("armed", False)), _badge(s.get("auto_execute", False))] for s in strategies]
     if rows:
         lines.append(_fence(_table(["name", "direction", "armed", "auto"], rows)))
+    for sname, waves in (result.get("wave_status") or {}).items():
+        lines.extend(f"{sname} {_wave_line(w)}" for w in waves)
     return "\n".join(lines)
 
 
@@ -902,7 +937,8 @@ def _fmt_alert(etype, data) -> str:
     if etype == "strategy_exit":
         price = data.get("price")
         at_price = f" at ${price:,.2f}" if price is not None else ""
-        return (f"🚪 Exit **{data.get('name', '')}** — "
+        wave = f" wave {data['wave']}" if data.get("wave") is not None else ""
+        return (f"🚪 Exit **{data.get('name', '')}**{wave} — "
                 f"{data.get('event', 'closed')}{at_price}")
     if etype == "strategy_trigger":
         return (f"⚡ Trigger **{data.get('name', '')}** — {data.get('event', 'fired')} "

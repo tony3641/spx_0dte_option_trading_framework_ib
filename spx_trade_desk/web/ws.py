@@ -23,7 +23,7 @@ from spx_trade_desk.market.price_bars import snapshot_payload
 from spx_trade_desk.ib.account import refresh_account_state, build_account_payload
 from spx_trade_desk.ib.orders import handle_place_order, handle_cancel_order
 from spx_trade_desk.ib.connection import update_vix
-from spx_trade_desk.strategy.engine import mode_switch_error, reset_strategy_runtime
+from spx_trade_desk.strategy.engine import mode_switch_error, reset_strategy_runtime, wave_status
 from spx_trade_desk.strategy.store import load_strategies, save_strategy, delete_strategy
 from spx_trade_desk.strategy.models import Strategy
 from spx_trade_desk.web import push
@@ -93,6 +93,16 @@ def _strategy_list_payload(state) -> dict:
             "kill_switch": state.auto_trade_kill_switch,
         },
     }
+
+
+def _strategy_status_payloads(state, now=None) -> list:
+    """One ``strategy_status`` message per strategy with waves: ``{"name", "waves": [...]}``
+    (``engine.wave_status``). Strategies without waves get none."""
+    now = now or now_et()
+    runtime = getattr(state, "runtime", {}) or {}
+    return [{"type": "strategy_status",
+             "data": {"name": s.name, "waves": wave_status(s, runtime.get(s.name), now)}}
+            for s in state.strategies.values() if s.waves]
 
 
 async def broadcast(state, message: dict):
@@ -238,6 +248,8 @@ async def status_push_loop(state, broadcast_fn):
                 },
             }
             await broadcast_fn(status)
+            for msg in _strategy_status_payloads(state):
+                await broadcast_fn(msg)
             last_perf_log = maybe_log_perf(last_perf_log, time.monotonic(), config.PERF_LOG_SECONDS)
         except asyncio.CancelledError:
             break
@@ -289,6 +301,8 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
         if not state.strategies:
             state.strategies = load_strategies()
         out.send_message(_strategy_list_payload(state))
+        for smsg in _strategy_status_payloads(state):
+            out.send_message(smsg)
         # The init carries the cached full chain, which can be up to CHAIN_REFRESH_SECONDS old: have the
         # chain stream resend whole rows on its next cycle (about 0.5 s) instead of only the changes.
         state.chain_resync_requested = True
@@ -341,6 +355,8 @@ async def websocket_endpoint(ws: WebSocket, ib, state, broadcast_fn):
                     logger.info("Client active tab: strategies")
                     state.strategies = load_strategies()
                     out.send_message(_strategy_list_payload(state))
+                    for smsg in _strategy_status_payloads(state):
+                        out.send_message(smsg)
 
                 elif msg == "set_tab:log":
                     state.active_tab = "log"

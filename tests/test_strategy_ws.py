@@ -361,3 +361,136 @@ async def test_strategy_save_refuses_adding_waves_while_a_trade_is_working(app_s
                     "entry or an open spread; save again once it is flat"]
     assert app_state.strategies["WaveTest"].waves == []
     assert not p.exists()
+
+
+# ---------------------------------------------------------------------------
+# Per-wave status (piece 2, Task 11)
+# ---------------------------------------------------------------------------
+def _wave_strategy(name="WaveTest", armed=True):
+    from spx_trade_desk.strategy.models import Strategy as _S
+    body = _body(name)
+    body["armed"] = armed
+    body["exit_rules"] = {"stop_loss": {"multiplier": 3.0}}
+    body["daily_stop_cap"] = 2
+    body["waves"] = [
+        {"start": "13:00", "end": "13:30", "reentries": 1},
+        {"start": "13:00", "end": "14:00", "wait_for_previous": True},
+        {"start": "14:30", "end": "15:00"},
+    ]
+    return _S.from_dict(body)
+
+
+def _trade(short=5800.0, long=5790.0, qty=2, close_reason=None):
+    return {"candidate": {"short_strike": short, "long_strike": long, "direction": "bull_put",
+                          "width_points": short - long},
+            "qty": qty, "close_reason": close_reason}
+
+
+def _at(hh, mm):
+    from datetime import datetime
+    return datetime(2030, 3, 5, hh, mm)      # an ordinary Tuesday
+
+
+def _w(wave, state, reason="", strikes=None, qty=None, reentries="0/0"):
+    return {"wave": wave, "state": state, "reason": reason, "strikes": strikes, "qty": qty,
+            "reentries": reentries}
+
+
+def test_wave_status_states():
+    from spx_trade_desk.strategy.engine import wave_status
+    from spx_trade_desk.strategy.models import RuntimeState, SlotState
+    strat = _wave_strategy()
+
+    # Nothing has happened yet: every wave waits for its own start.
+    assert wave_status(strat, None, _at(12, 30)) == [
+        _w(1, "waiting", "before start", reentries="0/1"),
+        _w(2, "waiting", "before start"),
+        _w(3, "waiting", "before start")]
+
+    # Wave 1's entry is working: wave 2 waits for it, wave 3 is before its start.
+    rt = RuntimeState()
+    rt.slots[1] = SlotState(wave=1, released_at="13:00",
+                            pending={"order_id": 7, "candidate": _trade()["candidate"], "qty": 1})
+    assert wave_status(strat, rt, _at(13, 15)) == [
+        _w(1, "pending", strikes="5800/5790", qty=1, reentries="0/1"),
+        _w(2, "waiting", "waiting for wave 1"),
+        _w(3, "waiting", "before start")]
+
+    # Wave 1 filled (releases wave 2, which scans).
+    rt.slots[1] = SlotState(wave=1, released_at="13:00", entries=1, trade=_trade(5802.5, 5792.5),
+                            first_fill_qty=2, first_fill_margin=1000.0)
+    assert wave_status(strat, rt, _at(13, 15)) == [
+        _w(1, "open", strikes="5802.5/5792.5", qty=2, reentries="0/1"),
+        _w(2, "scanning"),
+        _w(3, "waiting", "before start")]
+
+    # Two stops today hit the daily cap: idle waves wait on it.
+    rt.slots[1] = SlotState(wave=1, released_at="13:00", entries=1, first_fill_qty=2)
+    rt.stops_today = 2
+    assert wave_status(strat, rt, _at(13, 15)) == [
+        _w(1, "waiting", "daily stop cap", reentries="0/1"),
+        _w(2, "waiting", "daily stop cap"),
+        _w(3, "waiting", "before start")]
+
+    # Later: wave 1 stopped out after its re-entry, wave 2's window ended unused, wave 3 scans.
+    rt.stops_today = 1
+    rt.slots[1] = SlotState(wave=1, released_at="13:00", entries=2, reentries_used=1, done=True,
+                            done_reason="stop_loss", trade=_trade(close_reason="stop_loss"))
+    assert wave_status(strat, rt, _at(14, 45)) == [
+        _w(1, "done", "stop_loss", strikes="5800/5790", qty=2, reentries="1/1"),
+        _w(2, "done", "window ended"),
+        _w(3, "scanning")]
+
+    # The engine's own window_end and daily_cap done reasons read as words.
+    rt.slots[2] = SlotState(wave=2, done=True, done_reason="window_end")
+    rt.slots[3] = SlotState(wave=3, done=True, done_reason="daily_cap")
+    out = wave_status(strat, rt, _at(14, 45))
+    assert (out[1]["state"], out[1]["reason"]) == ("done", "window ended")
+    assert (out[2]["state"], out[2]["reason"]) == ("done", "daily stop cap")
+
+    # A disarmed strategy never scans.
+    assert wave_status(_wave_strategy(armed=False), None, _at(14, 45))[2] == _w(
+        3, "waiting", "not armed")
+
+
+@pytest.mark.asyncio
+async def test_ws_strategy_status_includes_waves(app_state):
+    app_state.strategies["a"] = Strategy.from_dict(_body("a"))
+    app_state.strategies["WaveTest"] = _wave_strategy()
+    ws = FakeWS([])
+
+    await websocket_endpoint(ws, None, app_state, _noop_broadcast)
+
+    statuses = ws.sent_by_type("strategy_status")
+    assert [m["data"]["name"] for m in statuses] == ["WaveTest"]    # wave strategies only
+    waves = statuses[0]["data"]["waves"]
+    assert [w["wave"] for w in waves] == [1, 2, 3]
+    assert set(waves[0]) == {"wave", "state", "reason", "strikes", "qty", "reentries"}
+    listed = {s["name"]: s for s in ws.sent_by_type("strategy_list")[0]["data"]["strategies"]}
+    assert listed["a"] == app_state.strategies["a"].to_dict()      # legacy entry unchanged
+
+
+@pytest.mark.asyncio
+async def test_status_push_loop_broadcasts_wave_status(monkeypatch):
+    state = create_app_state()
+    state.strategies["a"] = Strategy.from_dict(_body("a"))
+    state.strategies["WaveTest"] = _wave_strategy()
+    messages = []
+
+    async def broadcast_fn(message):
+        messages.append(message)
+
+    calls = {"n": 0}
+
+    async def sleep_once_then_cancel(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(ws_handler.asyncio, "sleep", sleep_once_then_cancel)
+    monkeypatch.setattr(ws_handler, "update_vix", lambda s: None)
+
+    await status_push_loop(state, broadcast_fn)
+
+    statuses = [m for m in messages if m["type"] == "strategy_status"]
+    assert [m["data"]["name"] for m in statuses] == ["WaveTest"]

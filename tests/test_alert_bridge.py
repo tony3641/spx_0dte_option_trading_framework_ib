@@ -55,3 +55,11 @@ def test_no_poster_is_noop():
     b = AlertBridge()   # no channel_id, no poster
     b.forward({"type": "order_status", "data": {"status": "Filled", "orderId": 7}})
     # must not raise
+
+
+def test_dedup_keeps_alerts_of_two_waves_apart():
+    b, calls = _bridge()
+    b.forward({"type": "strategy_exit", "data": {"name": "WaveTest", "wave": 1, "event": "auto_entry"}})
+    b.forward({"type": "strategy_exit", "data": {"name": "WaveTest", "wave": 2, "event": "auto_entry"}})
+    b.forward({"type": "strategy_exit", "data": {"name": "WaveTest", "wave": 2, "event": "auto_entry"}})
+    assert [d["wave"] for _t, d in calls] == [1, 2]

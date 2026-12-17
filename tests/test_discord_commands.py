@@ -121,3 +121,32 @@ def test_place_refusal_never_orders():
     out = place_refusal(state, "bp", 0)
     assert out["ok"] is False
     assert "web" in out["message"].lower()
+
+
+def test_discord_status_lists_waves():
+    from datetime import datetime
+    from spx_trade_desk.discord.bot import _fmt_strategy
+    from spx_trade_desk.strategy.engine import get_runtime
+    from spx_trade_desk.strategy.models import SlotState
+    state = create_app_state()
+    strat = Strategy.from_dict({
+        "name": "WaveTest", "direction": "bull_put", "armed": True,
+        "exit_rules": {"stop_loss": {"multiplier": 3.0}},
+        "waves": [{"start": "13:00", "end": "13:30", "reentries": 1},
+                  {"start": "13:00", "end": "14:00", "wait_for_previous": True}]})
+    state.strategies["WaveTest"] = strat
+    state.strategies["bp"] = Strategy(name="bp", direction="bull_put", conditions=[])
+    rt = get_runtime(state, "WaveTest")
+    rt.slots[1] = SlotState(wave=1, released_at="13:00", entries=1, first_fill_qty=2, trade={
+        "candidate": {"short_strike": 5800.0, "long_strike": 5790.0, "direction": "bull_put"},
+        "qty": 2, "close_reason": None})
+    now = datetime(2030, 3, 5, 13, 15)
+
+    single = _fmt_strategy(strategies_view(state, "WaveTest", now=now))
+    assert "W1 open 5800/5790 x2 · re-entries 0/1" in single
+    assert "W2 scanning · re-entries 0/0" in single
+    listing = _fmt_strategy(strategies_view(state, now=now))
+    assert "WaveTest W1 open 5800/5790 x2 · re-entries 0/1" in listing
+    assert "W2" in listing and "bp W" not in listing           # legacy strategies: no wave lines
+    legacy = strategies_view(state, "bp", now=now)
+    assert "wave_status" not in legacy

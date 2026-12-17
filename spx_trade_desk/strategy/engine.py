@@ -1253,6 +1253,65 @@ def _slot_released(strat: Strategy, rt: RuntimeState, index: int, hm: str, now) 
     return hm > _wave_end(strat.waves[index - 1], now)
 
 
+# Readable words for the engine's own done reasons; a close reason is shown as it is.
+_DONE_REASON_TEXT = {"window_end": "window ended", "daily_cap": "daily stop cap"}
+
+
+def _strike_text(x) -> str:
+    return f"{float(x):g}"
+
+
+def wave_status(strategy: Strategy, rt: Optional[RuntimeState], now) -> List[dict]:
+    """One status dict per wave (spec 5.6) for the Strategies card and Discord:
+    ``{"wave", "state", "reason", "strikes", "qty", "reentries"}``. ``state`` is waiting
+    (reason "before start", "waiting for wave N", "daily stop cap", or "not armed" when the
+    strategy is disarmed), scanning, pending (an entry order working), open, or done (the close
+    reason, or "window ended"). ``strikes``/``qty`` come from the working entry or the trade;
+    ``reentries`` is "used/allowed". Read-only: it never changes ``rt``."""
+    rt = rt if rt is not None else RuntimeState()
+    hm = now.strftime("%H:%M")
+    cap = strategy.daily_stop_cap
+    out = []
+    for i, spec in enumerate(strategy.waves):
+        slot = rt.slots.get(i + 1)
+        rec = None
+        if slot is not None:
+            rec = slot.pending if slot.pending is not None else slot.trade
+        strikes = qty = None
+        if rec is not None:
+            cand = rec.get("candidate") or {}
+            if cand.get("short_strike") is not None and cand.get("long_strike") is not None:
+                strikes = f"{_strike_text(cand['short_strike'])}/{_strike_text(cand['long_strike'])}"
+            qty = int(rec["qty"]) if rec.get("qty") is not None else None
+        used = slot.reentries_used if slot is not None else 0
+        reason = ""
+        if slot is not None and slot.pending is not None:
+            st = "pending"
+        elif slot is not None and slot.trade is not None and slot.trade.get("close_reason") is None:
+            st = "open"
+        elif slot is not None and slot.done:
+            st = "done"
+            reason = _DONE_REASON_TEXT.get(slot.done_reason, slot.done_reason)
+        elif hm > _wave_end(spec, now):
+            st, reason = "done", "window ended"
+        elif hm < spec.start:
+            st, reason = "waiting", "before start"
+        elif not ((slot is not None and slot.released_at is not None)
+                  or _slot_released(strategy, rt, i, hm, now)):
+            st, reason = "waiting", f"waiting for wave {i}"
+        elif cap is not None and rt.stops_today >= cap:
+            st, reason = "waiting", "daily stop cap"
+        elif not strategy.armed:
+            st, reason = "waiting", "not armed"
+        else:
+            st = "scanning"
+        if st in ("waiting", "scanning"):
+            strikes = qty = None                         # an idle slot's last trade is history
+        out.append({"wave": i + 1, "state": st, "reason": reason, "strikes": strikes,
+                    "qty": qty, "reentries": f"{used}/{int(spec.reentries or 0)}"})
+    return out
+
+
 async def _wave_strategy_tick(ib, state, name: str, strat: Strategy, broadcast_fn,
                               now, now_mono) -> None:
     """One cadence of a strategy with waves (spec 5.3).

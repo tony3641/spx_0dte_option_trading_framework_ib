@@ -243,6 +243,13 @@ How the simulator and the live engine treat the piece-2 rules:
   the stop count; a wave removed by an edit keeps its open spread tracked until it closes,
   and adding or removing all waves is refused while the strategy holds a working entry or
   an open spread. Strategies without waves keep the strategy-level path unchanged.
+- **Per-wave status.** The Strategies-tab card of a wave strategy shows one line per wave,
+  for example `W1 open 5800/5790 x2 · re-entries 0/1` or
+  `W2 waiting: waiting for wave 1 · re-entries 0/0`. A wave is waiting (before start,
+  waiting for the previous wave, daily stop cap, not armed), scanning, pending (entry order
+  working), open (strikes and spreads) or done (the close reason, or window ended). The
+  WebSocket sends it as `strategy_status` every 5 s (`engine.wave_status`), and the Discord
+  `/strategy` text shows the same lines.
 
 ### Data & costs drawer
 
